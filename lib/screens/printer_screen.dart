@@ -18,6 +18,11 @@ class _PrinterScreenState extends State<PrinterScreen> {
   bool _isScanning = false;
   bool _isConnecting = false;
 
+  // Setting layout cetak
+  PrinterPaper _paper = PrinterPaper.mm58;
+  bool _isTesting = false;
+  bool _softCenter = false; // rata tengah dihitung manual oleh app
+
   @override
   void initState() {
     super.initState();
@@ -26,10 +31,52 @@ class _PrinterScreenState extends State<PrinterScreen> {
 
   Future<void> _loadSavedPrinter() async {
     final prefs = await SharedPreferences.getInstance();
+    await PrinterHelper.loadSettings();
+    if (!mounted) return;
     setState(() {
       _connectedMac = prefs.getString('printer_mac');
       _connectedName = prefs.getString('printer_name');
+      _paper = PrinterHelper.paper;
+      _softCenter = PrinterHelper.softCenter;
     });
+  }
+
+  Future<void> _saveLayout() async {
+    await PrinterHelper.saveSettings(
+      paper: _paper,
+      softCenter: _softCenter,
+    );
+  }
+
+  void _setPaper(PrinterPaper p) {
+    setState(() => _paper = p);
+    _saveLayout();
+  }
+
+  Future<void> _testPrint() async {
+    setState(() => _isTesting = true);
+    try {
+      final connected = await PrinterHelper.isConnected();
+      if (!connected) {
+        _snack('Printer belum terhubung. Connect dulu.', Colors.red);
+      } else {
+        final ok = await PrinterHelper.printWidthTest();
+        _snack(
+          ok ? 'Tes cetak dikirim' : 'Tes cetak gagal',
+          ok ? Colors.green : Colors.red,
+        );
+      }
+    } catch (e) {
+      _snack('Error tes cetak: $e', Colors.red);
+    }
+    if (mounted) setState(() => _isTesting = false);
+  }
+
+  void _snack(String msg, [Color? color]) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), backgroundColor: color),
+    );
   }
 
   Future<void> _scanDevices() async {
@@ -134,6 +181,79 @@ class _PrinterScreenState extends State<PrinterScreen> {
     }
   }
 
+  // ── Card ukuran kertas & posisi cetak ────────────────────────
+  Widget _buildLayoutCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Ukuran Kertas',
+                style: TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<PrinterPaper>(
+                segments: [
+                  for (final p in PrinterPaper.values)
+                    ButtonSegment<PrinterPaper>(
+                      value: p,
+                      label: Text(p.label),
+                    ),
+                ],
+                selected: {_paper},
+                showSelectedIcon: false,
+                onSelectionChanged: (s) => _setPaper(s.first),
+              ),
+            ),
+            const Divider(height: 24),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('Rata tengah manual',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text(
+                'Nyalakan jika printer 80mm dipasang kertas 58mm dan teks '
+                'rata tengah (nama toko, NPWP, footer) bergeser ke kanan '
+                'dan terpotong. Solusi permanen: pakai kertas sesuai '
+                'ukuran printer.',
+                style: TextStyle(fontSize: 11, color: Colors.grey),
+              ),
+              value: _softCenter,
+              onChanged: (v) {
+                setState(() => _softCenter = v);
+                _saveLayout();
+              },
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ElevatedButton.icon(
+                  onPressed: _isTesting ? null : _testPrint,
+                  icon: _isTesting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.print_outlined, size: 18),
+                  label: const Text('Tes Cetak'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1D273B),
+                    foregroundColor: Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -172,6 +292,8 @@ class _PrinterScreenState extends State<PrinterScreen> {
                   title: Text('Belum ada printer terhubung'),
                 ),
               ),
+            // Ukuran kertas & posisi cetak
+            _buildLayoutCard(),
             const SizedBox(height: 16),
             // Tombol scan
             SizedBox(

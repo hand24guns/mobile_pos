@@ -94,9 +94,15 @@ class OrderService {
     final keterangan =
         payload['keterangan'] ?? data['keterangan']?.toString() ?? '';
 
+    final ongkir = double.tryParse(
+          (payload['ongkir'] ?? data['ongkir'] ?? 0).toString(),
+        ) ??
+        0;
+
     return {
       'items': items,
       'keterangan': keterangan,
+      'ongkir': ongkir,
     };
   }
 
@@ -192,6 +198,7 @@ class OrderService {
     required String deviceToken,
     String keterangan = '',
     int pendingOrderId = 0,
+    double ongkir = 0, // ongkos kirim (0 = tanpa ongkir)
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -211,6 +218,7 @@ class OrderService {
       'device_token': deviceToken,
       'keterangan': keterangan,
       'pending_order_id': pendingOrderId,
+      'ongkir': ongkir,
     };
 
     try {

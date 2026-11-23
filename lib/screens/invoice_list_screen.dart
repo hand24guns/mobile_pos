@@ -560,7 +560,10 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           items: items,
           gross: (invoice['gross'] as num).toDouble(),
           diskon: (invoice['diskon'] as num).toDouble(),
+          // total dari server sudah termasuk ongkir; baris Ongkir di struk
+          // hanya tampil bila > 0
           total: (invoice['total'] as num).toDouble(),
+          ongkir: (invoice['ongkir'] as num?)?.toDouble() ?? 0,
           dpp: 0,
           pajak: 0,
           caraBayar: invoice['cara_bayar'] ?? '',

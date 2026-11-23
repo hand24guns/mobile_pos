@@ -4,16 +4,170 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 
+// ── Ukuran kertas yang didukung ────────────────────────────────
+//
+// [normalCols]  — jumlah karakter per baris untuk font normal
+// [logoWidth]   — lebar logo (px) saat di-resize untuk thermal
+//
+// Simpan pilihan user via [PrinterPaper.name] (mis. di SharedPreferences),
+// lalu baca lagi dengan [PrinterPaper.fromName].
+enum PrinterPaper {
+  mm58(PaperSize.mm58, 32, 200, 384, '58 mm'),
+  mm80(PaperSize.mm80, 48, 320, 576, '80 mm');
+
+  const PrinterPaper(
+    this.paperSize,
+    this.normalCols,
+    this.logoWidth,
+    this.dots,
+    this.label,
+  );
+
+  final PaperSize paperSize;
+  final int normalCols;
+  final int logoWidth;
+
+  /// Lebar area cetak dalam dot (58mm = 384, 80mm = 576).
+  final int dots;
+  final String label;
+
+  /// Baca dari string tersimpan. Default mm58 jika null / tidak dikenal
+  /// (supaya perilaku lama tidak berubah untuk user yang belum set).
+  static PrinterPaper fromName(String? name) {
+    return PrinterPaper.values.firstWhere(
+      (p) => p.name == name,
+      orElse: () => PrinterPaper.mm58,
+    );
+  }
+}
+
 class PrinterHelper {
+  // ── Setting ukuran kertas (global) ───────────────────────────
+  //
+  // Set sekali saat app start dan setiap kali user mengubah
+  // pilihan di halaman setting printer:
+  //   PrinterHelper.paper = PrinterPaper.fromName(prefs.getString('printer_paper'));
+  static PrinterPaper paper = PrinterPaper.mm58;
+
+  // Override jumlah karakter per baris (font normal).
+  // Beberapa printer 80mm murah hanya mencetak 512 dot (72mm), bukan 576,
+  // sehingga 48 kolom terpotong di kanan. Untuk kasus itu set ke 42.
+  // null = pakai nilai default dari [paper].
+  static int? normalColsOverride;
+
+  // Rata tengah manual. Perintah rata tengah printer (ESC a) dihitung
+  // terhadap area cetak printer (mis. 80mm), bukan lebar kertas yang
+  // terpasang (mis. 58mm), sehingga teks rata tengah bergeser ke kanan
+  // dan terpotong. Saat aktif, rata tengah dihitung di app: teks diberi
+  // spasi di depan berdasarkan jumlah kolom kertas, dan logo ditaruh di
+  // tengah kanvas putih selebar kertas. Hanya memakai spasi dan data
+  // gambar biasa, tidak ada perintah ESC/POS tambahan, jadi aman di
+  // printer yang tidak mendukung GS L / GS W.
+  static bool softCenter = false;
+
+  static const String _kPaper = 'printer_paper';
+  static const String _kCols = 'printer_cols_override';
+  static const String _kSoft = 'printer_soft_center';
+
+  // ── Muat setting dari SharedPreferences ──────────────────────
+  //
+  // Dipanggil otomatis di awal setiap print (murah), jadi tidak perlu
+  // diinisialisasi di main(). Perubahan di halaman Pengaturan Printer
+  // langsung berlaku di print berikutnya.
+  static Future<void> loadSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      paper = PrinterPaper.fromName(prefs.getString(_kPaper));
+      softCenter = prefs.getBool(_kSoft) ?? false;
+      final cols = prefs.getInt(_kCols);
+      normalColsOverride = (cols == null || cols <= 0) ? null : cols;
+    } catch (_) {
+      // Pakai nilai yang sudah ada di memori
+    }
+  }
+
+  // ── Simpan setting ukuran kertas & rata tengah manual ────────
+  static Future<void> saveSettings({
+    required PrinterPaper paper,
+    bool softCenter = false,
+  }) async {
+    PrinterHelper.paper = paper;
+    PrinterHelper.softCenter = softCenter;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kPaper, paper.name);
+    await prefs.setBool(_kSoft, softCenter);
+  }
+
+  // ── Teks dengan rata tengah manual ───────────────────────────
+  //
+  // Pengganti generator.text(). Jika mode rata tengah manual aktif dan
+  // style meminta PosAlign.center, teks diberi spasi di depan agar
+  // berada di tengah kolom kertas (58mm: 32 kolom normal / 16 kolom
+  // double), lalu dicetak rata kiri. Selain itu perilaku sama persis.
+  static List<int> _gtext(
+    Generator g,
+    String text, {
+    PosStyles styles = const PosStyles(),
+    int linesAfter = 0,
+  }) {
+    if (softCenter && styles.align == PosAlign.center) {
+      final int cols =
+          styles.width == PosTextSize.size2 ? _doubleCols : _normalCols;
+      final int pad = (cols - text.length) ~/ 2;
+      if (pad > 0) text = ' ' * pad + text;
+      styles = styles.copyWith(align: PosAlign.left);
+    }
+    return g.text(text, styles: styles, linesAfter: linesAfter);
+  }
+
+  // ── Logo dengan rata tengah manual ───────────────────────────
+  //
+  // Mode manual: logo ditaruh di tengah kanvas putih selebar kertas
+  // (kolom normal x 12 dot), lalu dicetak rata kiri. Mode normal:
+  // perilaku lama (rata tengah printer).
+  static List<int> _gimage(Generator g, img.Image image) {
+    if (softCenter) {
+      final int canvasW = _normalCols * 12; // font A = 12 dot per karakter
+      if (image.width < canvasW) {
+        final canvas = img.Image(width: canvasW, height: image.height);
+        img.fill(canvas, color: img.ColorRgb8(255, 255, 255));
+        img.compositeImage(
+          canvas,
+          image,
+          dstX: (canvasW - image.width) ~/ 2,
+          dstY: 0,
+        );
+        return g.image(canvas, align: PosAlign.left);
+      }
+      return g.image(image, align: PosAlign.left);
+    }
+    return g.image(image, align: PosAlign.center);
+  }
+
+  // Karakter per baris untuk font normal (1x).
+  static int get _normalCols => normalColsOverride ?? paper.normalCols;
+
+  // Karakter per baris untuk font double width (2x).
+  static int get _doubleCols => _normalCols ~/ 2;
+
+  // Lebar logo, mengikuti jumlah kolom, kelipatan 8 (syarat raster ESC/POS).
+  static int get _logoWidth =>
+      ((paper.logoWidth * _normalCols ~/ paper.normalCols) ~/ 8) * 8;
+
   // ── Ambil logo untuk print ───────────────────────────────────
   //
   // Flow:
   //   1. Cek file lokal di app documents dir → pakai langsung jika ada
   //   2. Jika tidak ada → download dari [logoUrl] → simpan lokal → pakai
   //   3. Jika gagal semua → return null (cetak tanpa logo, graceful)
+  //
+  // File yang di-cache adalah file ASLI, resize dilakukan saat print
+  // sesuai ukuran kertas aktif, jadi ganti 58mm <-> 80mm tidak perlu
+  // clear cache.
   //
   // [logoFileName] — nama file saja, contoh: "logo_abc.png"
   // [logoUrl]      — full URL untuk download fallback
@@ -46,12 +200,12 @@ class PrinterHelper {
       }
 
       // ── Decode & proses untuk thermal ────────────────────────
-      // Resize max 200px width (proporsional), lalu grayscale
-      // agar hasil cetak bersih di kertas 58mm
+      // Resize sesuai lebar kertas (proporsional), lalu grayscale
+      // agar hasil cetak bersih.
       final decoded = img.decodeImage(imageBytes);
       if (decoded == null) return null;
 
-      final resized = img.copyResize(decoded, width: 200);
+      final resized = img.copyResize(decoded, width: _logoWidth);
       final grayscaled = img.grayscale(resized);
       return grayscaled;
     } catch (_) {
@@ -101,6 +255,53 @@ class PrinterHelper {
     return await PrintBluetoothThermal.connectionStatus;
   }
 
+  // ── Print tes lebar kertas ───────────────────────────────────
+  //
+  // Cetak penggaris karakter + garis tepi kiri/kanan untuk mengecek
+  // apakah ukuran kertas / jumlah kolom sudah pas di printer user.
+  //   • Tepi kiri terpotong  → kertas lebih sempit dari setting
+  //   • Tepi kanan terpotong → turunkan [normalColsOverride] (mis. 42)
+  static Future<bool> printWidthTest() async {
+    await loadSettings();
+    final profile = await CapabilityProfile.load();
+    final generator = Generator(paper.paperSize, profile);
+    List<int> bytes = [];
+
+    bytes += generator.reset();    bytes += _gtext(generator, 
+      'TES LEBAR ${paper.label.toUpperCase()}',
+      styles: const PosStyles(align: PosAlign.center, bold: true),
+    );
+    bytes += _gtext(generator, 'Kolom normal : $_normalCols');
+    bytes += _gtext(generator, 'Kolom double : $_doubleCols');
+    bytes += _gtext(generator, 'Rata tengah  : ${softCenter ? 'manual' : 'printer'}');
+    bytes += _gtext(generator, 
+      '[ TENGAH ]',
+      styles: const PosStyles(align: PosAlign.center, bold: true),
+    );
+    bytes += generator.hr();
+
+    final cols = _normalCols;
+    bytes += _gtext(generator, '|${'-' * (cols - 2)}|');
+    final digits = List.generate(cols, (i) => '${(i + 1) % 10}').join();
+    bytes += _gtext(generator, digits);
+    bytes += _gtext(generator, '|${'-' * (cols - 2)}|');
+    bytes += generator.hr();
+
+    final dcols = _doubleCols;
+    bytes += _gtext(generator, 
+      '[${'=' * (dcols - 2)}]',
+      styles: const PosStyles(
+        height: PosTextSize.size2,
+        width: PosTextSize.size2,
+      ),
+    );
+
+    bytes += generator.feed(1);
+    bytes += generator.cut();
+
+    return await PrintBluetoothThermal.writeBytes(bytes);
+  }
+
   // ── Print invoice (customer copy) ───────────────────────────
   //
   // [items] — setiap Map boleh mengandung field berikut:
@@ -136,6 +337,7 @@ class PrinterHelper {
     // ── Field opsional ──────────────────────────────────────────
     int copyCount = 0, // 0 = first print, >=1 = reprint
     double storeTax = 0, // dari dim_divisi.tax — jika > 0 tampilkan DPP & pajak
+    double ongkir = 0, // ongkos kirim — baris Ongkir hanya dicetak jika > 0
     String? voucherKode,
     String? npwp,
     String? invoiceNote, // dari dim_divisi.invoice_note
@@ -146,8 +348,9 @@ class PrinterHelper {
     String? logoUrl, // full URL untuk download fallback
     String? jamTransaksi, // jam transaksi dari created_date (HH:mm)
   }) async {
+    await loadSettings();
     final profile = await CapabilityProfile.load();
-    final generator = Generator(PaperSize.mm58, profile);
+    final generator = Generator(paper.paperSize, profile);
     List<int> bytes = [];
 
     // ── Sanitasi semua teks bebas sebelum diproses ke printer ───
@@ -164,7 +367,6 @@ class PrinterHelper {
 
     // ── RESET printer — pastikan mulai dari state bersih ────────
     bytes += generator.reset();
-
     // ── LOGO — sebelum nama toko ─────────────────────────────────
     // Cek lokal dulu, download jika belum ada, skip jika gagal
     if (logoFileName != null &&
@@ -176,18 +378,18 @@ class PrinterHelper {
         logoUrl: logoUrl,
       );
       if (logoImage != null) {
-        bytes += generator.image(logoImage, align: PosAlign.center);
+        bytes += _gimage(generator, logoImage);
         bytes += generator.feed(1);
       }
     }
 
     // ── HEADER — store name dengan word-wrap ─────────────────────
-    // Kertas 58mm double-size = ±16 karakter per baris.
+    // Double-size = setengah dari kolom normal (58mm: 16, 80mm: 24).
     // _wrapWords memastikan pecah di awal kata, bukan di tengah kata.
-    const int headerLineWidth = 16;
+    final int headerLineWidth = _doubleCols;
     final storeNameLines = _wrapWords(storeName, headerLineWidth);
     for (final line in storeNameLines) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         line,
         styles: const PosStyles(
           align: PosAlign.center,
@@ -199,16 +401,18 @@ class PrinterHelper {
     }
 
     if (storeAddress.isNotEmpty) {
-      bytes += generator.text(
-        storeAddress,
-        styles: const PosStyles(align: PosAlign.center),
-      );
+      for (final line in _wrapWords(storeAddress, _normalCols)) {
+        bytes += _gtext(generator, 
+          line,
+          styles: const PosStyles(align: PosAlign.center),
+        );
+      }
     }
 
     // NPWP
     final npwpText =
         (npwp != null && npwp.isNotEmpty) ? npwp : '0 00.000.000.0-000.000';
-    bytes += generator.text(
+    bytes += _gtext(generator, 
       'NPWP: $npwpText',
       styles: const PosStyles(align: PosAlign.center),
     );
@@ -217,7 +421,7 @@ class PrinterHelper {
 
     // ── FIX #4: RIBBON COPY — hanya muncul saat reprint ─────────
     if (copyCount >= 1) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         '*** COPY $copyCount ***',
         styles: const PosStyles(
           align: PosAlign.center,
@@ -230,17 +434,17 @@ class PrinterHelper {
     }
 
     // ── INFO TRANSAKSI ───────────────────────────────────────────
-    bytes += generator.text('No : $invoiceNumber');
-    bytes += generator.text('Tgl: $tanggal');
+    bytes += _gtext(generator, 'No : $invoiceNumber');
+    bytes += _gtext(generator, 'Tgl: $tanggal');
     if (jamTransaksi != null && jamTransaksi.isNotEmpty) {
-      bytes += generator.text('Jam: $jamTransaksi');
+      bytes += _gtext(generator, 'Jam: $jamTransaksi');
     }
-    bytes += generator.text('Kas: $kasir');
+    bytes += _gtext(generator, 'Kas: $kasir');
     if (memberNama.isNotEmpty) {
-      bytes += generator.text('Mbr: $memberNama');
+      bytes += _gtext(generator, 'Mbr: $memberNama');
     }
     if (keterangan != null && keterangan.isNotEmpty) {
-      bytes += generator.text('Ket: $keterangan');
+      bytes += _gtext(generator, 'Ket: $keterangan');
     }
 
     // ── FIX #3: Sales tipe / channel penjualan ───────────────────
@@ -248,7 +452,7 @@ class PrinterHelper {
     // Pass via parameter salesTipe. Contoh: "POS - OFFLINE"
     if (salesTipe != null && salesTipe.isNotEmpty) {
       bytes += generator.hr();
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         salesTipe.toUpperCase(),
         styles: const PosStyles(
           align: PosAlign.center,
@@ -263,7 +467,7 @@ class PrinterHelper {
     for (var item in items) {
       // Nama produk
       final namaProduk = _sanitizeForPrint(item['nama'] as String);
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         namaProduk,
         styles: const PosStyles(bold: true),
       );
@@ -272,11 +476,11 @@ class PrinterHelper {
       final qty = item['qty'];
       final hpj = _formatNumber(item['hpj']);
       final subtotal = _formatNumber(item['subtotal']);
-      bytes += generator.text('  $qty x $hpj = $subtotal');
+      bytes += _gtext(generator, '  $qty x $hpj = $subtotal');
 
       // Diskon (jika ada)
       if ((item['diskon_persen'] ?? 0) > 0) {
-        bytes += generator.text('  Diskon: ${item['diskon_persen']}%');
+        bytes += _gtext(generator, '  Diskon: ${item['diskon_persen']}%');
       } else if ((item['diskon_nominal'] ?? 0) > 0) {
         bytes += generator
             .text('  Diskon: ${_formatNumber(item['diskon_nominal'])}');
@@ -289,20 +493,20 @@ class PrinterHelper {
       if (packagesNotesRaw.isNotEmpty) {
         final packageLines = _buildPackageLines(packagesNotesRaw);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       } else {
         // Fallback: baca field isian/addon langsung dari item map
         final packageLines = _buildPackageLinesFromMap(item);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       }
 
       // Keterangan per item (jika ada)
       final itemKet = _sanitizeForPrint(item['keterangan'] as String? ?? '');
       if (itemKet.isNotEmpty) {
-        bytes += generator.text('  >> Note : $itemKet');
+        bytes += _gtext(generator, '  >> Note : $itemKet');
       }
     }
 
@@ -340,6 +544,19 @@ class PrinterHelper {
       ]);
     }
 
+    // Ongkir — dinamis: hanya tampil bila ada nilainya (> 0).
+    // `total` yang diterima sudah termasuk ongkir; DPP/pajak tanpa ongkir.
+    if (ongkir > 0) {
+      bytes += generator.row([
+        PosColumn(text: 'Ongkir', width: 6),
+        PosColumn(
+          text: _formatNumber(ongkir),
+          width: 6,
+          styles: const PosStyles(align: PosAlign.right),
+        ),
+      ]);
+    }
+
     bytes += generator.hr();
 
     // TOTAL — double size
@@ -368,7 +585,7 @@ class PrinterHelper {
     bytes += generator.hr();
 
     // ── Bayar ────────────────────────────────────────────────────
-    bytes += generator.text('Bayar :');
+    bytes += _gtext(generator, 'Bayar :');
     bytes += generator.row([
       PosColumn(text: caraBayar, width: 6),
       PosColumn(
@@ -425,10 +642,12 @@ class PrinterHelper {
         ? _sanitizeForPrint(
             invoiceNote.replaceAll(RegExp(r'<[^>]*>'), '').trim())
         : 'Terima kasih atas kunjungan Anda';
-    bytes += generator.text(
-      noteText,
-      styles: const PosStyles(align: PosAlign.center),
-    );
+    for (final line in _wrapWords(noteText, _normalCols)) {
+      bytes += _gtext(generator, 
+        line,
+        styles: const PosStyles(align: PosAlign.center),
+      );
+    }
 
     bytes += generator.feed(1);
     bytes += generator.cut();
@@ -461,8 +680,9 @@ class PrinterHelper {
     String? keterangan, // catatan transaksi (dari tr_invoice.keterangan)
     String? jamTransaksi, // jam transaksi dari created_date (HH:mm)
   }) async {
+    await loadSettings();
     final profile = await CapabilityProfile.load();
-    final generator = Generator(PaperSize.mm58, profile);
+    final generator = Generator(paper.paperSize, profile);
     List<int> bytes = [];
 
     // ── Sanitasi semua teks bebas sebelum diproses ke printer ───
@@ -475,9 +695,8 @@ class PrinterHelper {
 
     // ── RESET printer — pastikan mulai dari state bersih ────────
     bytes += generator.reset();
-
     // ── HEADER KITCHEN ───────────────────────────────────────────
-    bytes += generator.text(
+    bytes += _gtext(generator, 
       '*** KITCHEN ORDER ***',
       styles: const PosStyles(
         align: PosAlign.center,
@@ -486,10 +705,10 @@ class PrinterHelper {
     );
 
     // Store name dengan word-wrap (normal size, tidak double di kitchen)
-    const int kitchenHeaderWidth = 32;
+    final int kitchenHeaderWidth = _normalCols;
     final storeNameLines = _wrapWords(storeName, kitchenHeaderWidth);
     for (final line in storeNameLines) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         line,
         styles: const PosStyles(align: PosAlign.center, bold: true),
       );
@@ -499,7 +718,7 @@ class PrinterHelper {
 
     // ── RIBBON COPY KITCHEN — hanya saat reprint ─────────────────
     if (copyCount >= 1) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         '*** COPY $copyCount ***',
         styles: const PosStyles(
           align: PosAlign.center,
@@ -512,21 +731,21 @@ class PrinterHelper {
     }
 
     // ── INFO ORDER ───────────────────────────────────────────────
-    bytes += generator.text('No : $invoiceNumber');
-    bytes += generator.text('Tgl: $tanggal');
+    bytes += _gtext(generator, 'No : $invoiceNumber');
+    bytes += _gtext(generator, 'Tgl: $tanggal');
     if (jamTransaksi != null && jamTransaksi.isNotEmpty) {
-      bytes += generator.text('Jam: $jamTransaksi');
+      bytes += _gtext(generator, 'Jam: $jamTransaksi');
     }
-    bytes += generator.text('Kas: $kasir');
+    bytes += _gtext(generator, 'Kas: $kasir');
     if (memberNama.isNotEmpty) {
-      bytes += generator.text('Mbr: $memberNama');
+      bytes += _gtext(generator, 'Mbr: $memberNama');
     }
     if (keterangan != null && keterangan.isNotEmpty) {
-      bytes += generator.text('Ket: $keterangan');
+      bytes += _gtext(generator, 'Ket: $keterangan');
     }
 
     if (tableInfo != null && tableInfo.isNotEmpty) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         'Meja: $tableInfo',
         styles: const PosStyles(bold: true),
       );
@@ -535,7 +754,7 @@ class PrinterHelper {
     // ── Channel / tipe order ─────────────────────────────────────
     if (salesTipe != null && salesTipe.isNotEmpty) {
       bytes += generator.hr();
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         salesTipe.toUpperCase(),
         styles: const PosStyles(
           align: PosAlign.center,
@@ -550,10 +769,10 @@ class PrinterHelper {
 
     // ── ITEM LIST (tanpa harga) ──────────────────────────────────
     //
-    // Lebar kertas 58mm normal size = ~32 char per baris.
+    // Lebar karakter normal size mengikuti kertas (58mm: 32, 80mm: 48).
     // Format: baris pertama  "1 x Nama Awal"
     //         baris lanjutan "    Nama Lanjutan"
-    const int kitchenLineWidth = 32; // char per baris untuk normal size
+    final int kitchenLineWidth = _normalCols;
     for (int idx = 0; idx < items.length; idx++) {
       final item = items[idx];
       final qty = item['qty'];
@@ -566,7 +785,7 @@ class PrinterHelper {
 
       for (int i = 0; i < namaLines.length; i++) {
         final lineText = (i == 0 ? prefix : prefixBlank) + namaLines[i];
-        bytes += generator.text(
+        bytes += _gtext(generator, 
           lineText,
           styles: const PosStyles(
             bold: true,
@@ -582,26 +801,26 @@ class PrinterHelper {
         final packageLines =
             _buildPackageLines(packagesNotesRaw, showAddonPrice: false);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       } else {
         final packageLines =
             _buildPackageLinesFromMap(item, showAddonPrice: false);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       }
 
       // Catatan item (jika ada kolom 'note' per item)
       final itemNote = _sanitizeForPrint(item['note'] as String? ?? '');
       if (itemNote.isNotEmpty) {
-        bytes += generator.text('  >> Note: $itemNote');
+        bytes += _gtext(generator, '  >> Note: $itemNote');
       }
 
       // Keterangan per item (dari kolom keterangan temp_invoice / tr_invoicedetil)
       final itemKet = _sanitizeForPrint(item['keterangan'] as String? ?? '');
       if (itemKet.isNotEmpty) {
-        bytes += generator.text('  >> Note: $itemKet');
+        bytes += _gtext(generator, '  >> Note: $itemKet');
       }
 
       // ── Pemisah antar item (garis hr + jarak baris kosong) ──
@@ -614,7 +833,7 @@ class PrinterHelper {
 
     // ── Catatan order keseluruhan ────────────────────────────────
     if (orderNote != null && orderNote.isNotEmpty) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         'Catatan: $orderNote',
         styles: const PosStyles(bold: true),
       );
@@ -651,6 +870,7 @@ class PrinterHelper {
     required double nominalBayar,
     required double kembalian,
     double storeTax = 0,
+    double ongkir = 0, // hanya dipakai customer copy
     String? voucherKode,
     String? npwp,
     String? invoiceNote,
@@ -681,6 +901,7 @@ class PrinterHelper {
       nominalBayar: nominalBayar,
       kembalian: kembalian,
       storeTax: storeTax,
+      ongkir: ongkir,
       voucherKode: voucherKode,
       npwp: npwp,
       invoiceNote: invoiceNote,
@@ -752,8 +973,9 @@ class PrinterHelper {
     String? logoUrl,
     String? jamTransaksi, // jam transaksi dari created_date (HH:mm)
   }) async {
+    await loadSettings();
     final profile = await CapabilityProfile.load();
-    final generator = Generator(PaperSize.mm58, profile);
+    final generator = Generator(paper.paperSize, profile);
     List<int> bytes = [];
 
     // ── Sanitasi semua teks bebas sebelum diproses ke printer ───
@@ -767,7 +989,6 @@ class PrinterHelper {
 
     // ── RESET printer — pastikan mulai dari state bersih ────────
     bytes += generator.reset();
-
     // ── LOGO ─────────────────────────────────────────────────────
     if (logoFileName != null &&
         logoFileName.isNotEmpty &&
@@ -778,13 +999,13 @@ class PrinterHelper {
         logoUrl: logoUrl,
       );
       if (logoImage != null) {
-        bytes += generator.image(logoImage, align: PosAlign.center);
+        bytes += _gimage(generator, logoImage);
         bytes += generator.feed(1);
       }
     }
 
     // ── HEADER PENDING ───────────────────────────────────────────
-    bytes += generator.text(
+    bytes += _gtext(generator, 
       '*** PENDING ORDER ***',
       styles: const PosStyles(
         align: PosAlign.center,
@@ -793,10 +1014,10 @@ class PrinterHelper {
     );
 
     // Store name (double size, word-wrap)
-    const int headerLineWidth = 16;
+    final int headerLineWidth = _doubleCols;
     final storeNameLines = _wrapWords(storeName, headerLineWidth);
     for (final line in storeNameLines) {
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         line,
         styles: const PosStyles(
           align: PosAlign.center,
@@ -808,15 +1029,17 @@ class PrinterHelper {
     }
 
     if (storeAddress.isNotEmpty) {
-      bytes += generator.text(
-        storeAddress,
-        styles: const PosStyles(align: PosAlign.center),
-      );
+      for (final line in _wrapWords(storeAddress, _normalCols)) {
+        bytes += _gtext(generator, 
+          line,
+          styles: const PosStyles(align: PosAlign.center),
+        );
+      }
     }
 
     final npwpText =
         (npwp != null && npwp.isNotEmpty) ? npwp : '0 00.000.000.0-000.000';
-    bytes += generator.text(
+    bytes += _gtext(generator, 
       'NPWP: $npwpText',
       styles: const PosStyles(align: PosAlign.center),
     );
@@ -824,23 +1047,23 @@ class PrinterHelper {
     bytes += generator.hr();
 
     // ── INFO TRANSAKSI ───────────────────────────────────────────
-    bytes += generator.text('No : $invoiceNumber');
-    bytes += generator.text('Tgl: $tanggal');
+    bytes += _gtext(generator, 'No : $invoiceNumber');
+    bytes += _gtext(generator, 'Tgl: $tanggal');
     if (jamTransaksi != null && jamTransaksi.isNotEmpty) {
-      bytes += generator.text('Jam: $jamTransaksi');
+      bytes += _gtext(generator, 'Jam: $jamTransaksi');
     }
-    bytes += generator.text('Kas: $kasir');
+    bytes += _gtext(generator, 'Kas: $kasir');
     if (memberNama.isNotEmpty) {
-      bytes += generator.text('Mbr: $memberNama');
+      bytes += _gtext(generator, 'Mbr: $memberNama');
     }
     if (keterangan != null && keterangan.isNotEmpty) {
-      bytes += generator.text('Ket: $keterangan');
+      bytes += _gtext(generator, 'Ket: $keterangan');
     }
 
     // ── Channel / tipe order ─────────────────────────────────────
     if (salesTipe != null && salesTipe.isNotEmpty) {
       bytes += generator.hr();
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         salesTipe.toUpperCase(),
         styles: const PosStyles(
           align: PosAlign.center,
@@ -856,7 +1079,7 @@ class PrinterHelper {
     for (var item in items) {
       // Nama produk
       final namaProduk = _sanitizeForPrint(item['nama'] as String);
-      bytes += generator.text(
+      bytes += _gtext(generator, 
         namaProduk,
         styles: const PosStyles(bold: true),
       );
@@ -865,11 +1088,11 @@ class PrinterHelper {
       final qty = item['qty'];
       final hpj = _formatNumber(item['hpj']);
       final subtotal = _formatNumber(item['subtotal']);
-      bytes += generator.text('  $qty x $hpj = $subtotal');
+      bytes += _gtext(generator, '  $qty x $hpj = $subtotal');
 
       // Diskon (jika ada)
       if ((item['diskon_persen'] ?? 0) > 0) {
-        bytes += generator.text('  Diskon: ${item['diskon_persen']}%');
+        bytes += _gtext(generator, '  Diskon: ${item['diskon_persen']}%');
       } else if ((item['diskon_nominal'] ?? 0) > 0) {
         bytes += generator
             .text('  Diskon: ${_formatNumber(item['diskon_nominal'])}');
@@ -882,19 +1105,19 @@ class PrinterHelper {
       if (packagesNotesRaw.isNotEmpty) {
         final packageLines = _buildPackageLines(packagesNotesRaw);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       } else {
         final packageLines = _buildPackageLinesFromMap(item);
         for (final line in packageLines) {
-          bytes += generator.text(line);
+          bytes += _gtext(generator, line);
         }
       }
 
       // Keterangan per item (jika ada)
       final itemKet = _sanitizeForPrint(item['keterangan'] as String? ?? '');
       if (itemKet.isNotEmpty) {
-        bytes += generator.text('  >> Note : $itemKet');
+        bytes += _gtext(generator, '  >> Note : $itemKet');
       }
     }
 
@@ -960,7 +1183,7 @@ class PrinterHelper {
     bytes += generator.hr();
 
     // ── Keterangan belum dibayar — pengganti section Bayar/Kembali ──
-    bytes += generator.text(
+    bytes += _gtext(generator, 
       '--- Belum Dibayar ---',
       styles: const PosStyles(
         align: PosAlign.center,
@@ -975,10 +1198,12 @@ class PrinterHelper {
         ? _sanitizeForPrint(
             invoiceNote.replaceAll(RegExp(r'<[^>]*>'), '').trim())
         : 'Terima kasih atas kunjungan Anda';
-    bytes += generator.text(
-      noteText,
-      styles: const PosStyles(align: PosAlign.center),
-    );
+    for (final line in _wrapWords(noteText, _normalCols)) {
+      bytes += _gtext(generator, 
+        line,
+        styles: const PosStyles(align: PosAlign.center),
+      );
+    }
 
     bytes += generator.feed(1);
     bytes += generator.cut();
@@ -990,13 +1215,24 @@ class PrinterHelper {
   //
   // [maxWidth] = maks jumlah karakter per baris.
   // Pindah baris selalu di awal kata, bukan di tengah.
+  // Kata yang lebih panjang dari [maxWidth] dipecah paksa.
   static List<String> _wrapWords(String text, int maxWidth) {
     if (maxWidth <= 0) return [text];
     final words = text.split(' ');
     final List<String> lines = [];
     String current = '';
 
-    for (final word in words) {
+    for (var word in words) {
+      // Kata tunggal lebih panjang dari satu baris → pecah paksa
+      while (word.length > maxWidth) {
+        if (current.isNotEmpty) {
+          lines.add(current);
+          current = '';
+        }
+        lines.add(word.substring(0, maxWidth));
+        word = word.substring(maxWidth);
+      }
+
       if (current.isEmpty) {
         current = word;
       } else if ((current.length + 1 + word.length) <= maxWidth) {
@@ -1114,7 +1350,7 @@ class PrinterHelper {
   // code page terbatas (mis. CP437/CP1252). Karakter "smart"
   // typographic (smart quote, en/em dash, ellipsis) atau emoji
   // dari autocorrect keyboard TIDAK ada di code page itu, dan
-  // generator.text() akan throw:
+  // pemanggilan text() akan throw:
   //   "Invalid argument (string): Contains invalid characters."
   //
   // Fungsi ini:

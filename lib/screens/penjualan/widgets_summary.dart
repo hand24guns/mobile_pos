@@ -195,16 +195,21 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
     final isCash = _isCashCaraBayarId(state.caraBayarID);
     final isNonCash = state.caraBayarID != 0 && !isCash;
 
+    // Total yang dibayar = total barang (gross - diskon) + ongkir.
+    // DPP & pajak tetap dari barang saja (ongkir bukan objek pajak).
+    final grandTotal = state.total + _ongkir;
+
     // Non-cash: nominal selalu mengikuti total (termasuk saat total berubah
     // karena tambah/hapus item, voucher, ganti channel, dsb).
-    if (isNonCash && state.nominalBayar != state.total) {
+    if (isNonCash && state.nominalBayar != grandTotal) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         final s = ref.read(penjualanProvider);
         if (_isCashCaraBayarId(s.caraBayarID)) return; // keburu pindah ke cash
-        ref.read(penjualanProvider.notifier).setNominalBayar(s.total);
+        final gt = s.total + _ongkir;
+        ref.read(penjualanProvider.notifier).setNominalBayar(gt);
         _nominalController.text =
-            CurrencyInputFormatter.thousands(s.total.toStringAsFixed(0));
+            CurrencyInputFormatter.thousands(gt.toStringAsFixed(0));
       });
     }
 
@@ -235,7 +240,7 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
                 ),
               ),
               Text(
-                'Rp ${CurrencyFormat.format(state.total)}',
+                'Rp ${CurrencyFormat.format(grandTotal)}',
                 style: TextStyle(
                   fontWeight: FontWeight.bold,
                   fontSize: _labelFontSize,
@@ -326,6 +331,38 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
               ),
           ],
 
+          // Ongkir — hanya tampil bila ada (> 0). Tap untuk ubah.
+          if (_ongkir > 0) ...[
+            const SizedBox(height: 3),
+            InkWell(
+              onTap: _showOngkirDialog,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.local_shipping_outlined,
+                        size: _smallFontSize + 3,
+                        color: Colors.teal.shade700,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Ongkir',
+                        style: TextStyle(color: Colors.teal.shade700),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    'Rp ${CurrencyFormat.format(_ongkir)}',
+                    style: TextStyle(color: Colors.teal.shade700),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
           SizedBox(height: compact ? 6 : 8),
 
           // Cara Bayar
@@ -345,7 +382,7 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
             onChanged: (val) {
               if (val != null) {
                 ref.read(penjualanProvider.notifier).setCaraBayar(val);
-                final currentTotal = ref.read(penjualanProvider).total;
+                final currentTotal = ref.read(penjualanProvider).total + _ongkir;
                 _nominalController.text = CurrencyInputFormatter.thousands(
                   currentTotal.toStringAsFixed(0),
                 );

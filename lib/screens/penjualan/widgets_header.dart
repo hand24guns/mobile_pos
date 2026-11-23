@@ -202,79 +202,12 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                 ),
               ),
               const SizedBox(width: 8),
-              // Voucher badge
-              Stack(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: _showVoucherDialog,
-                    icon: const Icon(
-                      Icons.confirmation_number_outlined,
-                      size: 16,
-                    ),
-                    label: const Text('Voucher'),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 9,
-                      ),
-                      foregroundColor:
-                          _activeVoucher.isNotEmpty ? Colors.indigo : null,
-                      side: _activeVoucher.isNotEmpty
-                          ? const BorderSide(color: Colors.indigo)
-                          : null,
-                    ),
-                  ),
-                  if (_activeVoucher.isNotEmpty)
-                    Positioned(
-                      right: 0,
-                      top: 0,
-                      child: Container(
-                        width: 8,
-                        height: 8,
-                        decoration: const BoxDecoration(
-                          color: Colors.indigo,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: _showReturDialog,
-                icon: const Icon(Icons.assignment_return_outlined, size: 16),
-                label: const Text('Retur'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.red,
-                  side: const BorderSide(color: Colors.red),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              // Box / Kemasan (override pemakaian box)
-              _buildKemasanButton(iconSize: 16, hPad: 10, vPad: 9),
-              const SizedBox(width: 8),
-              // Tambah Item — insert baris baru terpisah, tidak merge
-              // dengan baris produk yang sama (dipakai a.l. untuk item gratis)
-              OutlinedButton.icon(
-                onPressed: _showAddItemSheet,
-                icon: const Icon(Icons.add_circle_outline, size: 16),
-                label: const Text('Tambah'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.green.shade700,
-                  side: BorderSide(color: Colors.green.shade700),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
-                  ),
-                ),
-              ),
+              _buildAksiButton(iconSize: 16, hPad: 14, vPad: 9),
             ],
           ),
+          _buildVoucherIndicator(),
           _buildKemasanIndicator(),
+          _buildOngkirIndicator(),
           const SizedBox(height: 6),
 
           // ── Baris 4: Keterangan | Cari SKU (2 kolom dalam 1 baris) ──
@@ -496,94 +429,17 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                 ),
               ),
               SizedBox(width: ultraCompact ? 4 : 6),
-              // Voucher — tetap tombol berlabel (bukan ikon polos)
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: _showVoucherDialog,
-                    icon: Icon(
-                      Icons.confirmation_number_outlined,
-                      size: iconSize,
-                    ),
-                    label: Text(
-                      'Voucher',
-                      style: TextStyle(fontSize: smallFont),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: ultraCompact ? 6 : 8,
-                        vertical: fieldVPad,
-                      ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      foregroundColor:
-                          _activeVoucher.isNotEmpty ? Colors.indigo : null,
-                      side: _activeVoucher.isNotEmpty
-                          ? const BorderSide(color: Colors.indigo)
-                          : null,
-                    ),
-                  ),
-                  if (_activeVoucher.isNotEmpty)
-                    Positioned(
-                      right: 0,
-                      top: 0,
-                      child: Container(
-                        width: 7,
-                        height: 7,
-                        decoration: const BoxDecoration(
-                          color: Colors.indigo,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              SizedBox(width: ultraCompact ? 4 : 6),
-              // Retur — tetap tombol berlabel
-              OutlinedButton.icon(
-                onPressed: _showReturDialog,
-                icon: Icon(Icons.assignment_return_outlined, size: iconSize),
-                label: Text('Retur', style: TextStyle(fontSize: smallFont)),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.red,
-                  side: const BorderSide(color: Colors.red),
-                  padding: EdgeInsets.symmetric(
-                    horizontal: ultraCompact ? 6 : 8,
-                    vertical: fieldVPad,
-                  ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-              ),
-              SizedBox(width: ultraCompact ? 4 : 6),
-              // Box / Kemasan
-              _buildKemasanButton(
+              _buildAksiButton(
                 iconSize: iconSize,
-                hPad: ultraCompact ? 6 : 8,
+                hPad: ultraCompact ? 8 : 10,
                 vPad: fieldVPad,
-                shrink: true,
-              ),
-              SizedBox(width: ultraCompact ? 4 : 6),
-              // Tambah Item
-              OutlinedButton.icon(
-                onPressed: _showAddItemSheet,
-                icon: Icon(Icons.add_circle_outline, size: iconSize),
-                label: Text('Tambah', style: TextStyle(fontSize: smallFont)),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.green.shade700,
-                  side: BorderSide(color: Colors.green.shade700),
-                  padding: EdgeInsets.symmetric(
-                    horizontal: ultraCompact ? 6 : 8,
-                    vertical: fieldVPad,
-                  ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
+                fontSize: smallFont,
               ),
             ],
           ),
+          _buildVoucherIndicator(),
           _buildKemasanIndicator(),
+          _buildOngkirIndicator(),
           SizedBox(height: rowGap),
 
           // ── Baris C: Keterangan | SKU Search (2-kolom) ──

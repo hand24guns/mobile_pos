@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +42,7 @@ part 'widgets_header.dart';
 part 'widgets_grid.dart';
 part 'widgets_cart.dart';
 part 'widgets_summary.dart';
+part 'widgets_aksi.dart';
 part 'kemasan.dart';
 
 class PenjualanScreen extends ConsumerStatefulWidget {
@@ -65,6 +66,14 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // Default false → _focusSku() memberi fokus tanpa membuka keyboard.
   bool _skuKeyboardVisible = false;
   String _activeVoucher = '';
+
+  // ── Ongkir transaksi berjalan (0 = tanpa ongkir) ───────────────
+  // Disimpan di state layar & dikirim ke server saat bayar (prosesBayar).
+  // Bukan data per item, jadi tidak lewat temp_invoice / _runCartMutation.
+  // Bukan objek pajak: DPP & pajak dihitung dari item saja.
+  // CATATAN: belum ikut tersimpan di pending order (ditunda) —
+  // ongkir hilang saat Pending lalu Retrieve.
+  double _ongkir = 0;
 
   // ── Kemasan / Box (override kasir) ─────────────────────────────
   // State minimal: apakah ada override aktif + ringkasan untuk indikator.

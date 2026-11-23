@@ -18,6 +18,12 @@ extension PenjualanPaymentX on _PenjualanScreenState {
   Future<void> _prosesBayar() async {
     var state = ref.read(penjualanProvider);
 
+    // Ongkir ditangkap di awal: _resetTransaksi() akan mengosongkan _ongkir,
+    // sedangkan dialog sukses / print masih butuh nilainya.
+    // Retur tidak membawa ongkir (server juga mengabaikan).
+    final ongkir = state.returSource.isNotEmpty ? 0.0 : _ongkir;
+    final grandTotal = state.total + ongkir; // total barang + ongkir
+
     if (state.items.isEmpty) {
       ScaffoldMessenger.of(
         context,
@@ -33,14 +39,14 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     // Non-cash: nominal bayar SELALU = total (tidak ada kembalian),
     // supaya nilai payment tidak selisih dengan total.
     if (!_isCashCaraBayarId(state.caraBayarID) &&
-        state.nominalBayar != state.total) {
-      ref.read(penjualanProvider.notifier).setNominalBayar(state.total);
+        state.nominalBayar != grandTotal) {
+      ref.read(penjualanProvider.notifier).setNominalBayar(grandTotal);
       _nominalController.text = CurrencyInputFormatter.thousands(
-        state.total.toStringAsFixed(0),
+        grandTotal.toStringAsFixed(0),
       );
       state = ref.read(penjualanProvider); // baca ulang state terbaru
     }
-    if (state.nominalBayar < state.total) {
+    if (state.nominalBayar < grandTotal) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Nominal bayar kurang dari total')),
       );
@@ -59,11 +65,31 @@ extension PenjualanPaymentX on _PenjualanScreenState {
               children: [
                 const Text('Total'),
                 Text(
-                  'Rp ${CurrencyFormat.format(state.total)}',
+                  'Rp ${CurrencyFormat.format(grandTotal)}',
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
               ],
             ),
+            if (ongkir > 0)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    '  (termasuk ongkir)',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.grey.shade600,
+                    ),
+                  ),
+                  Text(
+                    'Rp ${CurrencyFormat.format(ongkir)}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.grey.shade600,
+                    ),
+                  ),
+                ],
+              ),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -80,7 +106,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                   style: TextStyle(fontWeight: FontWeight.bold),
                 ),
                 Text(
-                  'Rp ${CurrencyFormat.format(state.nominalBayar - state.total)}',
+                  'Rp ${CurrencyFormat.format(state.nominalBayar - grandTotal)}',
                   style: const TextStyle(
                     fontWeight: FontWeight.bold,
                     fontSize: 18,
@@ -149,6 +175,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         deviceToken: _deviceToken,
         keterangan: _keteranganController.text.trim(),
         pendingOrderId: _activePendingOrderID ?? 0,
+        ongkir: ongkir,
       );
 
       if (mounted) Navigator.pop(context); // tutup loading
@@ -189,6 +216,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                     invoiceNumber: state.number,
                     kembalian: (kembalian as num).toDouble(),
                     currentState: state,
+                    ongkir: ongkir,
                   ),
                   icon: const Icon(Icons.share, size: 18),
                   label: const Text('Share ...'),
@@ -214,6 +242,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                         kembalian: (kembalian as num).toDouble(),
                         caraBayar: caraBayar,
                         currentState: state,
+                        ongkir: ongkir,
                       );
                       // Pending order (jika ada) sudah di-void atomic di
                       // server saat prosesBayar sukses — di sini cukup
@@ -242,6 +271,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                         kembalian: (kembalian as num).toDouble(),
                         caraBayar: caraBayar,
                         currentState: state,
+                        ongkir: ongkir,
                         isKitchenMode: false,
                       );
                       if (mounted) {
@@ -308,6 +338,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required String invoiceNumber,
     required double kembalian,
     required PenjualanState currentState,
+    double ongkir = 0,
   }) async {
     // ── URL landing page di webapp ───────────────────────────
     // Ambil base URL dari ApiService (contoh: 'http://192.168.1.1/pos/api')
@@ -331,7 +362,12 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     sb.writeln('*INVOICE:* $invoiceNumber');
     sb.writeln('Toko: *${currentState.storeName}*');
     sb.writeln('Tanggal: $tanggalStr');
-    sb.writeln('Total: *Rp ${CurrencyFormat.format(currentState.total)}*');
+    if (ongkir > 0) {
+      sb.writeln('Ongkir: Rp ${CurrencyFormat.format(ongkir)}');
+    }
+    sb.writeln(
+      'Total: *Rp ${CurrencyFormat.format(currentState.total + ongkir)}*',
+    );
     sb.writeln('');
     sb.writeln('Lihat invoice:');
     sb.write(landingUrl);
@@ -395,6 +431,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
     _setState(() {
       _activeVoucher = '';
+      _ongkir = 0;
       _activePendingOrderID = null;
       _activePendingLabel = '';
     });
@@ -434,6 +471,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required String caraBayar,
     required PenjualanState currentState,
     bool isKitchenMode = false,
+    double ongkir = 0, // nilai ongkir transaksi (0 = tidak dicetak)
   }) async {
     // ── Tangkap keterangan SEBELUM await apa pun ─────────────────
     // _resetTransaksi() (yang membersihkan _keteranganController)
@@ -530,7 +568,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           items: items,
           gross: currentState.gross,
           diskon: currentState.diskon,
-          total: currentState.total,
+          // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
+          total: currentState.total + ongkir,
+          ongkir: ongkir,
           dpp: currentState.dpp,
           pajak: currentState.pajak,
           caraBayar: caraBayar,
@@ -587,7 +627,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           items: items,
           gross: currentState.gross,
           diskon: currentState.diskon,
-          total: currentState.total,
+          // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
+          total: currentState.total + ongkir,
+          ongkir: ongkir,
           dpp: currentState.dpp,
           pajak: currentState.pajak,
           caraBayar: caraBayar,
@@ -626,12 +668,14 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required double kembalian,
     required String caraBayar,
     required PenjualanState currentState,
+    double ongkir = 0,
   }) =>
       _handlePrint(
         invoiceNumber: invoiceNumber,
         kembalian: kembalian,
         caraBayar: caraBayar,
         currentState: currentState,
+        ongkir: ongkir,
       );
 
   // ============================================================
@@ -644,6 +688,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required double kembalian,
     required String caraBayar,
     required PenjualanState currentState,
+    double ongkir = 0,
   }) async {
     // Bottom sheet hanya MENGEMBALIKAN pilihan kasir (customer/kitchen/both),
     // tidak langsung memanggil fungsi print di dalam onTap. Print yang
@@ -728,6 +773,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           kembalian: kembalian,
           caraBayar: caraBayar,
           currentState: currentState,
+          ongkir: ongkir,
           isKitchenMode: false,
         );
         break;
@@ -747,6 +793,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           kembalian: kembalian,
           caraBayar: caraBayar,
           currentState: currentState,
+          ongkir: ongkir,
           isKitchenMode: true,
         );
         break;
