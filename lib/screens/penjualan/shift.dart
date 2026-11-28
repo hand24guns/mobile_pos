@@ -228,11 +228,9 @@ extension PenjualanShiftX on _PenjualanScreenState {
     );
 
     if (shiftID == 0 && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Gagal buka shift'),
-          backgroundColor: Colors.red,
-        ),
+      await _showErrorAlert(
+        'Gagal membuka shift. Silakan coba lagi.',
+        title: 'Gagal Buka Shift',
       );
     }
     return shiftID;
@@ -475,11 +473,9 @@ extension PenjualanShiftX on _PenjualanScreenState {
         ),
       );
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Gagal menutup shift'),
-          backgroundColor: Colors.red,
-        ),
+      await _showErrorAlert(
+        'Gagal menutup shift. Silakan coba lagi.',
+        title: 'Gagal Tutup Shift',
       );
     }
   }

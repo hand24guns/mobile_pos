@@ -8,9 +8,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
     final state = ref.read(penjualanProvider);
 
     if (state.items.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Belum ada produk')));
+      await _showWarningAlert(
+        'Tambahkan produk terlebih dahulu sebelum menyimpan pending order.',
+        title: 'Belum Ada Produk',
+      );
       return;
     }
 
@@ -73,28 +74,20 @@ extension PenjualanPendingX on _PenjualanScreenState {
     );
 
     if (res['success'] == true) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              pendingOrderID != null
-                  ? 'Pending order diperbarui'
-                  : 'Order disimpan sebagai pending',
-            ),
-            backgroundColor: Colors.orange,
-          ),
-        );
-      }
+      _showInfoToast(
+        pendingOrderID != null
+            ? 'Pending order diperbarui'
+            : 'Order disimpan sebagai pending',
+        backgroundColor: Colors.orange.shade800,
+        icon: Icons.pause_circle_outline_rounded,
+      );
       _setState(() => _activePendingOrderID = null);
       await _resetTransaksi();
     } else {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(res['message'] ?? 'Gagal simpan pending'),
-          ),
-        );
-      }
+      await _showErrorAlert(
+        res['message']?.toString() ?? 'Gagal simpan pending',
+        title: 'Gagal Simpan Pending',
+      );
     }
   }
 
@@ -108,11 +101,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
     );
 
     if (orders.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Tidak ada pending order')),
-        );
-      }
+      await _showWarningAlert(
+        'Saat ini tidak ada pending order untuk outlet ini.',
+        title: 'Tidak Ada Pending Order',
+      );
       return;
     }
     if (!mounted) return;
@@ -267,17 +259,15 @@ extension PenjualanPendingX on _PenjualanScreenState {
                                       context); // Tutup bottom sheet aktif
                                 final ok = await _deletePending(
                                     int.parse(order['id'].toString()));
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        ok
-                                            ? 'Request void pending order diajukan'
-                                            : 'Gagal mengajukan void pending order',
-                                      ),
-                                      backgroundColor:
-                                          ok ? Colors.orange : Colors.red,
-                                    ),
+                                if (ok) {
+                                  _showInfoToast(
+                                    'Request void pending order diajukan',
+                                    backgroundColor: Colors.orange.shade800,
+                                  );
+                                } else {
+                                  await _showErrorAlert(
+                                    'Gagal mengajukan void pending order.',
+                                    title: 'Gagal Ajukan Void',
                                   );
                                 }
                                 if (mounted) {
@@ -310,11 +300,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
         deviceToken: _deviceToken,
       );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Gagal retrieve order: $e')),
-        );
-      }
+      await _showErrorAlert(
+        'Gagal retrieve order: $e',
+        title: 'Gagal Retrieve Order',
+      );
       return;
     }
 
@@ -342,9 +331,11 @@ extension PenjualanPendingX on _PenjualanScreenState {
       final memberID = res['member_id'];
       if (memberID != null && int.parse(memberID.toString()) > 0) {
         _memberController.text = res['member'] ?? '';
-        ref
-            .read(penjualanProvider.notifier)
-            .setMember(int.parse(memberID.toString()), member);
+        ref.read(penjualanProvider.notifier).setMember(
+              int.parse(memberID.toString()),
+              member,
+              memberEmail: (res['member_email'] ?? '').toString().trim(),
+            );
       } else {
         _memberController.clear();
         ref.read(penjualanProvider.notifier).setMember(null, '');
@@ -358,7 +349,9 @@ extension PenjualanPendingX on _PenjualanScreenState {
       _loadImageProducts();
 
       // Simpan ID pending order yang sedang aktif agar bisa di-update (bukan insert baru)
+      // Bersihkan voucher dari keranjang sebelumnya agar tidak terbawa ke order pending
       _setState(() {
+        _activeVoucher = '';
         _activePendingOrderID = salesOrderID;
         _activePendingLabel = res['order_nama'] as String? ?? '';
       });
@@ -373,24 +366,12 @@ extension PenjualanPendingX on _PenjualanScreenState {
       // Fokus ke SKU setelah retrieve agar scanner langsung bisa scan item berikutnya
       _focusSku();
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Order berhasil di-retrieve'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
+      _showSuccessToast('Order berhasil di-retrieve');
     } else {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              res['message']?.toString() ?? 'Gagal retrieve order',
-            ),
-          ),
-        );
-      }
+      await _showErrorAlert(
+        res['message']?.toString() ?? 'Gagal retrieve order',
+        title: 'Gagal Retrieve Order',
+      );
     }
   }
 
@@ -533,16 +514,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
       final prefs = await SharedPreferences.getInstance();
       final savedMac = prefs.getString('printer_mac');
       if (savedMac == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Belum ada printer terhubung. Buka pengaturan printer.',
-              ),
-              backgroundColor: Colors.orange,
-            ),
-          );
-        }
+        await _showWarningAlert(
+          'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
+          title: 'Printer Belum Terhubung',
+        );
         return null;
       }
       await PrinterHelper.connect(savedMac);
@@ -556,14 +531,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
     );
 
     if (itemsRes['success'] != true) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Gagal ambil data item'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      await _showErrorAlert(
+        'Gagal mengambil data item pending order.',
+        title: 'Gagal Memuat Data',
+      );
       return null;
     }
 
@@ -673,20 +644,9 @@ extension PenjualanPendingX on _PenjualanScreenState {
             (d['jamTransaksi'] as String).isNotEmpty ? d['jamTransaksi'] : null,
       );
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Print Customer pending berhasil!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
+      _showSuccessToast('Print Customer pending berhasil!');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Gagal print: $e')));
-      }
+      await _showErrorAlert('Gagal print: $e', title: 'Print Gagal');
     }
   }
 
@@ -713,20 +673,12 @@ extension PenjualanPendingX on _PenjualanScreenState {
             (d['jamTransaksi'] as String).isNotEmpty ? d['jamTransaksi'] : null,
       );
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Print Kitchen pending berhasil!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
+      _showSuccessToast('Print Kitchen pending berhasil!');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Gagal print kitchen: $e')));
-      }
+      await _showErrorAlert(
+        'Gagal print kitchen: $e',
+        title: 'Print Kitchen Gagal',
+      );
     }
   }
 
@@ -783,20 +735,9 @@ extension PenjualanPendingX on _PenjualanScreenState {
             (d['jamTransaksi'] as String).isNotEmpty ? d['jamTransaksi'] : null,
       );
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Print Customer + Kitchen pending berhasil!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
+      _showSuccessToast('Print Customer + Kitchen pending berhasil!');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Gagal print: $e')));
-      }
+      await _showErrorAlert('Gagal print: $e', title: 'Print Gagal');
     }
   }
 }

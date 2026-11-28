@@ -21,21 +21,21 @@ extension PenjualanKemasanX on _PenjualanScreenState {
     });
   }
 
-  /// Dipanggil di tempat yang sama dengan _checkVoucherValid(res).
-  /// Server mengirim kemasan_reset: true kalau override dihapus karena
-  /// isi cart berubah.
-  void _checkKemasanReset(Map<String, dynamic> res) {
-    if (res['kemasan_reset'] != true) return;
+  /// Bersihkan state box jika server mereset override karena isi cart berubah.
+  /// Mengembalikan true bila sebelumnya kasir punya override aktif (sehingga
+  /// pemanggil bisa menampilkan dialog peringatan setelah _refreshFromApi).
+  bool _consumeKemasanReset(Map<String, dynamic> res) {
+    if (res['kemasan_reset'] != true) return false;
     final hadOverride = _kemasanOverrideActive;
     _clearKemasanState();
-    if (hadOverride && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Pilihan box direset karena item berubah'),
-          backgroundColor: Colors.orange,
-        ),
-      );
-    }
+    return hadOverride;
+  }
+
+  Future<void> _showKemasanResetWarning() async {
+    await _showWarningAlert(
+      'Pilihan box direset ke otomatis karena item berubah.',
+      title: 'Box Direset',
+    );
   }
 
   // ============================================================
@@ -148,9 +148,7 @@ extension PenjualanKemasanX on _PenjualanScreenState {
   }
 
   void _showKemasanError(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: Colors.red),
-    );
+    _showErrorAlert(msg, title: 'Gagal Memproses Box');
   }
 
   // ============================================================
@@ -161,18 +159,17 @@ extension PenjualanKemasanX on _PenjualanScreenState {
 
     // Mode retur: pemakaian box tidak dihitung, jangan panggil getKemasan.
     if (state.returSource.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Pemakaian box tidak dihitung pada transaksi retur'),
-          backgroundColor: Colors.orange,
-        ),
+      await _showWarningAlert(
+        'Pemakaian box tidak dihitung pada transaksi retur.',
+        title: 'Tidak Berlaku untuk Retur',
       );
       return;
     }
 
     if (state.items.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Belum ada produk')),
+      await _showWarningAlert(
+        'Tambahkan produk terlebih dahulu sebelum mengatur box.',
+        title: 'Belum Ada Produk',
       );
       return;
     }
@@ -197,8 +194,9 @@ extension PenjualanKemasanX on _PenjualanScreenState {
       return;
     }
     if (res['cart_kosong'] == true) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Belum ada produk')),
+      await _showWarningAlert(
+        'Belum ada produk di keranjang.',
+        title: 'Belum Ada Produk',
       );
       return;
     }

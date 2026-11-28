@@ -20,8 +20,19 @@ extension PenjualanCartX on _PenjualanScreenState {
         salesTipeId: state.salesTipeID,
       );
 
-      if (delRes['success'] == true) _checkKemasanReset(delRes);
+      final kemasanWasReset =
+          delRes['success'] == true && _consumeKemasanReset(delRes);
+      final voucherWarning = delRes['success'] == true
+          ? await _syncVoucherAfterMutation(delRes, state)
+          : null;
       await _refreshFromApi();
+      final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+      if (finalWarning != null) {
+        await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+      }
+      if (kemasanWasReset) {
+        await _showKemasanResetWarning();
+      }
     });
   }
 
@@ -47,20 +58,23 @@ extension PenjualanCartX on _PenjualanScreenState {
       );
 
       if (resMap['success'] != true) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content:
-                  Text(resMap['message']?.toString() ?? 'Gagal mengubah qty'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showErrorAlert(
+          resMap['message']?.toString() ?? 'Gagal mengubah qty',
+          title: 'Gagal Ubah Qty',
+        );
         return;
       }
 
-      _checkKemasanReset(resMap);
+      final kemasanWasReset = _consumeKemasanReset(resMap);
+      final voucherWarning = await _syncVoucherAfterMutation(resMap, state);
       await _refreshFromApi();
+      final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+      if (finalWarning != null) {
+        await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+      }
+      if (kemasanWasReset) {
+        await _showKemasanResetWarning();
+      }
     });
   }
 
@@ -95,14 +109,16 @@ extension PenjualanCartX on _PenjualanScreenState {
       builder: (_) => AddMemberSheet(
         token: _token,
         organisasiID: state.organisasiID,
-        onSuccess: (memberID, display, nama) async {
+        onSuccess: (memberID, display, nama, email) async {
           // Set member ke state + field
           _memberController.text = display;
-          ref.read(penjualanProvider.notifier).setMember(memberID, nama);
+          ref
+              .read(penjualanProvider.notifier)
+              .setMember(memberID, nama, memberEmail: email);
 
           // Recalculate diskon dengan member baru
           await _runCartMutation(() async {
-            await CartService.recalculate(
+            final recalcRes = await CartService.recalculate(
               number: state.number,
               storeId: state.storeID,
               organisasiId: state.organisasiID,
@@ -112,17 +128,14 @@ extension PenjualanCartX on _PenjualanScreenState {
               salesTipeId: state.salesTipeID,
             );
 
+            final voucherWarning = _consumeVoucherValidResult(recalcRes);
             await _refreshFromApi();
+            if (voucherWarning != null) {
+              await _showWarningAlert(voucherWarning, title: 'Voucher Dilepas');
+            }
           });
 
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('Member "$nama" berhasil ditambahkan'),
-                backgroundColor: Colors.green,
-              ),
-            );
-          }
+          _showSuccessToast('Member "$nama" berhasil ditambahkan');
         },
       ),
     );
@@ -176,6 +189,13 @@ extension PenjualanCartX on _PenjualanScreenState {
                 border: OutlineInputBorder(),
               ),
               autofocus: true,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (val) async {
+                final kode = val.trim();
+                if (kode.isEmpty) return;
+                Navigator.pop(context);
+                await _applyVoucher(kode);
+              },
             ),
           ],
         ),
@@ -202,6 +222,23 @@ extension PenjualanCartX on _PenjualanScreenState {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
 
+      if (state.items.isEmpty) {
+        await _showWarningAlert(
+          'Tambahkan produk terlebih dahulu sebelum menggunakan voucher.',
+          title: 'Keranjang Kosong',
+        );
+        return;
+      }
+
+      final hasPaidItem = state.items.any((it) => !it.isFree);
+      if (!hasPaidItem) {
+        await _showWarningAlert(
+          'Voucher tidak dapat digunakan karena semua item di keranjang adalah item gratis.',
+          title: 'Voucher Tidak Berlaku',
+        );
+        return;
+      }
+
       final res = await CartService.checkVoucher(
         code: kode,
         number: state.number,
@@ -211,26 +248,51 @@ extension PenjualanCartX on _PenjualanScreenState {
         memberId: state.memberID ?? 0,
       );
 
-      if (res['success'] == true) {
-        _setState(() => _activeVoucher = kode);
+      if (res['success'] == true && res['voucher_valid'] != false) {
+        // Proteksi celah item gratis pada endpoint cekVoucher lama yang belum
+        // mengecualikan is_free = 1 dari perhitungan minimal_belanja.
+        if (state.items.any((it) => it.isFree)) {
+          final recalcRes = await CartService.recalculate(
+            number: state.number,
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            memberId: state.memberID ?? 0,
+            voucher: kode,
+            deviceToken: _deviceToken,
+            salesTipeId: state.salesTipeID,
+          );
+          if (recalcRes['voucher_valid'] == false) {
+            if (_activeVoucher.isNotEmpty) {
+              await CartService.recalculate(
+                number: state.number,
+                storeId: state.storeID,
+                organisasiId: state.organisasiID,
+                memberId: state.memberID ?? 0,
+                voucher: _activeVoucher,
+                deviceToken: _deviceToken,
+                salesTipeId: state.salesTipeID,
+              );
+            }
+            await _refreshFromApi();
+            await _showWarningAlert(
+              'Voucher $kode tidak dapat digunakan karena total belanja (tidak termasuk item gratis) belum memenuhi syarat minimal belanja.',
+              title: 'Voucher Tidak Berlaku',
+            );
+            return;
+          }
+        }
+
+        final appliedKode = (res['kode']?.toString().trim().isNotEmpty == true)
+            ? res['kode'].toString().trim()
+            : kode;
+        _setState(() => _activeVoucher = appliedKode);
         await _refreshFromApi();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Voucher $kode berhasil diapply'),
-              backgroundColor: Colors.green,
-            ),
-          );
-        }
+        _showSuccessToast('Voucher $appliedKode berhasil diterapkan');
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(res['message']?.toString() ?? 'Voucher tidak valid'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showWarningAlert(
+          res['message']?.toString() ?? 'Voucher tidak valid',
+          title: 'Voucher Tidak Berlaku',
+        );
       }
     });
   }
@@ -256,11 +318,7 @@ extension PenjualanCartX on _PenjualanScreenState {
 
       _setState(() => _activeVoucher = '');
       await _refreshFromApi();
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Voucher dilepas')));
-      }
+      _showInfoToast('Voucher dilepas');
     });
   }
 
@@ -315,14 +373,10 @@ extension PenjualanCartX on _PenjualanScreenState {
     );
 
     if (cekRes['success'] != true) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(cekRes['message']?.toString() ?? 'Gagal cek retur'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      await _showErrorAlert(
+        cekRes['message']?.toString() ?? 'Gagal cek retur',
+        title: 'Retur Tidak Valid',
+      );
       return;
     }
 
@@ -338,25 +392,21 @@ extension PenjualanCartX on _PenjualanScreenState {
 
       if (loadRes['success'] == true) {
         ref.read(penjualanProvider.notifier).setReturSource(returNumber);
+        if (_activeVoucher.isNotEmpty) {
+          _setState(() => _activeVoucher = '');
+        }
         _clearKemasanState(); // mode retur: tidak ada override box
         await _refreshFromApi();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Mode retur aktif — $returNumber'),
-              backgroundColor: Colors.orange,
-            ),
-          );
-        }
+        _showInfoToast(
+          'Mode retur aktif — $returNumber',
+          backgroundColor: Colors.orange.shade800,
+          icon: Icons.assignment_return_outlined,
+        );
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(loadRes['message']?.toString() ?? 'Gagal load item retur'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showErrorAlert(
+          loadRes['message']?.toString() ?? 'Gagal load item retur',
+          title: 'Gagal Memuat Retur',
+        );
       }
     });
   }
@@ -407,23 +457,17 @@ extension PenjualanCartX on _PenjualanScreenState {
 
     // Guard lokal — jangan buka sheet kalau cart sudah punya gift lain
     if (state.items.any((it) => it.isFree)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Sudah ada item gratis di keranjang ini.'),
-          backgroundColor: Colors.orange,
-        ),
+      _showWarningAlert(
+        'Sudah ada item gratis di keranjang ini. Batalkan dulu item gratis sebelumnya jika ingin mengganti.',
+        title: 'Item Gratis Sudah Ada',
       );
       return;
     }
 
     if (item.qty != 1) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Item gratis harus qty 1. Kurangi qty dulu, atau pakai tombol + Tambah Item.',
-          ),
-          backgroundColor: Colors.orange,
-        ),
+      _showWarningAlert(
+        'Item gratis harus qty 1. Kurangi qty menjadi 1 dulu, atau gunakan tombol + Tambah Item.',
+        title: 'Qty Harus 1',
       );
       return;
     }
@@ -515,14 +559,23 @@ extension PenjualanCartX on _PenjualanScreenState {
       );
 
       if (resMap['success'] == true) {
+        // Endpoint setItemFree di backend tidak memanggil applyDiskon — paksa
+        // recalculate agar diskon voucher/promo/member ikut dievaluasi ulang
+        // berdasarkan item berbayar (is_free = 0) yang tersisa.
+        final voucherWarning = await _syncVoucherAfterMutation(
+          resMap,
+          state,
+          forceRecalculate: !resMap.containsKey('voucher_valid'),
+        );
         await _refreshFromApi();
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-                resMap['message']?.toString() ?? 'Gagal mengubah status gratis'),
-            backgroundColor: Colors.red,
-          ),
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+      } else {
+        await _showErrorAlert(
+          resMap['message']?.toString() ?? 'Gagal mengubah status gratis',
+          title: 'Gagal Ubah Status Gratis',
         );
       }
     });
@@ -582,9 +635,12 @@ extension PenjualanCartX on _PenjualanScreenState {
 
               if (data.isEmpty) {
                 setSheetState(() => isSearching = false);
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Produk "$term" tidak ditemukan')),
+                if (ctx.mounted) {
+                  await showPosAlert(
+                    ctx,
+                    title: 'Produk Tidak Ditemukan',
+                    message: 'Produk "$term" tidak ditemukan.',
+                    type: PosAlertType.warning,
                   );
                 }
                 return;
@@ -617,12 +673,12 @@ extension PenjualanCartX on _PenjualanScreenState {
               }
             } catch (_) {
               setSheetState(() => isSearching = false);
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Gagal mencari produk, coba lagi'),
-                    backgroundColor: Colors.red,
-                  ),
+              if (ctx.mounted) {
+                await showPosAlert(
+                  ctx,
+                  title: 'Gagal Mencari Produk',
+                  message: 'Gagal mencari produk, silakan coba lagi.',
+                  type: PosAlertType.error,
                 );
               }
             }
@@ -866,14 +922,20 @@ extension PenjualanCartX on _PenjualanScreenState {
       );
 
       if (res['success'] == true) {
-        _checkKemasanReset(res);
+        final kemasanWasReset = _consumeKemasanReset(res);
+        final voucherWarning = await _syncVoucherAfterMutation(res, state);
         await _refreshFromApi();
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(res['message']?.toString() ?? 'Gagal menambah item'),
-            backgroundColor: Colors.red,
-          ),
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+        if (kemasanWasReset) {
+          await _showKemasanResetWarning();
+        }
+      } else {
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal menambah item',
+          title: 'Gagal Tambah Item',
         );
       }
     });

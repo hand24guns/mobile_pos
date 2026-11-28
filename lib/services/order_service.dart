@@ -295,6 +295,63 @@ class OrderService {
     }
   }
 
+  // ============================================================
+  // SEND INVOICE EMAIL (manual ke alamat email tujuan + PDF)
+  // RPC: POST /penjualan.php (action: kirimEmail)
+  // ============================================================
+  static Future<Map<String, dynamic>> sendInvoiceEmail({
+    required String invoiceNumber,
+    required int storeId,
+    required int organisasiId,
+    required String email,
+    int memberId = 0,
+    String nama = '',
+  }) async {
+    final dio = ApiService.getDio();
+    dynamic responseData;
+
+    try {
+      final res = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'kirimEmail',
+          'number': invoiceNumber,
+          'store_id': storeId,
+          'organisasi_id': organisasiId,
+          'member_id': memberId,
+          'email': email.trim(),
+          if (nama.trim().isNotEmpty) 'nama': nama.trim(),
+        }),
+        options: Options(
+          sendTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 35),
+        ),
+      );
+      responseData = res.data;
+    } on DioException catch (e) {
+      final msg = e.type == DioExceptionType.receiveTimeout ||
+              e.type == DioExceptionType.connectionTimeout
+          ? 'Koneksi ke server timeout saat mengirim email'
+          : 'Gagal terhubung ke server: ${e.message ?? e}';
+      return {'success': false, 'message': msg};
+    } catch (e) {
+      return {'success': false, 'message': 'Gagal mengirim email: $e'};
+    }
+
+    final data = _parseResponse(responseData);
+    final isSuccess = data['success'] == true ||
+        data['success'] == 1 ||
+        data['success'] == 'true';
+
+    return {
+      'success': isSuccess,
+      'message': data['message']?.toString() ??
+          (isSuccess
+              ? 'Email invoice berhasil dikirim'
+              : 'Gagal mengirim email invoice'),
+    };
+  }
+
   // ── Helper parsing response JSON / Map ─────────────────────
   static Map<String, dynamic> _parseResponse(dynamic rawData) {
     if (rawData is Map<String, dynamic>) {

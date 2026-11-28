@@ -37,11 +37,10 @@ extension PenjualanProductsX on _PenjualanScreenState {
     );
 
     if (data.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Produk "$sku" tidak ditemukan')),
-        );
-      }
+      await _showWarningAlert(
+        'Produk "$sku" tidak ditemukan.',
+        title: 'Produk Tidak Ditemukan',
+      );
       return;
     }
 
@@ -58,15 +57,12 @@ extension PenjualanProductsX on _PenjualanScreenState {
   // ============================================================
   Future<void> _insertProduk(String sku) async {
     if (_isCartSyncing) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Tunggu proses sebelumnya selesai...'),
-            backgroundColor: Colors.orange,
-            duration: Duration(seconds: 1),
-          ),
-        );
-      }
+      _showInfoToast(
+        'Tunggu proses sebelumnya selesai...',
+        backgroundColor: Colors.orange.shade800,
+        icon: Icons.hourglass_top_rounded,
+        duration: const Duration(seconds: 1),
+      );
       return;
     }
     if (_processingKodes.contains(sku)) return;
@@ -127,19 +123,22 @@ extension PenjualanProductsX on _PenjualanScreenState {
       );
 
       if (res['success'] == true) {
-        _checkVoucherValid(res);
-        _checkKemasanReset(res);
+        final kemasanWasReset = _consumeKemasanReset(res);
+        final voucherWarning = await _syncVoucherAfterMutation(res, state);
         await _refreshFromApi();
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+        if (kemasanWasReset) {
+          await _showKemasanResetWarning();
+        }
         _focusSku();
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(res['message'] ?? 'Gagal menambahkan produk'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal menambahkan produk',
+          title: 'Gagal Tambah Produk',
+        );
       }
       _skuController.clear();
     });
@@ -172,21 +171,22 @@ extension PenjualanProductsX on _PenjualanScreenState {
       );
 
       if (res['success'] == true) {
-        _checkVoucherValid(res);
-        _checkKemasanReset(res);
+        final kemasanWasReset = _consumeKemasanReset(res);
+        final voucherWarning = await _syncVoucherAfterMutation(res, state);
         await _refreshFromApi();
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+        if (kemasanWasReset) {
+          await _showKemasanResetWarning();
+        }
         _focusSku();
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                res['message'] ?? 'Gagal menambahkan produk package',
-              ),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal menambahkan produk package',
+          title: 'Gagal Tambah Package',
+        );
       }
     });
   }
@@ -200,15 +200,12 @@ extension PenjualanProductsX on _PenjualanScreenState {
   /// packages_notes item tersebut.
   Future<void> _editPackageItem(int index) async {
     if (_isCartSyncing) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Tunggu proses sebelumnya selesai...'),
-            backgroundColor: Colors.orange,
-            duration: Duration(seconds: 1),
-          ),
-        );
-      }
+      _showInfoToast(
+        'Tunggu proses sebelumnya selesai...',
+        backgroundColor: Colors.orange.shade800,
+        icon: Icons.hourglass_top_rounded,
+        duration: const Duration(seconds: 1),
+      );
       return;
     }
 
@@ -226,27 +223,19 @@ extension PenjualanProductsX on _PenjualanScreenState {
       if (cekData.isEmpty) throw Exception('Response cekPackage tidak valid');
     } catch (e) {
       debugPrint('[_editPackageItem] gagal ambil data package: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Gagal memuat data package'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      await _showErrorAlert(
+        'Gagal memuat data package. Silakan coba lagi.',
+        title: 'Gagal Memuat Package',
+      );
       return;
     }
 
     if (cekData['is_package'] != true) {
       // Produk sudah tidak lagi berstatus package di master data
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Produk ini sudah bukan package lagi'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-      }
+      await _showWarningAlert(
+        'Produk ini sudah bukan package lagi.',
+        title: 'Perhatian',
+      );
       return;
     }
 
@@ -326,47 +315,88 @@ extension PenjualanProductsX on _PenjualanScreenState {
       );
 
       if (res['success'] == true) {
-        _checkVoucherValid(res);
-        _checkKemasanReset(res);
+        final kemasanWasReset = _consumeKemasanReset(res);
+        final voucherWarning = await _syncVoucherAfterMutation(res, state);
         await _refreshFromApi();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Pilihan package berhasil diubah'),
-              backgroundColor: Colors.green,
-            ),
-          );
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
         }
+        if (kemasanWasReset) {
+          await _showKemasanResetWarning();
+        }
+        _showSuccessToast('Pilihan package berhasil diubah');
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(res['message'] ?? 'Gagal mengubah package'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal mengubah package',
+          title: 'Gagal Ubah Package',
+        );
       }
     });
   }
 
   // ============================================================
-  // CEK VOUCHER VALID — auto-lepas jika tidak memenuhi syarat
+  // CEK & SINKRONISASI VOUCHER AKTIF — auto-lepas jika tidak memenuhi syarat
   // ============================================================
-  void _checkVoucherValid(Map<String, dynamic> responseData) {
+
+  /// Cek langsung field `voucher_valid` pada response API.
+  /// Mengembalikan pesan peringatan jika voucher dilepas, atau null.
+  String? _consumeVoucherValidResult(Map<String, dynamic> responseData) {
     if (_activeVoucher.isNotEmpty && responseData['voucher_valid'] == false) {
-      _setState(() => _activeVoucher = '');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Voucher dilepas — total belanja tidak memenuhi syarat',
-            ),
-            backgroundColor: Colors.orange,
-          ),
-        );
-      }
+      final removedKode = _activeVoucher;
+      if (mounted) _setState(() => _activeVoucher = '');
+      return 'Voucher $removedKode otomatis dilepas karena total belanja tidak memenuhi syarat minimal belanja.';
     }
+    return null;
+  }
+
+  /// Sinkronisasi voucher setelah mutasi cart (hapus item, ubah qty,
+  /// set item gratis, ganti channel, tambah item, edit package).
+  ///
+  /// - Jika response mutasi sudah mengembalikan `voucher_valid` dan
+  ///   [forceRecalculate] == false, langsung baca dari response tersebut.
+  /// - Jika belum mengembalikan `voucher_valid` (endpoint backend lama)
+  ///   atau [forceRecalculate] == true (mis. setelah setItemFree / ganti
+  ///   channel), panggil `recalculate` agar server menghitung ulang diskon
+  ///   dan mengembalikan status `voucher_valid` yang akurat.
+  Future<String?> _syncVoucherAfterMutation(
+    Map<String, dynamic> responseData,
+    PenjualanState state, {
+    bool forceRecalculate = false,
+  }) async {
+    final hasVoucher = _activeVoucher.isNotEmpty;
+    if (!hasVoucher && !forceRecalculate) return null;
+
+    Map<String, dynamic> checkSource = responseData;
+    if (forceRecalculate || !responseData.containsKey('voucher_valid')) {
+      checkSource = await CartService.recalculate(
+        number: state.number,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        memberId: state.memberID ?? 0,
+        voucher: _activeVoucher,
+        deviceToken: _deviceToken,
+        salesTipeId: state.salesTipeID,
+      );
+    }
+
+    return _consumeVoucherValidResult(checkSource);
+  }
+
+  /// Safety net setelah `_refreshFromApi()`: `applyDiskon` di server
+  /// mengembalikan `voucher_valid: true` saat tidak ada item berbayar
+  /// (`is_free = 0`), sehingga jika semua item dihapus atau tersisa hanya
+  /// item gratis, voucher aktif tetap dilepas di sisi klien.
+  String? _clearVoucherIfNoPaidItems() {
+    if (_activeVoucher.isEmpty) return null;
+    final items = ref.read(penjualanProvider).items;
+    if (items.any((it) => !it.isFree)) return null;
+
+    final removedKode = _activeVoucher;
+    if (mounted) _setState(() => _activeVoucher = '');
+    return items.isEmpty
+        ? 'Voucher $removedKode otomatis dilepas karena keranjang belanja kosong.'
+        : 'Voucher $removedKode otomatis dilepas karena tidak ada item berbayar di keranjang.';
   }
 
   // ============================================================

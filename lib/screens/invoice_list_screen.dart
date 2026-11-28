@@ -6,6 +6,7 @@ import '../services/store_service.dart';
 import '../services/shift_service.dart';
 import '../utils/currency_format.dart';
 import '../utils/printer_helper.dart';
+import '../widgets/send_invoice_email_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class InvoiceListScreen extends StatefulWidget {
@@ -620,6 +621,37 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           SnackBar(content: Text('Gagal print: $e')),
         );
       }
+    }
+  }
+
+  // ── Kirim ulang invoice via email + PDF ──────────────────────
+  Future<void> _handleSendEmail(Map<String, dynamic> invoice) async {
+    final kode = (invoice['kode'] ?? '').toString().trim();
+    if (kode.isEmpty) return;
+
+    final invoiceStoreId =
+        int.tryParse(invoice['store_id']?.toString() ?? '') ?? _activeStoreID;
+    final memberId = int.tryParse(invoice['dim_bp_id']?.toString() ?? '') ?? 0;
+    final memberNama = (invoice['member'] ?? '').toString().trim();
+    final memberEmail = (invoice['member_email'] ?? '').toString().trim();
+
+    final sentTo = await showSendInvoiceEmailDialog(
+      context: context,
+      invoiceNumber: kode,
+      storeId: invoiceStoreId,
+      organisasiId: _organisasiID,
+      memberId: memberId,
+      memberNama: memberNama,
+      initialEmail: memberEmail,
+    );
+
+    if (sentTo != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Invoice $kode berhasil dikirim ke $sentTo'),
+          backgroundColor: Colors.green,
+        ),
+      );
     }
   }
 
@@ -1869,6 +1901,17 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                 : (_isFnB ? 'Print Ulang' : 'Print'),
             enabled: !isPendingVoid,
             onPressed: () => _handlePrint(inv),
+          ),
+          const SizedBox(width: 8),
+          // Kirim Email button — dimatikan kalau invoice sedang REQ VO
+          _squareIconButton(
+            icon: Icons.email_outlined,
+            tooltip: isPendingVoid
+                ? 'Tidak bisa kirim email — menunggu approval void'
+                : 'Kirim Email Invoice',
+            iconColor: const Color(0xFF206BC4),
+            enabled: !isPendingVoid,
+            onPressed: () => _handleSendEmail(inv),
           ),
           const SizedBox(width: 8),
           // Request Void — disembunyikan & diganti badge kalau sudah REQ VO

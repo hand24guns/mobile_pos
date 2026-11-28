@@ -23,7 +23,9 @@ class AddMemberSheet extends StatefulWidget {
   /// [memberID]  — dim_bp_id baru
   /// [display]   — string untuk ditampilkan di field member (nama - hp)
   /// [nama]      — nama saja (untuk provider)
-  final void Function(int memberID, String display, String nama) onSuccess;
+  /// [email]     — email member (opsional, untuk pre-fill kirim email invoice)
+  final void Function(int memberID, String display, String nama, String email)
+      onSuccess;
 
   const AddMemberSheet({
     super.key,
@@ -108,7 +110,7 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
 
         if (mounted) {
           Navigator.pop(context); // tutup sheet
-          widget.onSuccess(newID, '$nama - $hp', nama);
+          widget.onSuccess(newID, '$nama - $hp', nama, email);
         }
       } else {
         _showError(insertRes['message']?.toString() ?? 'Gagal menyimpan member. Coba lagi.');

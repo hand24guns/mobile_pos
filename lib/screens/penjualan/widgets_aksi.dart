@@ -125,8 +125,9 @@ extension PenjualanAksiX on _PenjualanScreenState {
   Future<void> _showOngkirDialog() async {
     // Retur: ongkir tidak berlaku (server juga mengabaikannya)
     if (ref.read(penjualanProvider).returSource.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Ongkir tidak berlaku untuk retur')),
+      await _showWarningAlert(
+        'Ongkir tidak berlaku untuk transaksi retur.',
+        title: 'Tidak Berlaku untuk Retur',
       );
       return;
     }

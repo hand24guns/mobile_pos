@@ -20,25 +20,31 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     if (state.items.isNotEmpty) {
       await _runCartMutation(() async {
         try {
-          await CartService.recalculateChannel(
+          final chRes = await CartService.recalculateChannel(
             number: state.number,
             salesTipeId: val,
             storeId: state.storeID,
             organisasiId: state.organisasiID,
             deviceToken: _deviceToken,
+            voucher: _activeVoucher,
+            memberId: state.memberID ?? 0,
+          );
+          final voucherWarning = await _syncVoucherAfterMutation(
+            chRes,
+            state,
+            forceRecalculate: !chRes.containsKey('voucher_valid') &&
+                (_activeVoucher.isNotEmpty || (state.memberID ?? 0) > 0),
           );
           await _refreshFromApi();
-        } catch (_) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Gagal update harga channel — coba ganti channel lagi',
-                ),
-                backgroundColor: Colors.red,
-              ),
-            );
+          final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+          if (finalWarning != null) {
+            await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
           }
+        } catch (_) {
+          await _showErrorAlert(
+            'Gagal update harga channel — silakan coba ganti channel lagi.',
+            title: 'Gagal Ganti Channel',
+          );
         }
       });
     }
@@ -161,13 +167,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                       organisasiId: state.organisasiID,
                     );
                     if (data.isEmpty) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Member tidak ditemukan'),
-                          ),
-                        );
-                      }
+                      await _showWarningAlert(
+                        'Member "$val" tidak ditemukan.',
+                        title: 'Member Tidak Ditemukan',
+                      );
                       return;
                     }
                     if (mounted) {
@@ -190,6 +193,8 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                                     .setMember(
                                       int.parse(m['dim_bp_id'].toString()),
                                       m['nama'],
+                                      memberEmail:
+                                          (m['email'] ?? '').toString().trim(),
                                     );
                                 _focusSku();
                               },
@@ -390,13 +395,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                       organisasiId: state.organisasiID,
                     );
                     if (data.isEmpty) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Member tidak ditemukan'),
-                          ),
-                        );
-                      }
+                      await _showWarningAlert(
+                        'Member "$val" tidak ditemukan.',
+                        title: 'Member Tidak Ditemukan',
+                      );
                       return;
                     }
                     if (mounted) {
@@ -417,6 +419,8 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                                 ref.read(penjualanProvider.notifier).setMember(
                                       int.parse(m['dim_bp_id'].toString()),
                                       m['nama'],
+                                      memberEmail:
+                                          (m['email'] ?? '').toString().trim(),
                                     );
                                 _focusSku();
                               },

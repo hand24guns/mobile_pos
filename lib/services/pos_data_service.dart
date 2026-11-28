@@ -121,6 +121,7 @@ class PosDataService {
         data: FormData.fromMap({
           'action': 'searchMember',
           'keyword': keyword,
+          'term': keyword,
           'organisasi_id': organisasiId,
         }),
       );

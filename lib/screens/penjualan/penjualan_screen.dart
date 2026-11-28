@@ -26,6 +26,8 @@ import '../invoice_list_screen.dart';
 // ── Widget baru ───────────────────────────────────────────────
 import '../../widgets/package_dialog.dart';
 import '../../widgets/add_member_sheet.dart';
+import '../../widgets/send_invoice_email_dialog.dart';
+import '../../widgets/pos_alert_dialog.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:share_plus/share_plus.dart';
@@ -180,6 +182,62 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // Wrapper agar extension di file part lain bisa panggil setState
   // tanpa kena warning invalid_use_of_protected_member.
   void _setState(VoidCallback fn) => setState(fn);
+
+  // ============================================================
+  // NOTIFIKASI KASIR — dialog tegas untuk warning/error agar mudah
+  // di-notice, toast ringan hanya untuk sukses / info singkat.
+  // ============================================================
+  Future<void> _showWarningAlert(
+    String message, {
+    String title = 'Perhatian',
+  }) async {
+    if (!mounted) return;
+    await showPosAlert(
+      context,
+      title: title,
+      message: message,
+      type: PosAlertType.warning,
+    );
+  }
+
+  Future<void> _showErrorAlert(
+    String message, {
+    String title = 'Gagal',
+  }) async {
+    if (!mounted) return;
+    await showPosAlert(
+      context,
+      title: title,
+      message: message,
+      type: PosAlertType.error,
+    );
+  }
+
+  void _showSuccessToast(String message) {
+    if (!mounted) return;
+    showPosNotice(
+      context,
+      message: message,
+      backgroundColor: Colors.green.shade700,
+      icon: Icons.check_circle_outline_rounded,
+    );
+  }
+
+  void _showInfoToast(
+    String message, {
+    Color? backgroundColor,
+    IconData icon = Icons.info_outline_rounded,
+    Duration duration = const Duration(seconds: 2),
+  }) {
+    if (!mounted) return;
+    showPosNotice(
+      context,
+      message: message,
+      backgroundColor: backgroundColor ?? const Color(0xFF1D273B),
+      icon: icon,
+      duration: duration,
+    );
+  }
 
   // ============================================================
   // GUARD CART MUTATION
@@ -532,11 +590,11 @@ class _BukaShiftButtonState extends State<_BukaShiftButton> {
 
     if (shiftID == 0) {
       setState(() => _isLoading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Gagal buka shift'),
-          backgroundColor: Colors.red,
-        ),
+      await showPosAlert(
+        context,
+        title: 'Gagal Buka Shift',
+        message: 'Gagal membuka shift. Silakan coba lagi.',
+        type: PosAlertType.error,
       );
     } else {
       widget.onSuccess(shiftID);

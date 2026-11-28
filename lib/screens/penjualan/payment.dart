@@ -25,15 +25,20 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final grandTotal = state.total + ongkir; // total barang + ongkir
 
     if (state.items.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Belum ada produk')));
+      await _showWarningAlert(
+        'Tambahkan produk terlebih dahulu sebelum memproses pembayaran.',
+        title: 'Belum Ada Produk',
+      );
       return;
     }
+    if (_activeVoucher.isNotEmpty && !state.items.any((it) => !it.isFree)) {
+      _setState(() => _activeVoucher = '');
+    }
     if (state.caraBayarID == 0) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Pilih cara bayar dulu')));
+      await _showWarningAlert(
+        'Silakan pilih cara bayar terlebih dahulu.',
+        title: 'Cara Bayar Belum Dipilih',
+      );
       return;
     }
     // Non-cash: nominal bayar SELALU = total (tidak ada kembalian),
@@ -47,8 +52,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       state = ref.read(penjualanProvider); // baca ulang state terbaru
     }
     if (state.nominalBayar < grandTotal) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Nominal bayar kurang dari total')),
+      await _showWarningAlert(
+        'Nominal bayar kurang dari total transaksi.',
+        title: 'Nominal Bayar Kurang',
       );
       return;
     }
@@ -182,144 +188,210 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
       if (res['success'] == true) {
         final kembalian = res['kembalian'];
+        final rawInvNum =
+            (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
+        final invoiceNumber = rawInvNum.isNotEmpty ? rawInvNum : state.number;
 
         _kirimWADanEmail(
-          invoiceNumber: state.number,
+          invoiceNumber: invoiceNumber,
           storeID: state.storeID,
           organisasiID: state.organisasiID,
           memberID: state.memberID,
         );
 
         if (mounted) {
+          String? sentEmail;
           await showDialog(
             context: context,
-            builder: (_) => AlertDialog(
-              title: const Text('Transaksi Berhasil!'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.check_circle, color: Colors.green, size: 64),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Kembalian: Rp ${CurrencyFormat.format(kembalian)}',
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
+            builder: (dialogCtx) => StatefulBuilder(
+              builder: (dialogCtx, setDialogState) => AlertDialog(
+                title: const Text('Transaksi Berhasil!'),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.check_circle,
+                      color: Colors.green,
+                      size: 64,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Kembalian: Rp ${CurrencyFormat.format(kembalian)}',
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (sentEmail != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.green.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.green.shade200),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.mark_email_read_outlined,
+                              size: 16,
+                              color: Colors.green.shade700,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Email terkirim ke $sentEmail',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.green.shade800,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                actions: [
+                  // -- Kirim Email Invoice --
+                  TextButton.icon(
+                    onPressed: () async {
+                      final sentTo = await showSendInvoiceEmailDialog(
+                        context: dialogCtx,
+                        invoiceNumber: invoiceNumber,
+                        storeId: state.storeID,
+                        organisasiId: state.organisasiID,
+                        memberId: state.memberID ?? 0,
+                        memberNama: state.memberNama,
+                        initialEmail: sentEmail ?? state.memberEmail,
+                      );
+                      if (sentTo != null) {
+                        if (dialogCtx.mounted) {
+                          setDialogState(() => sentEmail = sentTo);
+                        }
+                        _showSuccessToast(
+                          'Invoice $invoiceNumber berhasil dikirim ke $sentTo',
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.email_outlined, size: 18),
+                    label: const Text('Kirim Email'),
+                  ),
+                  // -- Share Invoice --
+                  TextButton.icon(
+                    onPressed: () => _shareInvoice(
+                      invoiceNumber: invoiceNumber,
+                      kembalian: (kembalian as num).toDouble(),
+                      currentState: state,
+                      ongkir: ongkir,
+                    ),
+                    icon: const Icon(Icons.share, size: 18),
+                    label: const Text('Share ...'),
+                  ),
+                  // ── Tombol Print — adaptif FnB vs non-FnB ───────
+                  if (_isFnb)
+                    // FnB: satu tombol → buka bottom sheet pilih
+                    // Customer / Kitchen / Keduanya
+                    TextButton.icon(
+                      onPressed: () async {
+                        final caraBayar = _caraBayarList.firstWhere(
+                              (c) =>
+                                  int.parse(
+                                    c['dim_carabayar_id'].toString(),
+                                  ) ==
+                                  state.caraBayarID,
+                              orElse: () => {'nama': ''},
+                            )['nama'] as String? ??
+                            '';
+                        Navigator.pop(dialogCtx); // tutup dialog sukses dulu
+                        await _showPrintSheet(
+                          invoiceNumber: invoiceNumber,
+                          kembalian: (kembalian as num).toDouble(),
+                          caraBayar: caraBayar,
+                          currentState: state,
+                          ongkir: ongkir,
+                        );
+                        // Pending order (jika ada) sudah di-void atomic di
+                        // server saat prosesBayar sukses — di sini cukup
+                        // bersihkan state lokal.
+                        _setState(() => _activePendingOrderID = null);
+                        _resetTransaksi();
+                      },
+                      icon: const Icon(Icons.print, size: 18),
+                      label: const Text('Print'),
+                    )
+                  else
+                    // Non-FnB (retail): langsung print customer copy
+                    TextButton.icon(
+                      onPressed: () async {
+                        final caraBayar = _caraBayarList.firstWhere(
+                              (c) =>
+                                  int.parse(
+                                    c['dim_carabayar_id'].toString(),
+                                  ) ==
+                                  state.caraBayarID,
+                              orElse: () => {'nama': ''},
+                            )['nama'] as String? ??
+                            '';
+                        await _handlePrint(
+                          invoiceNumber: invoiceNumber,
+                          kembalian: (kembalian as num).toDouble(),
+                          caraBayar: caraBayar,
+                          currentState: state,
+                          ongkir: ongkir,
+                          isKitchenMode: false,
+                        );
+                        if (mounted) {
+                          if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                          // Pending order (jika ada) sudah di-void atomic di
+                          // server saat prosesBayar sukses.
+                          _setState(() => _activePendingOrderID = null);
+                          _resetTransaksi();
+                        }
+                      },
+                      icon: const Icon(Icons.receipt_long, size: 18),
+                      label: const Text('Print'),
+                    ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      Navigator.pop(dialogCtx);
+                      // Pending order (jika ada) sudah di-void atomic di
+                      // server saat prosesBayar sukses.
+                      _setState(() => _activePendingOrderID = null);
+                      _resetTransaksi();
+                    },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF1D273B),
+                    ),
+                    child: const Text(
+                      'Selesai',
+                      style: TextStyle(color: Colors.white),
                     ),
                   ),
                 ],
               ),
-              actions: [
-                // -- Share Invoice --
-                TextButton.icon(
-                  onPressed: () => _shareInvoice(
-                    invoiceNumber: state.number,
-                    kembalian: (kembalian as num).toDouble(),
-                    currentState: state,
-                    ongkir: ongkir,
-                  ),
-                  icon: const Icon(Icons.share, size: 18),
-                  label: const Text('Share ...'),
-                ),
-                // ── Tombol Print — adaptif FnB vs non-FnB ───────
-                if (_isFnb)
-                  // FnB: satu tombol → buka bottom sheet pilih
-                  // Customer / Kitchen / Keduanya
-                  TextButton.icon(
-                    onPressed: () async {
-                      final caraBayar = _caraBayarList.firstWhere(
-                            (c) =>
-                                int.parse(
-                                  c['dim_carabayar_id'].toString(),
-                                ) ==
-                                state.caraBayarID,
-                            orElse: () => {'nama': ''},
-                          )['nama'] as String? ??
-                          '';
-                      Navigator.pop(context); // tutup dialog sukses dulu
-                      await _showPrintSheet(
-                        invoiceNumber: state.number,
-                        kembalian: (kembalian as num).toDouble(),
-                        caraBayar: caraBayar,
-                        currentState: state,
-                        ongkir: ongkir,
-                      );
-                      // Pending order (jika ada) sudah di-void atomic di
-                      // server saat prosesBayar sukses — di sini cukup
-                      // bersihkan state lokal.
-                      _setState(() => _activePendingOrderID = null);
-                      _resetTransaksi();
-                    },
-                    icon: const Icon(Icons.print, size: 18),
-                    label: const Text('Print'),
-                  )
-                else
-                  // Non-FnB (retail): langsung print customer copy
-                  TextButton.icon(
-                    onPressed: () async {
-                      final caraBayar = _caraBayarList.firstWhere(
-                            (c) =>
-                                int.parse(
-                                  c['dim_carabayar_id'].toString(),
-                                ) ==
-                                state.caraBayarID,
-                            orElse: () => {'nama': ''},
-                          )['nama'] as String? ??
-                          '';
-                      await _handlePrint(
-                        invoiceNumber: state.number,
-                        kembalian: (kembalian as num).toDouble(),
-                        caraBayar: caraBayar,
-                        currentState: state,
-                        ongkir: ongkir,
-                        isKitchenMode: false,
-                      );
-                      if (mounted) {
-                        Navigator.pop(context);
-                        // Pending order (jika ada) sudah di-void atomic di
-                        // server saat prosesBayar sukses.
-                        _setState(() => _activePendingOrderID = null);
-                        _resetTransaksi();
-                      }
-                    },
-                    icon: const Icon(Icons.receipt_long, size: 18),
-                    label: const Text('Print'),
-                  ),
-                ElevatedButton(
-                  onPressed: () async {
-                    Navigator.pop(context);
-                    // Pending order (jika ada) sudah di-void atomic di
-                    // server saat prosesBayar sukses.
-                    _setState(() => _activePendingOrderID = null);
-                    _resetTransaksi();
-                  },
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1D273B),
-                  ),
-                  child: const Text(
-                    'Selesai',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                ),
-              ],
             ),
           );
         }
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(res['message'] ?? 'Transaksi gagal')),
-          );
-        }
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Transaksi gagal',
+          title: 'Transaksi Gagal',
+        );
       }
     } catch (e) {
       if (mounted) {
         Navigator.pop(context); // pastikan loading tertutup meski error
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal memproses transaksi: $e'),
-            backgroundColor: Colors.red,
-          ),
+        await _showErrorAlert(
+          'Gagal memproses transaksi: $e',
+          title: 'Transaksi Gagal',
         );
       }
     }
@@ -489,16 +561,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         final prefs = await SharedPreferences.getInstance();
         final savedMac = prefs.getString('printer_mac');
         if (savedMac == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Belum ada printer terhubung. Buka pengaturan printer.',
-                ),
-                backgroundColor: Colors.orange,
-              ),
-            );
-          }
+          await _showWarningAlert(
+            'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
+            title: 'Printer Belum Terhubung',
+          );
           return;
         }
         await PrinterHelper.connect(savedMac);
@@ -589,27 +655,16 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
         if (mounted) {
           if (result.customer && result.kitchen) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Print berhasil! (Customer + Kitchen)'),
-                backgroundColor: Colors.green,
-              ),
-            );
+            _showSuccessToast('Print berhasil! (Customer + Kitchen)');
           } else if (result.customer && !result.kitchen) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Struk customer OK, kitchen print gagal. Coba ulangi.',
-                ),
-                backgroundColor: Colors.orange,
-              ),
+            await _showWarningAlert(
+              'Struk customer berhasil dicetak, tetapi kitchen print gagal. Silakan ulangi.',
+              title: 'Print Kitchen Gagal',
             );
           } else {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Print gagal'),
-                backgroundColor: Colors.red,
-              ),
+            await _showErrorAlert(
+              'Gagal mencetak struk. Periksa koneksi printer.',
+              title: 'Print Gagal',
             );
           }
         }
@@ -644,21 +699,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           jamTransaksi: jamTransaksi,
         );
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Print berhasil!'),
-              backgroundColor: Colors.green,
-            ),
-          );
-        }
+        _showSuccessToast('Print berhasil!');
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Gagal print: $e')));
-      }
+      await _showErrorAlert('Gagal print: $e', title: 'Print Gagal');
     }
   }
 
@@ -817,16 +861,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         final prefs = await SharedPreferences.getInstance();
         final savedMac = prefs.getString('printer_mac');
         if (savedMac == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Belum ada printer terhubung. Buka pengaturan printer.',
-                ),
-                backgroundColor: Colors.orange,
-              ),
-            );
-          }
+          await _showWarningAlert(
+            'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
+            title: 'Printer Belum Terhubung',
+          );
           return;
         }
         await PrinterHelper.connect(savedMac);
@@ -871,20 +909,12 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         jamTransaksi: jamTransaksi,
       );
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Print Kitchen berhasil!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
+      _showSuccessToast('Print Kitchen berhasil!');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Gagal print kitchen: $e')));
-      }
+      await _showErrorAlert(
+        'Gagal print kitchen: $e',
+        title: 'Print Kitchen Gagal',
+      );
     }
   }
 

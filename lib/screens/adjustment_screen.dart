@@ -15,6 +15,12 @@ const Color _navyMid = Color(0xFF1A2F5A);
 const Color _blue = Color(0xFF2563EB);
 const Color _bgGray = Color(0xFFF0F4FA);
 
+// ── Tipe adjustment ──
+// 'count'  = Set Total       → qty hanya boleh 0 atau positif
+// 'adjust' = Update Selisih  → qty boleh positif maupun negatif
+const String _tipeCount = 'count';
+const String _tipeAdjust = 'adjust';
+
 // ── Cache manager khusus gambar produk Adjustment.
 // Terpisah dari cache milik penjualan_screen.dart supaya kebijakan
 // eviction-nya independen — tapi kalau kamu mau, tinggal reuse
@@ -44,7 +50,14 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   String _storeName = '';
   String _number = '';
   final DateTime _tanggal = DateTime.now();
-  String _tipe = 'count'; // 'count' = Set Total, 'adjust' = Update Selisih
+  String _tipe = _tipeCount;
+
+  // Dipakai untuk memaksa DropdownButtonFormField "tipe" ter-rebuild ke
+  // nilai lama kalau user membatalkan pergantian tipe (initialValue hanya
+  // dibaca sekali, jadi key harus berubah supaya state dropdown di-reset).
+  int _tipeResetCounter = 0;
+
+  bool get _allowNegative => _tipe == _tipeAdjust;
 
   // ── SKU search — auto-focus untuk barcode scanner, sama seperti
   // penjualan_screen.dart (_skuKeyboardVisible menahan keyboard virtual
@@ -52,9 +65,17 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   final _skuController = TextEditingController();
   final _skuFocusNode = FocusNode();
   bool _skuKeyboardVisible = false;
+  bool _isSearchingSku = false;
 
   List<Map<String, dynamic>> _items = [];
   double _totalQty = 0;
+
+  // ── Sinkronisasi qty item (debounce terpusat + flush sebelum simpan/aksi lain) ──
+  final Map<String, Timer> _qtyDebounceTimers = {};
+  final Map<String, double> _pendingQtyValues = {};
+  final Map<String, double> _inFlightQtyValues = {};
+  final Map<String, double> _syncedQtyByKode = {};
+  final Map<String, Future<bool>> _inFlightQtyUpdates = {};
 
   // ── Image grid per kategori — pola identik dengan products.dart /
   // widgets_grid.dart di penjualan_screen.dart
@@ -76,6 +97,7 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
 
   @override
   void dispose() {
+    _cancelAllQtyDebounceTimers();
     _skuController.dispose();
     _skuFocusNode.dispose();
     super.dispose();
@@ -88,15 +110,176 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   void _focusSku() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      setState(() => _skuKeyboardVisible = false);
-      _skuFocusNode.requestFocus();
-      SystemChannels.textInput.invokeMethod('TextInput.hide');
+      if (_skuKeyboardVisible) {
+        _skuFocusNode.unfocus();
+        setState(() => _skuKeyboardVisible = false);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _skuKeyboardVisible) return;
+          _skuFocusNode.requestFocus();
+          SystemChannels.textInput.invokeMethod('TextInput.hide');
+        });
+      } else {
+        if (!_skuFocusNode.hasFocus) {
+          _skuFocusNode.requestFocus();
+        }
+        SystemChannels.textInput.invokeMethod('TextInput.hide');
+      }
     });
   }
 
+  // Fokus ke field SKU DAN munculkan virtual keyboard saat user tap manual.
+  // Saat berpindah dari TextInputType.none → TextInputType.text, TextField
+  // perlu melepas koneksi lama (unfocus) lalu fokus ulang setelah rebuild
+  // agar Android membuka ulang TextInputConnection dengan keyboard aktif.
   void _focusSkuWithKeyboard() {
-    setState(() => _skuKeyboardVisible = true);
-    _skuFocusNode.requestFocus();
+    if (!_skuKeyboardVisible) {
+      setState(() => _skuKeyboardVisible = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_skuKeyboardVisible) return;
+        if (_skuFocusNode.hasFocus) {
+          _skuFocusNode.unfocus();
+          Future<void>.delayed(const Duration(milliseconds: 50), () {
+            if (!mounted || !_skuKeyboardVisible) return;
+            _skuFocusNode.requestFocus();
+            SystemChannels.textInput.invokeMethod('TextInput.show');
+          });
+        } else {
+          _skuFocusNode.requestFocus();
+          SystemChannels.textInput.invokeMethod('TextInput.show');
+        }
+      });
+    } else {
+      if (!_skuFocusNode.hasFocus) {
+        _skuFocusNode.requestFocus();
+      }
+      SystemChannels.textInput.invokeMethod('TextInput.show');
+    }
+  }
+
+  void _hideSkuKeyboard() {
+    _skuFocusNode.unfocus();
+    if (_skuKeyboardVisible) {
+      setState(() => _skuKeyboardVisible = false);
+    }
+    SystemChannels.textInput.invokeMethod('TextInput.hide');
+  }
+
+  // ============================================================
+  // HELPER QTY
+  // ============================================================
+  double _parseQty(dynamic raw) => double.tryParse(raw?.toString() ?? '') ?? 0.0;
+
+  double _computeLocalTotalQty() =>
+      _items.fold<double>(0.0, (sum, i) => sum + _parseQty(i['qty']));
+
+  List<Map<String, dynamic>> get _negativeItems =>
+      _items.where((i) => _parseQty(i['qty']) < 0).toList();
+
+  bool get _hasPendingQtyUpdates =>
+      _qtyDebounceTimers.isNotEmpty ||
+      _pendingQtyValues.isNotEmpty ||
+      _inFlightQtyUpdates.isNotEmpty;
+
+  void _cancelAllQtyDebounceTimers() {
+    for (final timer in _qtyDebounceTimers.values) {
+      timer.cancel();
+    }
+    _qtyDebounceTimers.clear();
+  }
+
+  void _resetQtySyncState() {
+    _cancelAllQtyDebounceTimers();
+    _pendingQtyValues.clear();
+    _inFlightQtyValues.clear();
+    _syncedQtyByKode.clear();
+    _inFlightQtyUpdates.clear();
+  }
+
+  // ============================================================
+  // GANTI TIPE ADJUSTMENT
+  // Set Total → Update Selisih : langsung boleh.
+  // Update Selisih → Set Total : kalau ada qty minus, minta konfirmasi
+  // lalu qty minus di-reset ke 0 (Set Total tidak boleh minus).
+  // ============================================================
+  Future<void> _onTipeChanged(String val) async {
+    if (val == _tipe) return;
+
+    if (val == _tipeCount) {
+      // Flush semua edit qty yang masih pending/debounce ke server dulu
+      // supaya state lokal & server sinkron sebelum cek item minus.
+      if (_hasPendingQtyUpdates) {
+        setState(() => _isBusy = true);
+        final flushed = await _flushAllPendingQtyUpdates();
+        if (!mounted) return;
+        setState(() => _isBusy = false);
+        if (!flushed) {
+          setState(() => _tipeResetCounter++);
+          return;
+        }
+      }
+
+      final negatives = _negativeItems;
+
+      if (negatives.isNotEmpty) {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (_) => AlertDialog(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: const Text('Ubah ke Set Total?'),
+            content: Text(
+                '${negatives.length} produk memiliki qty minus. '
+                'Pada Set Total qty minus tidak diperbolehkan dan akan diubah menjadi 0.'),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Batal')),
+              TextButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Lanjut')),
+            ],
+          ),
+        );
+
+        if (ok != true) {
+          // Batal → paksa dropdown kembali menampilkan tipe lama
+          if (mounted) setState(() => _tipeResetCounter++);
+          return;
+        }
+
+        setState(() => _isBusy = true);
+        try {
+          for (final i in negatives) {
+            final kode = i['kode'].toString();
+            final updated = await AdjustmentService.updateQty(
+              number: _number,
+              kode: kode,
+              qty: 0,
+            );
+            if (!updated) {
+              throw Exception('Update Qty gagal');
+            }
+            _syncedQtyByKode[kode] = 0;
+          }
+          await _refreshList();
+          await _refreshTotal();
+        } catch (_) {
+          _showError('Terjadi kesalahan sistem');
+          await _refreshList();
+          await _refreshTotal();
+          if (mounted) {
+            setState(() {
+              _isBusy = false;
+              _tipeResetCounter++;
+            });
+          }
+          return;
+        }
+        if (mounted) setState(() => _isBusy = false);
+      }
+    }
+
+    if (mounted) setState(() => _tipe = val);
   }
 
   // ============================================================
@@ -128,6 +311,7 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   }
 
   Future<void> _selectStore(int storeID, String storeName) async {
+    _resetQtySyncState();
     setState(() {
       _storeID = storeID;
       _storeName = storeName;
@@ -163,11 +347,15 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
 
   // ============================================================
   // SKU SEARCH — mirror _searchProduk di products.dart:
-  // 1 hasil → langsung insert, banyak hasil → bottom sheet picker
+  // tutup keyboard dulu, 1 hasil → langsung insert,
+  // banyak hasil → bottom sheet picker → pilih item → masuk cart
   // ============================================================
   Future<void> _onSkuSubmitted(String value) async {
     final term = value.trim();
+    _hideSkuKeyboard();
+
     if (term.isEmpty) return;
+    if (_isSearchingSku) return;
 
     if (_storeID == null || _organisasiID == null) {
       _showError('Silahkan pilih outlet sebelum input produk');
@@ -175,43 +363,131 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
       return;
     }
 
+    setState(() => _isSearchingSku = true);
+
+    List<Map<String, dynamic>> data = [];
+    bool hasError = false;
     try {
-      final data = await AdjustmentService.searchProducts(
+      data = await AdjustmentService.searchProducts(
         organisasiId: _organisasiID!,
         term: term,
       );
-
-      if (data.isEmpty) {
-        _showError('Produk "$term" tidak ditemukan');
-      } else if (data.length == 1) {
-        await _insertProduk(data.first['kode'].toString());
-      } else {
-        _showProductPicker(data);
-      }
     } catch (_) {
-      _showError('Terjadi kesalahan sistem');
+      hasError = true;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSearchingSku = false;
+          _skuController.clear();
+        });
+      }
     }
 
-    setState(() => _skuController.clear());
+    if (!mounted) return;
+
+    if (hasError) {
+      _showError('Terjadi kesalahan sistem');
+      _focusSku();
+      return;
+    }
+
+    if (data.isEmpty) {
+      _showError('Produk "$term" tidak ditemukan');
+      _focusSku();
+      return;
+    }
+
+    if (data.length == 1) {
+      await _insertProduk(data.first['kode'].toString());
+    } else {
+      final selectedKode = await _showProductPicker(data);
+      if (!mounted) return;
+      if (selectedKode != null && selectedKode.isNotEmpty) {
+        await _insertProduk(selectedKode);
+      } else {
+        _focusSku();
+      }
+    }
   }
 
-  void _showProductPicker(List<Map<String, dynamic>> products) {
-    showModalBottomSheet(
+  Future<String?> _showProductPicker(List<Map<String, dynamic>> products) {
+    return showModalBottomSheet<String>(
       context: context,
-      builder: (_) => ListView.builder(
-        itemCount: products.length,
-        itemBuilder: (_, i) {
-          final p = products[i];
-          return ListTile(
-            title: Text(p['nama'].toString()),
-            subtitle: Text(p['kode'].toString()),
-            onTap: () {
-              Navigator.pop(context);
-              _insertProduk(p['kode'].toString());
-            },
-          );
-        },
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
+      builder: (sheetContext) {
+        final maxHeight = MediaQuery.of(sheetContext).size.height * 0.65;
+        return SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Pilih Produk (${products.length})',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                            color: _navy,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 20),
+                        onPressed: () => Navigator.pop(sheetContext),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: products.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final p = products[i];
+                      final kode = p['kode']?.toString() ?? '';
+                      final nama = p['nama']?.toString() ?? '';
+                      final uom = p['uom']?.toString() ?? '';
+                      return ListTile(
+                        title: Text(
+                          nama,
+                          style: const TextStyle(fontWeight: FontWeight.w500),
+                        ),
+                        subtitle: Text(kode),
+                        trailing: uom.isNotEmpty
+                            ? Text(
+                                uom,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.grey.shade600,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.add_circle_outline,
+                                color: _navy,
+                                size: 20,
+                              ),
+                        onTap: () => Navigator.pop(sheetContext, kode),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -232,6 +508,15 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
     });
 
     try {
+      // Jika item yang sama sedang punya edit qty pending/debounce,
+      // flush dulu supaya qty + 1 di server memakai nilai terbaru.
+      if (_qtyDebounceTimers.containsKey(kode) ||
+          _pendingQtyValues.containsKey(kode) ||
+          _inFlightQtyUpdates.containsKey(kode)) {
+        final flushed = await _flushQtyUpdate(kode);
+        if (!mounted || !flushed) return;
+      }
+
       final res = await AdjustmentService.insertItem(
         number: _number,
         kode: kode,
@@ -269,9 +554,26 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
         number: _number,
         organisasiId: _organisasiID!,
       );
-      if (mounted) {
-        setState(() => _items = items);
-      }
+      if (!mounted) return;
+      _syncedQtyByKode
+        ..clear()
+        ..addEntries(
+          items.map(
+            (i) => MapEntry(i['kode']?.toString() ?? '', _parseQty(i['qty'])),
+          ),
+        );
+      // Pertahankan nilai lokal untuk item yang masih memiliki edit qty pending/in-flight.
+      final merged = items.map((item) {
+        final kode = item['kode']?.toString() ?? '';
+        if (_pendingQtyValues.containsKey(kode)) {
+          return {...item, 'qty': _pendingQtyValues[kode]};
+        }
+        if (_inFlightQtyValues.containsKey(kode)) {
+          return {...item, 'qty': _inFlightQtyValues[kode]};
+        }
+        return item;
+      }).toList();
+      setState(() => _items = merged);
     } catch (_) {}
   }
 
@@ -283,31 +585,167 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
         organisasiId: _organisasiID!,
       );
       if (mounted) {
-        setState(() => _totalQty = total);
+        setState(() {
+          _totalQty = (_pendingQtyValues.isEmpty && _inFlightQtyValues.isEmpty)
+              ? total
+              : _computeLocalTotalQty();
+        });
       }
     } catch (_) {}
   }
 
-  Future<void> _updateQty(String kode, double qty) async {
+  void _onQtyInputChanged(String kode, double qty) {
+    // Guard: Set Total tidak boleh minus (menutup kasus paste / input
+    // yang lolos dari formatter).
+    if (!_allowNegative && qty < 0) {
+      _qtyDebounceTimers.remove(kode)?.cancel();
+      _pendingQtyValues.remove(kode);
+      _showError('Set Total tidak boleh minus');
+      _refreshList();
+      return;
+    }
+
+    // Update state lokal segera agar _negativeItems, warna teks minus,
+    // dan total qty selalu sinkron dengan input user.
+    final idx = _items.indexWhere((i) => i['kode']?.toString() == kode);
+    if (idx != -1) {
+      setState(() {
+        _items[idx] = {..._items[idx], 'qty': qty};
+        _totalQty = _computeLocalTotalQty();
+      });
+    }
+
+    _pendingQtyValues[kode] = qty;
+    _qtyDebounceTimers.remove(kode)?.cancel();
+    _qtyDebounceTimers[kode] = Timer(
+      const Duration(milliseconds: 500),
+      () {
+        _qtyDebounceTimers.remove(kode);
+        _flushQtyUpdate(kode);
+      },
+    );
+  }
+
+  Future<bool> _flushQtyUpdate(String kode) async {
+    _qtyDebounceTimers.remove(kode)?.cancel();
+
+    final prev = _inFlightQtyUpdates[kode];
+    if (prev != null) {
+      final prevOk = await prev;
+      if (!mounted) return false;
+      if (!prevOk && !_pendingQtyValues.containsKey(kode)) {
+        return false;
+      }
+    }
+
+    if (!mounted) return false;
+    if (!_pendingQtyValues.containsKey(kode)) return true;
+
+    final requestNumber = _number;
+    final completer = Completer<bool>();
+    _inFlightQtyUpdates[kode] = completer.future;
+
+    bool allOk = true;
     try {
-      final ok = await AdjustmentService.updateQty(
-        number: _number,
-        kode: kode,
-        qty: qty,
-      );
-      if (ok) {
-        await _refreshTotal();
-      } else {
-        _showError('Update Qty gagal');
-        await _refreshList();
+      while (mounted &&
+          _number == requestNumber &&
+          _pendingQtyValues.containsKey(kode)) {
+        final targetQty = _pendingQtyValues.remove(kode)!;
+
+        if (!_allowNegative && targetQty < 0) {
+          _showError('Set Total tidak boleh minus');
+          await _refreshList();
+          await _refreshTotal();
+          allOk = false;
+          break;
+        }
+
+        // Skip HTTP update jika nilai sama dengan yang terakhir dikonfirmasi
+        // server (UPDATE dengan nilai sama menghasilkan affected_rows = 0).
+        final syncedQty = _syncedQtyByKode[kode];
+        if (syncedQty != null && syncedQty == targetQty) {
+          if (!_pendingQtyValues.containsKey(kode)) {
+            await _refreshTotal();
+          }
+          continue;
+        }
+
+        _inFlightQtyValues[kode] = targetQty;
+        final ok = await AdjustmentService.updateQty(
+          number: requestNumber,
+          kode: kode,
+          qty: targetQty,
+        );
+        _inFlightQtyValues.remove(kode);
+
+        if (!mounted || _number != requestNumber) {
+          allOk = false;
+          break;
+        }
+
+        if (ok) {
+          _syncedQtyByKode[kode] = targetQty;
+          if (!_pendingQtyValues.containsKey(kode)) {
+            await _refreshTotal();
+          }
+        } else {
+          allOk = false;
+          _showError('Update Qty gagal');
+          _pendingQtyValues.remove(kode);
+          await _refreshList();
+          await _refreshTotal();
+          break;
+        }
       }
     } catch (_) {
-      _showError('Terjadi kesalahan sistem');
+      allOk = false;
+      _inFlightQtyValues.remove(kode);
+      _pendingQtyValues.remove(kode);
+      if (mounted && _number == requestNumber) {
+        _showError('Terjadi kesalahan sistem');
+        await _refreshList();
+        await _refreshTotal();
+      }
+    } finally {
+      _inFlightQtyValues.remove(kode);
+      if (identical(_inFlightQtyUpdates[kode], completer.future)) {
+        _inFlightQtyUpdates.remove(kode);
+      }
+      completer.complete(allOk);
     }
+
+    return allOk;
+  }
+
+  Future<bool> _flushAllPendingQtyUpdates() async {
+    bool allOk = true;
+    while (true) {
+      final kodes = <String>{
+        ..._qtyDebounceTimers.keys,
+        ..._pendingQtyValues.keys,
+        ..._inFlightQtyUpdates.keys,
+      };
+      if (kodes.isEmpty) break;
+
+      final results = await Future.wait(kodes.map(_flushQtyUpdate));
+      if (results.any((ok) => !ok)) {
+        allOk = false;
+      }
+      if (!mounted) return false;
+    }
+    return allOk;
   }
 
   Future<void> _deleteItem(String kode) async {
     if (_organisasiID == null) return;
+    _qtyDebounceTimers.remove(kode)?.cancel();
+    _pendingQtyValues.remove(kode);
+    final inFlight = _inFlightQtyUpdates[kode];
+    if (inFlight != null) {
+      await inFlight;
+      if (!mounted) return;
+    }
+
     try {
       final ok = await AdjustmentService.deleteItem(
         number: _number,
@@ -315,6 +753,7 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
         organisasiId: _organisasiID!,
       );
       if (ok) {
+        _syncedQtyByKode.remove(kode);
         await _refreshList();
         await _refreshTotal();
       } else {
@@ -356,9 +795,28 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
       _showError('Produk belum diinput');
       return;
     }
+    if (!_allowNegative && _negativeItems.isNotEmpty) {
+      _showError('Set Total tidak boleh berisi qty minus');
+      return;
+    }
 
+    FocusScope.of(context).unfocus();
     setState(() => _saving = true);
     try {
+      // Pastikan seluruh perubahan qty yang masih menunggu debounce/in-flight
+      // sudah tersimpan di temp_buy sebelum simpanAdjustment dijalankan.
+      final flushed = await _flushAllPendingQtyUpdates();
+      if (!mounted || !flushed) return;
+
+      if (_items.isEmpty) {
+        _showError('Produk belum diinput');
+        return;
+      }
+      if (!_allowNegative && _negativeItems.isNotEmpty) {
+        _showError('Set Total tidak boleh berisi qty minus');
+        return;
+      }
+
       final res = await AdjustmentService.submitAdjustment(
         storeId: _storeID!,
         organisasiId: _organisasiID!,
@@ -459,7 +917,10 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   Widget _buildStacked() {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final gridMaxHeight = _stackedImageGridMaxHeight(constraints.maxWidth);
+        final rawGridMaxHeight = _stackedImageGridMaxHeight(constraints.maxWidth);
+        final maxAllowed = constraints.maxHeight * 0.6;
+        final gridMaxHeight =
+            rawGridMaxHeight > maxAllowed ? maxAllowed : rawGridMaxHeight;
         return Column(
           children: [
             ConstrainedBox(
@@ -544,6 +1005,9 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
               Expanded(
                 flex: 2,
                 child: DropdownButtonFormField<String>(
+                  // key berubah saat user membatalkan ganti tipe →
+                  // dropdown ter-rebuild dan kembali ke nilai _tipe.
+                  key: ValueKey('tipe_${_tipeResetCounter}_$_tipe'),
                   initialValue: _tipe,
                   decoration: const InputDecoration(
                     labelText: 'Tipe Adjustment',
@@ -551,18 +1015,21 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
                     border: OutlineInputBorder(),
                   ),
                   items: const [
-                    DropdownMenuItem(value: 'count', child: Text('Set Total')),
                     DropdownMenuItem(
-                        value: 'adjust', child: Text('Update Selisih')),
+                        value: _tipeCount, child: Text('Set Total')),
+                    DropdownMenuItem(
+                        value: _tipeAdjust, child: Text('Update Selisih')),
                   ],
-                  onChanged: (val) {
-                    if (val != null) setState(() => _tipe = val);
-                  },
+                  onChanged: (_saving || _isBusy)
+                      ? null
+                      : (val) {
+                          if (val != null) _onTipeChanged(val);
+                        },
                 ),
               ),
               const SizedBox(width: 10),
-              // SKU search — auto-focus barcode scanner, keyboard hanya
-              // muncul kalau user tap manual (sama seperti penjualan)
+              // SKU search — auto-focus barcode scanner, keyboard muncul
+              // saat user tap manual dan menutup saat search disubmit
               Expanded(
                 flex: 3,
                 child: TextField(
@@ -571,17 +1038,34 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
                   keyboardType: _skuKeyboardVisible
                       ? TextInputType.text
                       : TextInputType.none,
+                  textInputAction: TextInputAction.search,
                   onTap: _focusSkuWithKeyboard,
-                  decoration: const InputDecoration(
+                  onTapAlwaysCalled: true,
+                  decoration: InputDecoration(
                     hintText: 'Cari produk / SKU',
                     isDense: true,
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(Icons.qr_code_scanner, size: 20),
+                    border: const OutlineInputBorder(),
+                    prefixIcon: const Icon(Icons.qr_code_scanner, size: 20),
+                    suffixIcon: _isSearchingSku
+                        ? const Padding(
+                            padding: EdgeInsets.all(10),
+                            child: SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: _navy,
+                              ),
+                            ),
+                          )
+                        : IconButton(
+                            icon: const Icon(Icons.search, size: 20),
+                            tooltip: 'Cari produk',
+                            onPressed: () =>
+                                _onSkuSubmitted(_skuController.text),
+                          ),
                   ),
-                  onSubmitted: (val) {
-                    _onSkuSubmitted(val);
-                    setState(() => _skuKeyboardVisible = false);
-                  },
+                  onSubmitted: _onSkuSubmitted,
                 ),
               ),
             ],
@@ -748,17 +1232,20 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
       separatorBuilder: (_, __) => const SizedBox(height: 6),
       itemBuilder: (_, i) {
         final item = _items[i];
-        final qty = double.tryParse(item['qty']?.toString() ?? '') ?? 0.0;
+        final kode = item['kode']?.toString() ?? '';
+        final qty = _parseQty(item['qty']);
         final uom = item['uom']?.toString() ?? '';
         return _AdjustmentItemRow(
+          key: ValueKey(kode),
           index: i + 1,
-          kode: item['kode']?.toString() ?? '',
+          kode: kode,
           nama: item['nama']?.toString() ?? '',
           qty: qty,
           uom: uom,
-          onQtyChanged: (newQty) =>
-              _updateQty(item['kode']?.toString() ?? '', newQty),
-          onDelete: () => _deleteItem(item['kode']?.toString() ?? ''),
+          allowNegative: _allowNegative,
+          enabled: !(_saving || _isBusy),
+          onQtyChanged: (newQty) => _onQtyInputChanged(kode, newQty),
+          onDelete: () => _deleteItem(kode),
         );
       },
     );
@@ -788,15 +1275,15 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
                   const Text('TOTAL QTY',
                       style: TextStyle(fontSize: 11, color: Colors.grey)),
                   Text(_formatQty(_totalQty),
-                      style: const TextStyle(
+                      style: TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.bold,
-                          color: _navyMid)),
+                          color: _totalQty < 0 ? Colors.red : _navyMid)),
                 ],
               ),
             ),
             ElevatedButton.icon(
-              onPressed: _saving ? null : _simpan,
+              onPressed: (_saving || _isBusy) ? null : _simpan,
               style: ElevatedButton.styleFrom(
                 backgroundColor: _navy,
                 foregroundColor: Colors.white,
@@ -897,6 +1384,8 @@ class _AdjustmentImageTileState extends State<_AdjustmentImageTile> {
 
 // ============================================================
 // WIDGET: baris item produk (qty editable + uom + delete)
+// allowNegative = true  → tipe 'adjust' (Update Selisih), boleh minus
+// allowNegative = false → tipe 'count'  (Set Total), hanya 0 / positif
 // ============================================================
 class _AdjustmentItemRow extends StatefulWidget {
   final int index;
@@ -904,15 +1393,20 @@ class _AdjustmentItemRow extends StatefulWidget {
   final String nama;
   final double qty;
   final String uom;
+  final bool allowNegative;
+  final bool enabled;
   final ValueChanged<double> onQtyChanged;
   final VoidCallback onDelete;
 
   const _AdjustmentItemRow({
+    super.key,
     required this.index,
     required this.kode,
     required this.nama,
     required this.qty,
     required this.uom,
+    required this.allowNegative,
+    this.enabled = true,
     required this.onQtyChanged,
     required this.onDelete,
   });
@@ -923,7 +1417,7 @@ class _AdjustmentItemRow extends StatefulWidget {
 
 class _AdjustmentItemRowState extends State<_AdjustmentItemRow> {
   late final TextEditingController _qtyController;
-  Timer? _debounce;
+  final FocusNode _qtyFocusNode = FocusNode();
 
   static String _formatVal(num q) =>
       q % 1 == 0 ? q.toInt().toString() : q.toString();
@@ -932,13 +1426,14 @@ class _AdjustmentItemRowState extends State<_AdjustmentItemRow> {
   void initState() {
     super.initState();
     _qtyController = TextEditingController(text: _formatVal(widget.qty));
+    _qtyFocusNode.addListener(_onFocusChanged);
   }
 
   @override
   void didUpdateWidget(covariant _AdjustmentItemRow oldWidget) {
     super.didUpdateWidget(oldWidget);
     final currentParsed =
-        double.tryParse(_qtyController.text.replaceAll(',', '.'));
+        double.tryParse(_qtyController.text.replaceAll(',', '.').trim());
     if (oldWidget.qty != widget.qty && currentParsed != widget.qty) {
       _qtyController.text = _formatVal(widget.qty);
     }
@@ -946,22 +1441,42 @@ class _AdjustmentItemRowState extends State<_AdjustmentItemRow> {
 
   @override
   void dispose() {
-    _debounce?.cancel();
+    _qtyFocusNode.removeListener(_onFocusChanged);
+    _qtyFocusNode.dispose();
     _qtyController.dispose();
     super.dispose();
   }
 
+  void _onFocusChanged() {
+    if (!_qtyFocusNode.hasFocus) {
+      final normalized = _qtyController.text.replaceAll(',', '.').trim();
+      final parsed = double.tryParse(normalized);
+      if (parsed == null || (!widget.allowNegative && parsed < 0)) {
+        _qtyController.text = _formatVal(widget.qty);
+      }
+    }
+  }
+
   void _onChanged(String val) {
     final normalized = val.replaceAll(',', '.').trim();
+    // Input "-" saja / kosong → tryParse null → diabaikan sampai ada angka
     final qty = double.tryParse(normalized);
     if (qty == null) return;
-    _debounce?.cancel();
-    _debounce = Timer(
-        const Duration(milliseconds: 500), () => widget.onQtyChanged(qty));
+    if (!widget.allowNegative && qty < 0) {
+      _qtyController.text = _formatVal(widget.qty);
+      _qtyController.selection = TextSelection.collapsed(
+        offset: _qtyController.text.length,
+      );
+      widget.onQtyChanged(qty);
+      return;
+    }
+    widget.onQtyChanged(qty);
   }
 
   @override
   Widget build(BuildContext context) {
+    final isNegative = widget.qty < 0;
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
@@ -999,12 +1514,25 @@ class _AdjustmentItemRowState extends State<_AdjustmentItemRow> {
             width: 64,
             child: TextField(
               controller: _qtyController,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              focusNode: _qtyFocusNode,
+              enabled: widget.enabled,
+              keyboardType: TextInputType.numberWithOptions(
+                decimal: true,
+                signed: widget.allowNegative,
+              ),
               inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'^\d*[\.,]?\d*')),
+                FilteringTextInputFormatter.allow(
+                  RegExp(widget.allowNegative
+                      ? r'^-?\d*[\.,]?\d*'
+                      : r'^\d*[\.,]?\d*'),
+                ),
               ],
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 13),
+              style: TextStyle(
+                fontSize: 13,
+                color: isNegative ? Colors.red : Colors.black87,
+                fontWeight: isNegative ? FontWeight.w600 : FontWeight.normal,
+              ),
               decoration: const InputDecoration(
                 isDense: true,
                 contentPadding:
@@ -1029,7 +1557,7 @@ class _AdjustmentItemRowState extends State<_AdjustmentItemRow> {
             icon: const Icon(Icons.delete_outline, color: Colors.red, size: 18),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            onPressed: widget.onDelete,
+            onPressed: widget.enabled ? widget.onDelete : null,
           ),
         ],
       ),

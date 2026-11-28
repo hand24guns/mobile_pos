@@ -9,6 +9,7 @@ class PenjualanState {
   final int salesTipeID;
   final int? memberID;
   final String memberNama;
+  final String memberEmail;
   final List<CartItem> items;
   final double gross;
   final double diskon;
@@ -27,6 +28,7 @@ class PenjualanState {
     this.salesTipeID = 1,
     this.memberID,
     this.memberNama = '',
+    this.memberEmail = '',
     this.items = const [],
     this.gross = 0,
     this.diskon = 0,
@@ -46,6 +48,7 @@ class PenjualanState {
     int? salesTipeID,
     int? memberID,
     String? memberNama,
+    String? memberEmail,
     List<CartItem>? items,
     double? gross,
     double? diskon,
@@ -64,6 +67,7 @@ class PenjualanState {
       salesTipeID: salesTipeID ?? this.salesTipeID,
       memberID: memberID ?? this.memberID,
       memberNama: memberNama ?? this.memberNama,
+      memberEmail: memberEmail ?? this.memberEmail,
       items: items ?? this.items,
       gross: gross ?? this.gross,
       diskon: diskon ?? this.diskon,
@@ -96,10 +100,29 @@ class PenjualanNotifier extends StateNotifier<PenjualanState> {
     );
   }
 
-  void setMember(int? memberID, String memberNama) {
-    state = state.copyWith(
+  void setMember(
+    int? memberID,
+    String memberNama, {
+    String memberEmail = '',
+  }) {
+    state = PenjualanState(
+      number: state.number,
+      storeID: state.storeID,
+      storeName: state.storeName,
+      organisasiID: state.organisasiID,
+      salesTipeID: state.salesTipeID,
       memberID: memberID,
       memberNama: memberNama,
+      memberEmail: memberEmail,
+      items: state.items,
+      gross: state.gross,
+      diskon: state.diskon,
+      total: state.total,
+      dpp: state.dpp,
+      pajak: state.pajak,
+      caraBayarID: state.caraBayarID,
+      nominalBayar: state.nominalBayar,
+      returSource: state.returSource,
     );
   }
 
