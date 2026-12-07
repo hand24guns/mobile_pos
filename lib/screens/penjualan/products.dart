@@ -34,6 +34,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
       term: sku,
       organisasiId: state.organisasiID,
       salesTipeId: state.salesTipeID,
+      storeId: state.storeID,
     );
 
     if (data.isEmpty) {
@@ -74,6 +75,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
         sku: sku,
         organisasiId: state.organisasiID,
         salesTipeId: state.salesTipeID,
+        storeId: state.storeID,
       );
 
       final isPackage =
@@ -219,6 +221,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
         sku: item.kode,
         organisasiId: state.organisasiID,
         salesTipeId: state.salesTipeID,
+        storeId: state.storeID,
       );
       if (cekData.isEmpty) throw Exception('Response cekPackage tidak valid');
     } catch (e) {
@@ -345,6 +348,11 @@ extension PenjualanProductsX on _PenjualanScreenState {
     if (_activeVoucher.isNotEmpty && responseData['voucher_valid'] == false) {
       final removedKode = _activeVoucher;
       if (mounted) _setState(() => _activeVoucher = '');
+      final serverReason =
+          (responseData['voucher_reason'] ?? '').toString().trim();
+      if (serverReason.isNotEmpty) {
+        return 'Voucher $removedKode otomatis dilepas: $serverReason';
+      }
       return 'Voucher $removedKode otomatis dilepas karena total belanja tidak memenuhi syarat minimal belanja.';
     }
     return null;
@@ -400,10 +408,11 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }
 
   // ============================================================
-  // REFRESH CART & SUMMARY
+  // REFRESH CART & SUMMARY (termasuk evaluasi & auto-cap loyalty)
   // ============================================================
   Future<void> _refreshFromApi() async {
     final state = ref.read(penjualanProvider);
+    final hadRedeemBefore = state.redeemPoints;
 
     final itemsRes = await CartService.getCartItems(
       number: state.number,
@@ -417,29 +426,82 @@ extension PenjualanProductsX on _PenjualanScreenState {
       number: state.number,
       storeId: state.storeID,
       deviceToken: _deviceToken,
+      organisasiId: state.organisasiID,
+      memberId: state.memberID ?? 0,
+      voucher: _activeVoucher,
+      returSource: state.returSource,
+      redeemPoints: hadRedeemBefore,
     );
 
-    ref.read(penjualanProvider.notifier).updateItems(items);
+    final notifier = ref.read(penjualanProvider.notifier);
+    notifier.updateItems(items);
     // Cart kosong → override box tidak relevan lagi
     if (items.isEmpty) _clearKemasanState();
-    ref.read(penjualanProvider.notifier).updateSummary(
-          gross: (summary['gross'] as num?)?.toDouble() ?? 0,
-          diskon: (summary['diskon'] as num?)?.toDouble() ?? 0,
-          total: (summary['total'] as num?)?.toDouble() ?? 0,
-          dpp: (summary['dpp'] as num?)?.toDouble() ?? 0,
-          pajak: (summary['tax'] as num?)?.toDouble() ?? 0,
-        );
+    notifier.updateSummary(
+      gross: (summary['gross'] as num?)?.toDouble() ?? 0,
+      diskon: (summary['diskon'] as num?)?.toDouble() ?? 0,
+      total: (summary['total'] as num?)?.toDouble() ?? 0,
+      dpp: (summary['dpp'] as num?)?.toDouble() ?? 0,
+      pajak: (summary['tax'] as num?)?.toDouble() ?? 0,
+    );
+
+    final rawLoyalty = summary['loyalty'];
+    if (rawLoyalty is Map) {
+      final loyaltyMap = Map<String, dynamic>.from(rawLoyalty);
+      notifier.updateLoyaltyStatus(loyaltyMap);
+
+      if (hadRedeemBefore > 0) {
+        final isActive = loyaltyMap['is_active'] == true ||
+            loyaltyMap['is_active'] == 1;
+        final bpId = (loyaltyMap['bp_id'] as num?)?.toInt() ?? 0;
+        final isRetur = loyaltyMap['is_retur'] == true ||
+            loyaltyMap['is_retur'] == 1;
+        final adjusted = loyaltyMap['adjusted'] == true ||
+            loyaltyMap['adjusted'] == 1;
+        final newRedeem = (loyaltyMap['redeem_points'] as num?)?.toInt() ?? 0;
+
+        if (!isActive || bpId <= 0 || isRetur) {
+          final blockReason =
+              (loyaltyMap['redeem_block_reason'] ?? '').toString().trim();
+          _showInfoToast(
+            blockReason.isNotEmpty ? blockReason : 'Redeem point direset',
+            backgroundColor: Colors.orange.shade800,
+            duration: const Duration(seconds: 3),
+          );
+        } else if (adjusted || newRedeem != hadRedeemBefore) {
+          final adjReason = (loyaltyMap['reason'] ?? '').toString().trim();
+          final blockReason =
+              (loyaltyMap['redeem_block_reason'] ?? '').toString().trim();
+          final msg = adjReason.isNotEmpty
+              ? adjReason
+              : (blockReason.isNotEmpty
+                  ? blockReason
+                  : 'Redeem point disesuaikan karena perubahan transaksi');
+          _showInfoToast(
+            msg,
+            backgroundColor: Colors.orange.shade800,
+            duration: const Duration(seconds: 3),
+          );
+        }
+      }
+    }
   }
 
   // ============================================================
   // LOAD PRODUK DENGAN IMAGE untuk grid kiri — per kategori
+  // Pakai sequence id (_imageLoadRequestId) agar reload akibat
+  // ganti store / ganti channel tidak pernah di-drop atau tertimpa
+  // oleh response request sebelumnya yang datang terlambat.
   // ============================================================
-  Future<void> _loadImageProducts() async {
-    if (_isLoadingImages) return;
-    _setState(() {
-      _isLoadingImages = true;
-      _imageLoadError = false;
-    });
+  Future<void> _loadImageProducts({bool clearExisting = false}) async {
+    final reqId = ++_imageLoadRequestId;
+    if (mounted) {
+      _setState(() {
+        _isLoadingImages = true;
+        _imageLoadError = false;
+        if (clearExisting) _imageCategories = [];
+      });
+    }
     try {
       final state = ref.read(penjualanProvider);
 
@@ -447,9 +509,12 @@ extension PenjualanProductsX on _PenjualanScreenState {
         () => ProductService.getImageProducts(
           organisasiId: state.organisasiID,
           salesTipeId: state.salesTipeID,
+          storeId: state.storeID,
         ),
         maxAttempts: 2,
       );
+
+      if (!mounted || reqId != _imageLoadRequestId) return;
 
       final rawData = (parsed is Map) ? parsed['data'] : parsed;
       if (rawData is List) {
@@ -475,19 +540,25 @@ extension PenjualanProductsX on _PenjualanScreenState {
             )
             .where((cat) => (cat['produk'] as List).isNotEmpty)
             .toList();
-        if (mounted) {
+        if (mounted && reqId == _imageLoadRequestId) {
           _setState(() => _imageCategories = categories);
           _prewarmImageCache();
         }
       } else {
         debugPrint('[_loadImageProducts] field data bukan List: $parsed');
-        if (mounted) _setState(() => _imageLoadError = true);
+        if (mounted && reqId == _imageLoadRequestId) {
+          _setState(() => _imageLoadError = true);
+        }
       }
     } catch (e) {
       debugPrint('[_loadImageProducts] gagal: $e');
-      if (mounted) _setState(() => _imageLoadError = true);
+      if (mounted && reqId == _imageLoadRequestId) {
+        _setState(() => _imageLoadError = true);
+      }
     } finally {
-      if (mounted) _setState(() => _isLoadingImages = false);
+      if (mounted && reqId == _imageLoadRequestId) {
+        _setState(() => _isLoadingImages = false);
+      }
     }
   }
 

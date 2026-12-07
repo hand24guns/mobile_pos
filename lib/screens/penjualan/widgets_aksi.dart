@@ -4,10 +4,13 @@ part of 'penjualan_screen.dart';
 
 extension PenjualanAksiX on _PenjualanScreenState {
   /// Jumlah aksi yang sedang aktif — ditampilkan sebagai badge di tombol Aksi.
-  int get _aksiAktifCount =>
-      (_activeVoucher.isNotEmpty ? 1 : 0) +
-      (_kemasanOverrideActive ? 1 : 0) +
-      (_ongkir > 0 ? 1 : 0);
+  int get _aksiAktifCount {
+    final redeemActive = ref.read(penjualanProvider).redeemPoints > 0 ? 1 : 0;
+    return (_activeVoucher.isNotEmpty ? 1 : 0) +
+        (_kemasanOverrideActive ? 1 : 0) +
+        (_ongkir > 0 ? 1 : 0) +
+        redeemActive;
+  }
 
   // ── Tombol tunggal di header ──────────────────────────────
   Widget _buildAksiButton({
@@ -46,6 +49,7 @@ extension PenjualanAksiX on _PenjualanScreenState {
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) {
+        final state = ref.read(penjualanProvider);
         void run(VoidCallback fn) {
           Navigator.pop(ctx);
           fn();
@@ -79,6 +83,17 @@ extension PenjualanAksiX on _PenjualanScreenState {
                       active: _activeVoucher.isNotEmpty,
                       onTap: () => run(_showVoucherDialog),
                     ),
+                    if (state.loyaltyActive && state.loyaltyCanRedeem)
+                      _AksiTile(
+                        icon: Icons.stars_rounded,
+                        label: 'Redeem Poin',
+                        sub: state.redeemPoints > 0
+                            ? '-${CurrencyFormat.format(state.redeemPoints)} Poin'
+                            : null,
+                        color: Colors.deepPurple,
+                        active: state.redeemPoints > 0,
+                        onTap: () => run(_showRedeemPointDialog),
+                      ),
                     _AksiTile(
                       icon: Icons.local_shipping_outlined,
                       label: 'Ongkir',
@@ -119,6 +134,130 @@ extension PenjualanAksiX on _PenjualanScreenState {
         );
       },
     );
+  }
+
+  // ── Hapus Redeem Point aktif ──────────────────────────────
+  Future<void> _clearRedeemPoints() async {
+    ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+    await _runCartMutation(() async {
+      await _refreshFromApi();
+    });
+    _showInfoToast('Redeem poin dihapus');
+    _focusSku();
+  }
+
+  // ── Modal Redeem Loyalty Point (sinkron real-time ke server) ──
+  Future<void> _showRedeemPointDialog() async {
+    final state = ref.read(penjualanProvider);
+    if (!state.loyaltyActive) return;
+
+    if (state.returSource.isNotEmpty) {
+      await _showWarningAlert(
+        'Redeem point tidak berlaku pada transaksi retur.',
+        title: 'Mode Retur',
+      );
+      return;
+    }
+
+    if (state.memberID == null) {
+      await _showWarningAlert(
+        'Pilih member terlebih dahulu untuk menggunakan redeem point.',
+        title: 'Member Belum Dipilih',
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+
+    Map<String, dynamic> statusRes;
+    try {
+      statusRes = await CartService.getMemberLoyaltyStatus(
+        number: state.number,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        memberId: state.memberID!,
+        voucher: _activeVoucher,
+        returSource: state.returSource,
+        redeemPoints: state.redeemPoints,
+        deviceToken: _deviceToken,
+      );
+    } finally {
+      if (mounted) Navigator.pop(context);
+    }
+
+    if (!mounted) return;
+
+    if (statusRes['success'] != true || statusRes['loyalty'] is! Map) {
+      await _showErrorAlert(
+        statusRes['message']?.toString() ??
+            'Gagal mengambil status loyalty member.',
+        title: 'Gagal Memuat Loyalty',
+      );
+      return;
+    }
+
+    final loyalty = Map<String, dynamic>.from(statusRes['loyalty'] as Map);
+    ref.read(penjualanProvider.notifier).updateLoyaltyStatus(loyalty);
+
+    final canRedeem =
+        loyalty['can_redeem'] == true || loyalty['can_redeem'] == 1;
+    final maxPoints = (loyalty['max_redeem_points'] as num?)?.toInt() ?? 0;
+    if (!canRedeem || maxPoints <= 0) {
+      final blockReason =
+          (loyalty['redeem_block_reason'] ?? '').toString().trim();
+      await _showWarningAlert(
+        blockReason.isNotEmpty
+            ? blockReason
+            : 'Tidak ada item yang memenuhi syarat redeem point.',
+        title: 'Redeem Point Tidak Tersedia',
+      );
+      return;
+    }
+
+    final memberPoints = (loyalty['member_points'] as num?)?.toInt() ?? 0;
+    final ratePerPoint =
+        (loyalty['redeem_value_per_point'] as num?)?.toDouble() ?? 0;
+    final maxNominal =
+        (loyalty['max_redeem_nominal'] as num?)?.toDouble() ?? 0;
+    final policyNote =
+        (loyalty['redeem_policy_note'] ?? '').toString().trim();
+    final currentPts = ref.read(penjualanProvider).redeemPoints;
+    final initialPts = currentPts > 0
+        ? (currentPts > maxPoints ? maxPoints : currentPts)
+        : 0;
+
+    final result = await showDialog<int>(
+      context: context,
+      builder: (_) => _RedeemPointDialog(
+        memberPoints: memberPoints,
+        ratePerPoint: ratePerPoint,
+        maxPoints: maxPoints,
+        maxNominal: maxNominal,
+        policyNote: policyNote,
+        initialPoints: initialPts,
+      ),
+    );
+
+    if (result != null) {
+      final prevPts = ref.read(penjualanProvider).redeemPoints;
+      ref.read(penjualanProvider.notifier).setRedeemPoints(result);
+      await _runCartMutation(() async {
+        await _refreshFromApi();
+      });
+      if (result > 0) {
+        _showSuccessToast(
+          'Redeem ${CurrencyFormat.format(result)} poin diterapkan',
+        );
+      } else if (prevPts > 0) {
+        _showInfoToast('Redeem poin dihapus');
+      }
+    }
+    _focusSku();
   }
 
   // ── Dialog input / edit ongkir ────────────────────────────
@@ -346,6 +485,298 @@ class _OngkirDialogState extends State<_OngkirDialog> {
             backgroundColor: const Color(0xFF1D273B),
           ),
           child: const Text('Simpan', style: TextStyle(color: Colors.white)),
+        ),
+      ],
+    );
+  }
+}
+
+// ── Dialog Redeem Loyalty Point ─────────────────────────────
+class _RedeemPointDialog extends StatefulWidget {
+  final int memberPoints;
+  final double ratePerPoint;
+  final int maxPoints;
+  final double maxNominal;
+  final String policyNote;
+  final int initialPoints;
+
+  const _RedeemPointDialog({
+    required this.memberPoints,
+    required this.ratePerPoint,
+    required this.maxPoints,
+    required this.maxNominal,
+    required this.policyNote,
+    required this.initialPoints,
+  });
+
+  @override
+  State<_RedeemPointDialog> createState() => _RedeemPointDialogState();
+}
+
+class _RedeemPointDialogState extends State<_RedeemPointDialog> {
+  late final TextEditingController _ctrl;
+  String? _errorText;
+  int _previewPoints = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _previewPoints = widget.initialPoints;
+    final txt = widget.initialPoints > 0 ? widget.initialPoints.toString() : '';
+    _ctrl = TextEditingController(text: txt);
+    _ctrl.selection = TextSelection(baseOffset: 0, extentOffset: txt.length);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _onChanged(String val) {
+    final parsed = int.tryParse(val.trim()) ?? 0;
+    setState(() {
+      _previewPoints = parsed < 0 ? 0 : parsed;
+      if (_previewPoints > widget.maxPoints) {
+        _errorText =
+            'Maksimal ${CurrencyFormat.format(widget.maxPoints)} poin';
+      } else {
+        _errorText = null;
+      }
+    });
+  }
+
+  void _setMax() {
+    final txt = widget.maxPoints.toString();
+    _ctrl.text = txt;
+    _ctrl.selection = TextSelection.collapsed(offset: txt.length);
+    setState(() {
+      _previewPoints = widget.maxPoints;
+      _errorText = null;
+    });
+  }
+
+  void _apply() {
+    final raw = _ctrl.text.trim();
+    final pts = raw.isEmpty ? 0 : (int.tryParse(raw) ?? -1);
+    if (pts < 0) {
+      setState(() => _errorText = 'Jumlah poin tidak valid');
+      return;
+    }
+    if (pts > widget.maxPoints) {
+      setState(() {
+        _errorText =
+            'Maksimal poin yang bisa diredeem adalah ${CurrencyFormat.format(widget.maxPoints)} poin.';
+      });
+      _setMax();
+      return;
+    }
+    Navigator.pop(context, pts);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final previewNominal = _previewPoints * widget.ratePerPoint;
+
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.stars_rounded, color: Colors.deepPurple),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Redeem Loyalty Point',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.grey.shade200),
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Saldo Aktif:',
+                        style: TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                      Text(
+                        '${CurrencyFormat.format(widget.memberPoints)} Poin',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Nilai Tukar:',
+                        style: TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                      Text(
+                        '1 Poin = Rp ${CurrencyFormat.format(widget.ratePerPoint)}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Maks. Transaksi Ini:',
+                        style: TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                      Flexible(
+                        child: Text(
+                          '${CurrencyFormat.format(widget.maxPoints)} Poin (Rp ${CurrencyFormat.format(widget.maxNominal)})',
+                          textAlign: TextAlign.right,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.deepPurple,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (widget.policyNote.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade50,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.amber.shade300),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: Colors.amber.shade900,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        widget.policyNote,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: Colors.amber.shade900,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _ctrl,
+                    autofocus: true,
+                    keyboardType: TextInputType.number,
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
+                    inputFormatters: [
+                      FilteringTextInputFormatter.digitsOnly,
+                    ],
+                    decoration: InputDecoration(
+                      labelText: 'Jumlah Poin Diredeem',
+                      hintText: '0',
+                      errorText: _errorText,
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onChanged: _onChanged,
+                    onSubmitted: (_) => _apply(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 48,
+                  child: OutlinedButton(
+                    onPressed: _setMax,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.deepPurple,
+                      side: const BorderSide(color: Colors.deepPurple),
+                    ),
+                    child: const Text(
+                      'Maks',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Potongan diskon:',
+                  style: TextStyle(fontSize: 13, color: Colors.grey),
+                ),
+                Text(
+                  'Rp ${CurrencyFormat.format(previewNominal)}',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.red,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, 0),
+          child: const Text(
+            'Hapus Redeem',
+            style: TextStyle(color: Colors.red),
+          ),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Batal'),
+        ),
+        ElevatedButton(
+          onPressed: _apply,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.deepPurple,
+          ),
+          child: const Text(
+            'Terapkan',
+            style: TextStyle(color: Colors.white),
+          ),
         ),
       ],
     );

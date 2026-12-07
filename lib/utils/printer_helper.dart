@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -46,6 +47,15 @@ enum PrinterPaper {
 }
 
 class PrinterHelper {
+  @visibleForTesting
+  static Future<bool> Function(List<int> bytes)? debugWriteBytes;
+
+  static Future<bool> _writeBytes(List<int> bytes) {
+    final override = debugWriteBytes;
+    if (override != null) return override(bytes);
+    return PrintBluetoothThermal.writeBytes(bytes);
+  }
+
   // ── Setting ukuran kertas (global) ───────────────────────────
   //
   // Set sekali saat app start dan setiap kali user mengubah
@@ -299,7 +309,7 @@ class PrinterHelper {
     bytes += generator.feed(1);
     bytes += generator.cut();
 
-    return await PrintBluetoothThermal.writeBytes(bytes);
+    return await _writeBytes(bytes);
   }
 
   // ── Print invoice (customer copy) ───────────────────────────
@@ -347,6 +357,13 @@ class PrinterHelper {
     String? logoFileName, // nama file logo saja, contoh: "logo_abc.png"
     String? logoUrl, // full URL untuk download fallback
     String? jamTransaksi, // jam transaksi dari created_date (HH:mm)
+    // ── Field opsional Loyalty Point (Customer Copy Only) ───────
+    bool showLoyalty = false,
+    int pointRedeemed = 0,
+    double pointDiscount = 0,
+    int pointEarned = 0,
+    int activePoints = 0,
+    String? loyaltyStatusNote,
   }) async {
     await loadSettings();
     final profile = await CapabilityProfile.load();
@@ -522,12 +539,29 @@ class PrinterHelper {
       ),
     ]);
 
-    if (diskon > 0) {
+    final double diskonItem =
+        (diskon - pointDiscount) > 0 ? (diskon - pointDiscount) : 0;
+
+    if (diskonItem > 0) {
       bytes += generator.row([
         PosColumn(text: 'Diskon', width: 6),
         PosColumn(
-          text: _formatNumber(diskon),
+          text: _formatNumber(diskonItem),
           width: 6,
+          styles: const PosStyles(align: PosAlign.right),
+        ),
+      ]);
+    }
+
+    if (pointDiscount > 0) {
+      bytes += generator.row([
+        PosColumn(
+          text: 'Redeem (-${_formatNumber(pointRedeemed)}pt)',
+          width: 7,
+        ),
+        PosColumn(
+          text: '-${_formatNumber(pointDiscount)}',
+          width: 5,
           styles: const PosStyles(align: PosAlign.right),
         ),
       ]);
@@ -637,6 +671,48 @@ class PrinterHelper {
       bytes += generator.hr();
     }
 
+    // ── LOYALTY POINT (Customer Copy Only) ───────────────────────
+    if (showLoyalty) {
+      bytes += _gtext(
+        generator,
+        'LOYALTY POINT',
+        styles: const PosStyles(bold: true),
+      );
+      if (pointRedeemed > 0) {
+        bytes += generator.row([
+          PosColumn(text: 'Point Dipakai', width: 6),
+          PosColumn(
+            text: '-${_formatNumber(pointRedeemed)} Poin',
+            width: 6,
+            styles: const PosStyles(align: PosAlign.right),
+          ),
+        ]);
+      }
+      bytes += generator.row([
+        PosColumn(text: 'Point Didapat', width: 6),
+        PosColumn(
+          text: '+${_formatNumber(pointEarned)} Poin',
+          width: 6,
+          styles: const PosStyles(align: PosAlign.right),
+        ),
+      ]);
+      bytes += generator.row([
+        PosColumn(text: 'Sisa Saldo', width: 6),
+        PosColumn(
+          text: '${_formatNumber(activePoints)} Poin',
+          width: 6,
+          styles: const PosStyles(align: PosAlign.right, bold: true),
+        ),
+      ]);
+      if (loyaltyStatusNote != null && loyaltyStatusNote.trim().isNotEmpty) {
+        final cleanNote = _sanitizeForPrint(loyaltyStatusNote.trim());
+        for (final line in _wrapWords(cleanNote, _normalCols)) {
+          bytes += _gtext(generator, line);
+        }
+      }
+      bytes += generator.hr();
+    }
+
     // ── FOOTER — dari dim_divisi.invoice_note ────────────────────
     final noteText = (invoiceNote != null && invoiceNote.isNotEmpty)
         ? _sanitizeForPrint(
@@ -652,7 +728,7 @@ class PrinterHelper {
     bytes += generator.feed(1);
     bytes += generator.cut();
 
-    return await PrintBluetoothThermal.writeBytes(bytes);
+    return await _writeBytes(bytes);
   }
 
   // ── Print kitchen order ──────────────────────────────────────
@@ -843,7 +919,7 @@ class PrinterHelper {
     bytes += generator.feed(1);
     bytes += generator.cut();
 
-    return await PrintBluetoothThermal.writeBytes(bytes);
+    return await _writeBytes(bytes);
   }
 
   // ── Helper: print customer + kitchen sekaligus (1 printer) ──
@@ -883,6 +959,13 @@ class PrinterHelper {
     String? logoFileName, // nama file logo — hanya untuk customer copy
     String? logoUrl, // full URL fallback download logo
     String? jamTransaksi, // jam transaksi — diteruskan ke customer & kitchen
+    // — customer-only loyalty params (TIDAK diteruskan ke kitchen) —
+    bool showLoyalty = false,
+    int pointRedeemed = 0,
+    double pointDiscount = 0,
+    int pointEarned = 0,
+    int activePoints = 0,
+    String? loyaltyStatusNote,
   }) async {
     final customerOk = await printInvoice(
       storeName: storeName,
@@ -911,6 +994,12 @@ class PrinterHelper {
       logoUrl: logoUrl,
       jamTransaksi: jamTransaksi,
       copyCount: 0,
+      showLoyalty: showLoyalty,
+      pointRedeemed: pointRedeemed,
+      pointDiscount: pointDiscount,
+      pointEarned: pointEarned,
+      activePoints: activePoints,
+      loyaltyStatusNote: loyaltyStatusNote,
     );
 
     await Future.delayed(const Duration(milliseconds: 500));
@@ -1208,7 +1297,7 @@ class PrinterHelper {
     bytes += generator.feed(1);
     bytes += generator.cut();
 
-    return await PrintBluetoothThermal.writeBytes(bytes);
+    return await _writeBytes(bytes);
   }
 
   // ── Word-wrap: pecah teks per kata agar tidak terpotong ─────

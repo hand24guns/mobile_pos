@@ -18,11 +18,15 @@ extension PenjualanPaymentX on _PenjualanScreenState {
   Future<void> _prosesBayar() async {
     var state = ref.read(penjualanProvider);
 
-    // Ongkir ditangkap di awal: _resetTransaksi() akan mengosongkan _ongkir,
-    // sedangkan dialog sukses / print masih butuh nilainya.
-    // Retur tidak membawa ongkir (server juga mengabaikan).
-    final ongkir = state.returSource.isNotEmpty ? 0.0 : _ongkir;
-    final grandTotal = state.total + ongkir; // total barang + ongkir
+    // Ongkir & loyalty ditangkap di awal: _resetTransaksi() akan mengosongkannya,
+    // sedangkan dialog sukses / print / share masih butuh nilainya.
+    // Retur tidak membawa ongkir atau redeem poin (server juga mengabaikan).
+    final isRetur = state.returSource.isNotEmpty;
+    final ongkir = isRetur ? 0.0 : _ongkir;
+    final redeemPoints = isRetur ? 0 : state.redeemPoints;
+    final redeemDiscount = isRetur ? 0.0 : state.redeemDiscount;
+    final activeVoucherSnapshot = isRetur ? '' : _activeVoucher;
+    final grandTotal = state.total + ongkir; // total barang (setelah redeem) + ongkir
 
     if (state.items.isEmpty) {
       await _showWarningAlert(
@@ -76,6 +80,31 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                 ),
               ],
             ),
+            if (redeemPoints > 0 && redeemDiscount > 0)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Flexible(
+                    child: Text(
+                      'Redeem Point (-${CurrencyFormat.format(redeemPoints)} Poin)',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.deepPurple,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '- Rp ${CurrencyFormat.format(redeemDiscount)}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.red,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
             if (ongkir > 0)
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -92,6 +121,31 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                     style: TextStyle(
                       fontSize: 12,
                       color: Colors.grey.shade600,
+                    ),
+                  ),
+                ],
+              ),
+            if (state.loyaltyActive &&
+                state.loyaltyCanEarn &&
+                state.memberID != null &&
+                !isRetur &&
+                state.estimatedEarnPoints > 0)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Estimasi Poin Didapat',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.green.shade700,
+                    ),
+                  ),
+                  Text(
+                    '+${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.green.shade700,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ],
@@ -175,13 +229,14 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         userId: session['user_id'],
         salesTipeId: state.salesTipeID,
         memberId: state.memberID ?? 0,
-        voucher: _activeVoucher,
+        voucher: activeVoucherSnapshot,
         returSource: ref.read(penjualanProvider).returSource,
         nominalBayar: state.nominalBayar,
         deviceToken: _deviceToken,
         keterangan: _keteranganController.text.trim(),
         pendingOrderId: _activePendingOrderID ?? 0,
         ongkir: ongkir,
+        redeemPoints: redeemPoints,
       );
 
       if (mounted) Navigator.pop(context); // tutup loading
@@ -191,6 +246,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         final rawInvNum =
             (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
         final invoiceNumber = rawInvNum.isNotEmpty ? rawInvNum : state.number;
+        final Map<String, dynamic>? loyaltySnapshot = (res['loyalty'] is Map)
+            ? Map<String, dynamic>.from(res['loyalty'] as Map)
+            : null;
 
         _kirimWADanEmail(
           invoiceNumber: invoiceNumber,
@@ -221,6 +279,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                         fontSize: 20,
                         fontWeight: FontWeight.bold,
                       ),
+                    ),
+                    _buildLoyaltySuccessChips(
+                      loyaltySnapshot,
+                      memberSelected: state.memberID != null,
                     ),
                     if (sentEmail != null) ...[
                       const SizedBox(height: 12),
@@ -291,6 +353,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                       kembalian: (kembalian as num).toDouble(),
                       currentState: state,
                       ongkir: ongkir,
+                      loyaltyInfo: loyaltySnapshot,
                     ),
                     icon: const Icon(Icons.share, size: 18),
                     label: const Text('Share ...'),
@@ -317,12 +380,16 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                           caraBayar: caraBayar,
                           currentState: state,
                           ongkir: ongkir,
+                          loyaltyInfo: loyaltySnapshot,
+                          voucherKode: activeVoucherSnapshot,
                         );
                         // Pending order (jika ada) sudah di-void atomic di
                         // server saat prosesBayar sukses — di sini cukup
                         // bersihkan state lokal.
-                        _setState(() => _activePendingOrderID = null);
-                        _resetTransaksi();
+                        if (mounted) {
+                          _setState(() => _activePendingOrderID = null);
+                          _resetTransaksi();
+                        }
                       },
                       icon: const Icon(Icons.print, size: 18),
                       label: const Text('Print'),
@@ -333,7 +400,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                       onPressed: () async {
                         final caraBayar = _caraBayarList.firstWhere(
                               (c) =>
-                                  int.parse(
+                                  int.tryParse(
                                     c['dim_carabayar_id'].toString(),
                                   ) ==
                                   state.caraBayarID,
@@ -346,7 +413,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                           caraBayar: caraBayar,
                           currentState: state,
                           ongkir: ongkir,
-                          isKitchenMode: false,
+                          printCustomer: true,
+                          printKitchen: false,
+                          loyaltyInfo: loyaltySnapshot,
+                          voucherKode: activeVoucherSnapshot,
                         );
                         if (mounted) {
                           if (dialogCtx.mounted) Navigator.pop(dialogCtx);
@@ -381,6 +451,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           );
         }
       } else {
+        // Jika gagal karena race condition / saldo poin berubah, reset redeem & refresh
+        if (res['redeem_invalid'] == true) {
+          ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+          await _refreshFromApi();
+        }
         await _showErrorAlert(
           res['message']?.toString() ?? 'Transaksi gagal',
           title: 'Transaksi Gagal',
@@ -397,13 +472,130 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     }
   }
 
-  // ============================================================
-  // SHARE INVOICE
+  // ── Chip ringkasan loyalty di dialog sukses pembayaran ────
+  Widget _buildLoyaltySuccessChips(
+    Map<String, dynamic>? loyaltyInfo, {
+    required bool memberSelected,
+  }) {
+    if (loyaltyInfo == null) return const SizedBox.shrink();
+
+    final isRetur = loyaltyInfo['is_retur'] == true ||
+        loyaltyInfo['is_retur'] == 1;
+    final reversed = loyaltyInfo['reversed'] == true ||
+        loyaltyInfo['reversed'] == 1;
+    final isActive = loyaltyInfo['is_active'] == true ||
+        loyaltyInfo['is_active'] == 1;
+
+    final chips = <Widget>[];
+
+    Widget chip(String text, Color bg, Color fg, Color border) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: border),
+        ),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: fg,
+          ),
+        ),
+      );
+    }
+
+    if (isRetur && reversed) {
+      final clawed = (loyaltyInfo['earned_clawed_back'] as num?)?.toInt() ?? 0;
+      final refundedActive =
+          (loyaltyInfo['redeemed_refunded_active'] as num?)?.toInt() ?? 0;
+      final refundedExpired =
+          (loyaltyInfo['redeemed_refunded_expired'] as num?)?.toInt() ?? 0;
+      final activePts = (loyaltyInfo['active_points'] as num?)?.toInt() ?? 0;
+
+      if (clawed > 0) {
+        chips.add(chip(
+          'Tarik Earn: -${CurrencyFormat.format(clawed)} Poin',
+          Colors.red.shade50,
+          Colors.red.shade700,
+          Colors.red.shade200,
+        ));
+      }
+      if (refundedActive > 0) {
+        chips.add(chip(
+          'Kembali Redeem: +${CurrencyFormat.format(refundedActive)} Poin',
+          Colors.green.shade50,
+          Colors.green.shade700,
+          Colors.green.shade200,
+        ));
+      }
+      if (refundedExpired > 0) {
+        chips.add(chip(
+          'Redeem Asal Expired: ${CurrencyFormat.format(refundedExpired)} Poin',
+          Colors.amber.shade50,
+          Colors.amber.shade900,
+          Colors.amber.shade300,
+        ));
+      }
+      chips.add(chip(
+        'Saldo Akhir: ${CurrencyFormat.format(activePts)} Poin',
+        Colors.deepPurple.shade50,
+        Colors.deepPurple.shade700,
+        Colors.deepPurple.shade200,
+      ));
+    } else if (!isRetur && isActive) {
+      final ptRedeemed = (loyaltyInfo['point_redeemed'] as num?)?.toInt() ?? 0;
+      final ptDiscount =
+          (loyaltyInfo['point_discount'] as num?)?.toDouble() ?? 0;
+      final ptEarned = (loyaltyInfo['point_earned'] as num?)?.toInt() ?? 0;
+      final activePts = (loyaltyInfo['active_points'] as num?)?.toInt() ?? 0;
+
+      if (ptRedeemed > 0 || ptEarned > 0 || memberSelected) {
+        if (ptRedeemed > 0) {
+          chips.add(chip(
+            'Redeem: -${CurrencyFormat.format(ptRedeemed)} Poin (Rp ${CurrencyFormat.format(ptDiscount)})',
+            Colors.red.shade50,
+            Colors.red.shade700,
+            Colors.red.shade200,
+          ));
+        }
+        if (ptEarned > 0) {
+          chips.add(chip(
+            'Dapat: +${CurrencyFormat.format(ptEarned)} Poin',
+            Colors.green.shade50,
+            Colors.green.shade700,
+            Colors.green.shade200,
+          ));
+        }
+        chips.add(chip(
+          'Saldo Akhir: ${CurrencyFormat.format(activePts)} Poin',
+          Colors.deepPurple.shade50,
+          Colors.deepPurple.shade700,
+          Colors.deepPurple.shade200,
+        ));
+      }
+    }
+
+    if (chips.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 6,
+        runSpacing: 6,
+        children: chips,
+      ),
+    );
+  }
+
   // ============================================================
   // SHARE INVOICE — rekap singkat + URL landing page
   // ============================================================
   //
-  // Share teks ringkas (nomor, toko, tanggal, total) + link landing
+  // Share teks ringkas (nomor, toko, tanggal, total, loyalty) + link landing
   // page webapp agar penerima bisa lihat invoice lengkap & export PDF.
   //
   Future<void> _shareInvoice({
@@ -411,6 +603,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required double kembalian,
     required PenjualanState currentState,
     double ongkir = 0,
+    Map<String, dynamic>? loyaltyInfo,
   }) async {
     // ── URL landing page di webapp ───────────────────────────
     // Ambil base URL dari ApiService (contoh: 'http://192.168.1.1/pos/api')
@@ -429,7 +622,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year} '
         '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
 
-    // ── Teks ringkas: Nomor, Toko, Tanggal, Total + URL ─────
+    // ── Teks ringkas: Nomor, Toko, Tanggal, Total, Loyalty + URL ─────
     final sb = StringBuffer();
     sb.writeln('*INVOICE:* $invoiceNumber');
     sb.writeln('Toko: *${currentState.storeName}*');
@@ -440,6 +633,51 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     sb.writeln(
       'Total: *Rp ${CurrencyFormat.format(currentState.total + ongkir)}*',
     );
+
+    if (loyaltyInfo != null &&
+        (loyaltyInfo['is_active'] == true || loyaltyInfo['is_active'] == 1)) {
+      final isRetur =
+          loyaltyInfo['is_retur'] == true || loyaltyInfo['is_retur'] == 1;
+      if (isRetur && loyaltyInfo['reversed'] == true) {
+        final clawed =
+            (loyaltyInfo['earned_clawed_back'] as num?)?.toInt() ?? 0;
+        final refunded =
+            (loyaltyInfo['redeemed_refunded_active'] as num?)?.toInt() ?? 0;
+        final activePts = (loyaltyInfo['active_points'] as num?)?.toInt() ?? 0;
+        sb.writeln('');
+        sb.writeln('*Info Loyalty Point (Retur):*');
+        if (clawed > 0) {
+          sb.writeln('• Tarik Earn: -${CurrencyFormat.format(clawed)} Poin');
+        }
+        if (refunded > 0) {
+          sb.writeln(
+            '• Kembali Redeem: +${CurrencyFormat.format(refunded)} Poin',
+          );
+        }
+        sb.writeln('• Sisa Saldo: ${CurrencyFormat.format(activePts)} Poin');
+      } else if (!isRetur) {
+        final ptRedeemed =
+            (loyaltyInfo['point_redeemed'] as num?)?.toInt() ?? 0;
+        final ptDiscount =
+            (loyaltyInfo['point_discount'] as num?)?.toDouble() ?? 0;
+        final ptEarned = (loyaltyInfo['point_earned'] as num?)?.toInt() ?? 0;
+        final activePts = (loyaltyInfo['active_points'] as num?)?.toInt() ?? 0;
+        if (ptRedeemed > 0 || ptEarned > 0 || currentState.memberID != null) {
+          sb.writeln('');
+          sb.writeln('*Info Loyalty Point:*');
+          if (ptRedeemed > 0) {
+            sb.writeln(
+              '• Point Dipakai: -${CurrencyFormat.format(ptRedeemed)} Poin (Rp ${CurrencyFormat.format(ptDiscount)})',
+            );
+          }
+          sb.writeln(
+            '• Point Didapat: +${CurrencyFormat.format(ptEarned)} Poin',
+          );
+          sb.writeln('• Sisa Saldo: ${CurrencyFormat.format(activePts)} Poin');
+        }
+      }
+    }
+
     sb.writeln('');
     sb.writeln('Lihat invoice:');
     sb.write(landingUrl);
@@ -477,6 +715,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final storeID = currentState.storeID;
     final storeName = currentState.storeName;
     final organisasiID = currentState.organisasiID;
+    final previousSalesTipeID = currentState.salesTipeID;
 
     final newNumber = await PosDataService.getNextOrderNumber(
       storeId: storeID,
@@ -519,7 +758,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     }
     _itemNotesControllers.clear();
     _expandedNotes.clear();
-    if (_imageCategories.isEmpty) {
+    if (_imageCategories.isEmpty || previousSalesTipeID != targetSalesTipeID) {
       _loadImageProducts();
     }
   }
@@ -528,31 +767,81 @@ extension PenjualanPaymentX on _PenjualanScreenState {
   // PRINT
   // ============================================================
   //
-  // _handlePrint — entry point tunggal untuk semua print.
+  // _handlePrint — entry point tunggal untuk print setelah bayar.
   //
-  // [isKitchenMode] = true  → print 2x (customer + kitchen), untuk FnB.
-  //                  false → print 1x (customer only), untuk retail.
+  // Kontrak eksplisit mengikuti invoice_list_screen._doPrint:
+  //   • [printCustomer] = true,  [printKitchen] = false → Customer Copy saja
+  //   • [printCustomer] = false, [printKitchen] = true  → Kitchen Copy saja
+  //   • [printCustomer] = true,  [printKitchen] = true  → Customer + Kitchen
   //
-  // Dipanggil dari:
-  //   • Dialog sukses bayar — tombol "Print" (retail) atau "Print (2x)" (FnB)
-  //   • Tombol "Print Kitchen" di dialog sukses bayar
-  //   • Invoice list screen (reprint)
+  // PENTING: jangan re-override dengan `_isFnb` di sini, karena untuk FnB
+  // kasir sudah memilih secara eksplisit di bottom sheet `_showPrintSheet`.
   Future<void> _handlePrint({
     required String invoiceNumber,
     required double kembalian,
     required String caraBayar,
     required PenjualanState currentState,
-    bool isKitchenMode = false,
+    bool printCustomer = true,
+    bool printKitchen = false,
     double ongkir = 0, // nilai ongkir transaksi (0 = tidak dicetak)
+    Map<String, dynamic>? loyaltyInfo,
+    String? voucherKode,
   }) async {
-    // ── Tangkap keterangan SEBELUM await apa pun ─────────────────
-    // _resetTransaksi() (yang membersihkan _keteranganController)
-    // bisa jalan bersamaan (race) dengan fungsi print ini karena
-    // pemanggilnya tidak selalu meng-await print sampai selesai.
-    // Kalau dibaca setelah network call (getStoreData dsb), ada
-    // kemungkinan controller sudah ke-clear duluan → keterangan
-    // kosong di struk yang baru saja dicetak.
+    if (!printCustomer && !printKitchen) return;
+
+    // ── Tangkap keterangan & voucher SEBELUM await apa pun ───────
     final keteranganTrx = _keteranganController.text.trim();
+    final resolvedVoucher = voucherKode ?? _activeVoucher;
+
+    // Ekstrak parameter loyalty untuk Customer Copy dari snapshot checkout
+    bool showLoyalty = false;
+    int pointRedeemed = 0;
+    double pointDiscount = 0;
+    int pointEarned = 0;
+    int activePoints = 0;
+    String? loyaltyStatusNote;
+
+    if (loyaltyInfo != null) {
+      final isRetur =
+          loyaltyInfo['is_retur'] == true || loyaltyInfo['is_retur'] == 1;
+      final isActive =
+          loyaltyInfo['is_active'] == true || loyaltyInfo['is_active'] == 1;
+      activePoints = (loyaltyInfo['active_points'] as num?)?.toInt() ?? 0;
+
+      if (isRetur && loyaltyInfo['reversed'] == true) {
+        showLoyalty = true;
+        final clawed =
+            (loyaltyInfo['earned_clawed_back'] as num?)?.toInt() ?? 0;
+        final refunded =
+            (loyaltyInfo['redeemed_refunded_active'] as num?)?.toInt() ?? 0;
+        final parts = <String>[];
+        if (clawed > 0) {
+          parts.add('Tarik earn -${CurrencyFormat.format(clawed)} Poin');
+        }
+        if (refunded > 0) {
+          parts.add('Kembali redeem +${CurrencyFormat.format(refunded)} Poin');
+        }
+        if (parts.isNotEmpty) {
+          loyaltyStatusNote =
+              'Reversal Retur (${currentState.returSource}): ${parts.join(', ')}.';
+        }
+      } else if (!isRetur) {
+        pointRedeemed = (loyaltyInfo['point_redeemed'] as num?)?.toInt() ?? 0;
+        pointDiscount =
+            (loyaltyInfo['point_discount'] as num?)?.toDouble() ?? 0;
+        pointEarned = (loyaltyInfo['point_earned'] as num?)?.toInt() ?? 0;
+        showLoyalty = pointRedeemed > 0 ||
+            pointEarned > 0 ||
+            (isActive &&
+                currentState.memberID != null &&
+                currentState.returSource.isEmpty);
+      }
+    }
+
+    // tr_invoice.diskon di server = diskonItem + pointDiscount.
+    // currentState.diskon di Flutter = diskonItem saja, jadi kita jumlahkan
+    // agar kontrak PrinterHelper identik antara print langsung & reprint.
+    final double headerDiskon = currentState.diskon + pointDiscount;
 
     try {
       // ── Pastikan printer terhubung ───────────────────────────
@@ -560,18 +849,24 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       if (!connected) {
         final prefs = await SharedPreferences.getInstance();
         final savedMac = prefs.getString('printer_mac');
-        if (savedMac == null) {
+        if (savedMac == null || savedMac.isEmpty) {
           await _showWarningAlert(
             'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
             title: 'Printer Belum Terhubung',
           );
           return;
         }
-        await PrinterHelper.connect(savedMac);
+        final connectedNow = await PrinterHelper.connect(savedMac);
+        if (!connectedNow) {
+          await _showErrorAlert(
+            'Gagal menghubungkan ke printer. Periksa koneksi Bluetooth printer.',
+            title: 'Printer Gagal Terhubung',
+          );
+          return;
+        }
       }
 
-      final state = ref.read(penjualanProvider);
-      final storeData = await StoreService.getStoreData(state.storeID);
+      final storeData = await StoreService.getStoreData(currentState.storeID);
 
       final storeName = storeData['nama'] ?? '';
       final storeAddress = storeData['alamat'] ?? '';
@@ -580,9 +875,6 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       final storeTax = (storeData['tax'] as num? ?? 0).toDouble();
       final logoFileName = storeData['logo_file_name'] ?? '';
       final logoUrl = storeData['logo_url'] ?? '';
-      // isFnb: dibaca dari state yang sudah di-set saat load awal
-      // (jasa_perusahaan == 3 di dim_organisasi → FnB/resto)
-      final isFnb = _isFnb;
 
       // (keteranganTrx sudah ditangkap di awal fungsi — lihat atas)
 
@@ -606,7 +898,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       final salesTipeNama = _channels
               .firstWhere(
                 (c) =>
-                    int.parse(c['dim_salestipe_id'].toString()) ==
+                    int.tryParse(c['dim_salestipe_id'].toString()) ==
                     currentState.salesTipeID,
                 orElse: () => {'nama': ''},
               )['nama']
@@ -615,112 +907,102 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
       final kasirNama =
           (await SessionService.getSession())['nama'] as String? ?? '';
-      final tanggal = DateTime.now().toString().substring(0, 16);
-      // Jam transaksi — dari waktu sekarang (saat baru bayar)
-      final nowForJam = DateTime.now();
+      // Satu snapshot waktu agar tanggal & jamTransaksi selalu konsisten
+      final now = DateTime.now();
+      final tanggal = now.toString().substring(0, 16);
       final jamTransaksi =
-          '${nowForJam.hour.toString().padLeft(2, '0')}:${nowForJam.minute.toString().padLeft(2, '0')}';
+          '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
 
-      // ── Print berdasarkan mode ───────────────────────────────
-      if (isFnb || isKitchenMode) {
-        // FnB: print customer struk + kitchen order sekaligus
-        final result = await PrinterHelper.printBoth(
-          storeName: storeName,
-          storeAddress: storeAddress,
-          invoiceNumber: invoiceNumber,
-          tanggal: tanggal,
-          kasir: kasirNama,
-          memberNama: currentState.memberNama,
-          items: items,
-          gross: currentState.gross,
-          diskon: currentState.diskon,
-          // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
-          total: currentState.total + ongkir,
-          ongkir: ongkir,
-          dpp: currentState.dpp,
-          pajak: currentState.pajak,
-          caraBayar: caraBayar,
-          nominalBayar: currentState.nominalBayar,
-          kembalian: kembalian,
-          storeTax: storeTax,
-          voucherKode: _activeVoucher.isNotEmpty ? _activeVoucher : null,
-          npwp: storeNpwp,
-          invoiceNote: invoiceNote,
-          salesTipe: salesTipeNama.isNotEmpty ? salesTipeNama : null,
-          keterangan: keteranganTrx.isNotEmpty ? keteranganTrx : null,
-          logoFileName: logoFileName.isNotEmpty ? logoFileName : null,
-          logoUrl: logoUrl.isNotEmpty ? logoUrl : null,
-          jamTransaksi: jamTransaksi,
-        );
+      // ── Print murni berdasarkan pilihan (tanpa override _isFnb) ─
+      final result = await executePostPaymentPrint(
+        printCustomer: printCustomer,
+        printKitchen: printKitchen,
+        storeName: storeName,
+        storeAddress: storeAddress,
+        invoiceNumber: invoiceNumber,
+        tanggal: tanggal,
+        kasir: kasirNama,
+        memberNama: currentState.memberNama,
+        items: items,
+        gross: currentState.gross,
+        diskon: headerDiskon,
+        // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
+        total: currentState.total + ongkir,
+        ongkir: ongkir,
+        dpp: currentState.dpp,
+        pajak: currentState.pajak,
+        caraBayar: caraBayar,
+        nominalBayar: currentState.nominalBayar,
+        kembalian: kembalian,
+        storeTax: storeTax,
+        voucherKode: resolvedVoucher.isNotEmpty ? resolvedVoucher : null,
+        npwp: storeNpwp,
+        invoiceNote: invoiceNote,
+        salesTipe: salesTipeNama.isNotEmpty ? salesTipeNama : null,
+        keterangan: keteranganTrx.isNotEmpty ? keteranganTrx : null,
+        logoFileName: logoFileName.isNotEmpty ? logoFileName : null,
+        logoUrl: logoUrl.isNotEmpty ? logoUrl : null,
+        jamTransaksi: jamTransaksi,
+        showLoyalty: showLoyalty,
+        pointRedeemed: pointRedeemed,
+        pointDiscount: pointDiscount,
+        pointEarned: pointEarned,
+        activePoints: activePoints,
+        loyaltyStatusNote: loyaltyStatusNote,
+      );
 
-        if (mounted) {
-          if (result.customer && result.kitchen) {
-            _showSuccessToast('Print berhasil! (Customer + Kitchen)');
-          } else if (result.customer && !result.kitchen) {
-            await _showWarningAlert(
-              'Struk customer berhasil dicetak, tetapi kitchen print gagal. Silakan ulangi.',
-              title: 'Print Kitchen Gagal',
-            );
-          } else {
-            await _showErrorAlert(
-              'Gagal mencetak struk. Periksa koneksi printer.',
-              title: 'Print Gagal',
-            );
-          }
+      if (!mounted) return;
+      if (printCustomer && printKitchen) {
+        if (result.customer && result.kitchen) {
+          _showSuccessToast('Print berhasil! (Customer + Kitchen)');
+        } else if (result.customer && !result.kitchen) {
+          await _showWarningAlert(
+            'Struk customer berhasil dicetak, tetapi kitchen print gagal. Silakan ulangi.',
+            title: 'Print Kitchen Gagal',
+          );
+        } else if (!result.customer && result.kitchen) {
+          await _showWarningAlert(
+            'Struk kitchen berhasil dicetak, tetapi struk customer gagal. Silakan ulangi.',
+            title: 'Print Customer Gagal',
+          );
+        } else {
+          await _showErrorAlert(
+            'Gagal mencetak struk. Periksa koneksi printer.',
+            title: 'Print Gagal',
+          );
         }
-      } else {
-        // Retail: print customer struk saja
-        await PrinterHelper.printInvoice(
-          storeName: storeName,
-          storeAddress: storeAddress,
-          npwp: storeNpwp,
-          invoiceNote: invoiceNote,
-          invoiceNumber: invoiceNumber,
-          tanggal: tanggal,
-          kasir: kasirNama,
-          memberNama: currentState.memberNama,
-          items: items,
-          gross: currentState.gross,
-          diskon: currentState.diskon,
-          // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
-          total: currentState.total + ongkir,
-          ongkir: ongkir,
-          dpp: currentState.dpp,
-          pajak: currentState.pajak,
-          caraBayar: caraBayar,
-          nominalBayar: currentState.nominalBayar,
-          kembalian: kembalian,
-          voucherKode: _activeVoucher.isNotEmpty ? _activeVoucher : null,
-          storeTax: storeTax,
-          salesTipe: salesTipeNama.isNotEmpty ? salesTipeNama : null,
-          keterangan: keteranganTrx.isNotEmpty ? keteranganTrx : null,
-          logoFileName: logoFileName.isNotEmpty ? logoFileName : null,
-          logoUrl: logoUrl.isNotEmpty ? logoUrl : null,
-          jamTransaksi: jamTransaksi,
-        );
-
-        _showSuccessToast('Print berhasil!');
+      } else if (printCustomer) {
+        if (result.customer) {
+          _showSuccessToast(
+            _isFnb ? 'Print Customer berhasil!' : 'Print berhasil!',
+          );
+        } else {
+          await _showErrorAlert(
+            'Gagal mencetak struk. Periksa koneksi printer.',
+            title: 'Print Gagal',
+          );
+        }
+      } else if (printKitchen) {
+        if (result.kitchen) {
+          _showSuccessToast('Print Kitchen berhasil!');
+        } else {
+          await _showErrorAlert(
+            'Gagal mencetak struk kitchen. Periksa koneksi printer.',
+            title: 'Print Kitchen Gagal',
+          );
+        }
       }
     } catch (e) {
-      await _showErrorAlert('Gagal print: $e', title: 'Print Gagal');
+      await _showErrorAlert(
+        printKitchen && !printCustomer
+            ? 'Gagal print kitchen: $e'
+            : 'Gagal print: $e',
+        title: printKitchen && !printCustomer
+            ? 'Print Kitchen Gagal'
+            : 'Print Gagal',
+      );
     }
   }
-
-  // ── Legacy alias — dipakai oleh invoice_list_screen reprint ──
-  Future<void> _printInvoice({
-    required String invoiceNumber,
-    required double kembalian,
-    required String caraBayar,
-    required PenjualanState currentState,
-    double ongkir = 0,
-  }) =>
-      _handlePrint(
-        invoiceNumber: invoiceNumber,
-        kembalian: kembalian,
-        caraBayar: caraBayar,
-        currentState: currentState,
-        ongkir: ongkir,
-      );
 
   // ============================================================
   // PRINT SHEET (FnB) — bottom sheet pilih Customer/Kitchen/Keduanya
@@ -733,6 +1015,8 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required String caraBayar,
     required PenjualanState currentState,
     double ongkir = 0,
+    Map<String, dynamic>? loyaltyInfo,
+    String? voucherKode,
   }) async {
     // Bottom sheet hanya MENGEMBALIKAN pilihan kasir (customer/kitchen/both),
     // tidak langsung memanggil fungsi print di dalam onTap. Print yang
@@ -742,183 +1026,251 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     // sebelumnya print jalan fire-and-forget dan bisa race dengan
     // _resetTransaksi() yang dipanggil tepat setelahnya (controller
     // keterangan bisa ke-clear sebelum sempat dibaca oleh print).
-    final selected = await showModalBottomSheet<String>(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Handle bar
-              Container(
-                width: 40,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade300,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 4,
-                ),
-                child: Text(
-                  'Pilih Print — $invoiceNumber',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
-                ),
-              ),
-              const Divider(),
-              // Customer copy
-              ListTile(
-                leading: const Icon(
-                  Icons.receipt_long,
-                  color: Color(0xFF1D273B),
-                ),
-                title: const Text('Customer Copy'),
-                subtitle: const Text('Struk untuk pelanggan'),
-                onTap: () => Navigator.pop(ctx, 'customer'),
-              ),
-              // Kitchen copy
-              ListTile(
-                leading: const Icon(Icons.kitchen, color: Colors.orange),
-                title: const Text('Kitchen Copy'),
-                subtitle: const Text('Struk untuk dapur'),
-                onTap: () => Navigator.pop(ctx, 'kitchen'),
-              ),
-              // Keduanya
-              ListTile(
-                leading: const Icon(Icons.print_rounded, color: Colors.green),
-                title: const Text('Customer + Kitchen'),
-                subtitle: const Text('Print dua-duanya'),
-                onTap: () => Navigator.pop(ctx, 'both'),
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
-        ),
-      ),
+    final selected = await showPostPaymentPrintSheet(
+      context,
+      invoiceNumber: invoiceNumber,
     );
 
     // Sheet sudah tertutup di sini. Jalankan print sesuai pilihan dan
     // AWAIT sampai selesai sebelum _showPrintSheet() ini return.
-    switch (selected) {
-      case 'customer':
-        await _handlePrint(
-          invoiceNumber: invoiceNumber,
-          kembalian: kembalian,
-          caraBayar: caraBayar,
-          currentState: currentState,
-          ongkir: ongkir,
-          isKitchenMode: false,
-        );
-        break;
-      case 'kitchen':
-        // isKitchenMode=true tapi kita hanya mau kitchen saja.
-        // _handlePrint dengan isKitchenMode=true + isFnb=true
-        // akan masuk ke PrinterHelper.printBoth.
-        // Untuk print kitchen-only kita panggil helper langsung.
-        await _printKitchenOnly(
-          invoiceNumber: invoiceNumber,
-          currentState: currentState,
-        );
-        break;
-      case 'both':
-        await _handlePrint(
-          invoiceNumber: invoiceNumber,
-          kembalian: kembalian,
-          caraBayar: caraBayar,
-          currentState: currentState,
-          ongkir: ongkir,
-          isKitchenMode: true,
-        );
-        break;
-      default:
-        // Kasir menutup sheet tanpa memilih — tidak print apa-apa.
-        break;
-    }
-  }
+    final targets = resolvePostPaymentPrintTargets(selected);
+    if (targets == null) return;
 
-  // ── Print kitchen-only setelah bayar (tanpa struk customer) ──
-  Future<void> _printKitchenOnly({
-    required String invoiceNumber,
-    required PenjualanState currentState,
-  }) async {
-    // ── Tangkap keterangan SEBELUM await apa pun (lihat _handlePrint) ──
-    final keteranganTrx = _keteranganController.text.trim();
-
-    try {
-      final connected = await PrinterHelper.isConnected();
-      if (!connected) {
-        final prefs = await SharedPreferences.getInstance();
-        final savedMac = prefs.getString('printer_mac');
-        if (savedMac == null) {
-          await _showWarningAlert(
-            'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
-            title: 'Printer Belum Terhubung',
-          );
-          return;
-        }
-        await PrinterHelper.connect(savedMac);
-      }
-
-      final storeRes = await StoreService.getStoreData(currentState.storeID);
-      final storeName = storeRes['nama'] ?? '';
-
-      // (keteranganTrx sudah ditangkap di awal fungsi — lihat atas)
-
-      final items = currentState.items
-          .map(
-            (item) => {
-              'nama': item.nama,
-              'qty': item.qty,
-              'hpj': item.hpj,
-              'subtotal': item.subtotal,
-              'diskon_persen': item.diskonPersen,
-              'diskon_nominal': item.diskonNominal,
-              'packages_notes': item.packagesNotes ?? '',
-              'keterangan': item.keterangan ?? '',
-            },
-          )
-          .toList();
-
-      final kasirNama =
-          (await SessionService.getSession())['nama'] as String? ?? '';
-      final tanggal = DateTime.now().toString().substring(0, 16);
-      final nowForJam = DateTime.now();
-      final jamTransaksi =
-          '${nowForJam.hour.toString().padLeft(2, '0')}:${nowForJam.minute.toString().padLeft(2, '0')}';
-
-      await PrinterHelper.printKitchen(
-        storeName: storeName,
-        invoiceNumber: invoiceNumber,
-        tanggal: tanggal,
-        kasir: kasirNama,
-        items: items,
-        memberNama: currentState.memberNama,
-        total: currentState.total,
-        keterangan: keteranganTrx.isNotEmpty ? keteranganTrx : null,
-        jamTransaksi: jamTransaksi,
-      );
-
-      _showSuccessToast('Print Kitchen berhasil!');
-    } catch (e) {
-      await _showErrorAlert(
-        'Gagal print kitchen: $e',
-        title: 'Print Kitchen Gagal',
-      );
-    }
+    await _handlePrint(
+      invoiceNumber: invoiceNumber,
+      kembalian: kembalian,
+      caraBayar: caraBayar,
+      currentState: currentState,
+      ongkir: ongkir,
+      printCustomer: targets.printCustomer,
+      printKitchen: targets.printKitchen,
+      loyaltyInfo: loyaltyInfo,
+      voucherKode: voucherKode,
+    );
   }
 
   // ============================================================
   // PENDING PAYMENT
   // ============================================================
+}
+
+/// Bottom sheet pilihan print pasca-bayar untuk outlet FnB.
+/// Mengembalikan `'customer'`, `'kitchen'`, `'both'`, atau `null` jika ditutup.
+@visibleForTesting
+Future<String?> showPostPaymentPrintSheet(
+  BuildContext context, {
+  required String invoiceNumber,
+}) {
+  return showModalBottomSheet<String>(
+    context: context,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+    ),
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // Handle bar
+            Container(
+              width: 40,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 12),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade300,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 4,
+              ),
+              child: Text(
+                'Pilih Print — $invoiceNumber',
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+            const Divider(),
+            // Customer copy
+            ListTile(
+              leading: const Icon(
+                Icons.receipt_long,
+                color: Color(0xFF1D273B),
+              ),
+              title: const Text('Customer Copy'),
+              subtitle: const Text('Struk untuk pelanggan'),
+              onTap: () => Navigator.pop(ctx, 'customer'),
+            ),
+            // Kitchen copy
+            ListTile(
+              leading: const Icon(Icons.kitchen, color: Colors.orange),
+              title: const Text('Kitchen Copy'),
+              subtitle: const Text('Struk untuk dapur'),
+              onTap: () => Navigator.pop(ctx, 'kitchen'),
+            ),
+            // Keduanya
+            ListTile(
+              leading: const Icon(Icons.print_rounded, color: Colors.green),
+              title: const Text('Customer + Kitchen'),
+              subtitle: const Text('Print dua-duanya'),
+              onTap: () => Navigator.pop(ctx, 'both'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Konversi pilihan bottom sheet FnB menjadi flag target print eksplisit.
+@visibleForTesting
+({bool printCustomer, bool printKitchen})? resolvePostPaymentPrintTargets(
+  String? selected,
+) {
+  switch (selected) {
+    case 'customer':
+      return (printCustomer: true, printKitchen: false);
+    case 'kitchen':
+      return (printCustomer: false, printKitchen: true);
+    case 'both':
+      return (printCustomer: true, printKitchen: true);
+    default:
+      return null;
+  }
+}
+
+/// Dispatcher cetak pasca-bayar: menjalankan murni sesuai flag
+/// [printCustomer] dan [printKitchen] tanpa override flag outlet FnB.
+@visibleForTesting
+Future<({bool customer, bool kitchen})> executePostPaymentPrint({
+  required bool printCustomer,
+  required bool printKitchen,
+  required String storeName,
+  required String storeAddress,
+  required String invoiceNumber,
+  required String tanggal,
+  required String kasir,
+  required String memberNama,
+  required List<Map<String, dynamic>> items,
+  required double gross,
+  required double diskon,
+  required double total,
+  required double dpp,
+  required double pajak,
+  required String caraBayar,
+  required double nominalBayar,
+  required double kembalian,
+  double storeTax = 0,
+  double ongkir = 0,
+  String? voucherKode,
+  String? npwp,
+  String? invoiceNote,
+  String? salesTipe,
+  String? keterangan,
+  String? logoFileName,
+  String? logoUrl,
+  String? jamTransaksi,
+  bool showLoyalty = false,
+  int pointRedeemed = 0,
+  double pointDiscount = 0,
+  int pointEarned = 0,
+  int activePoints = 0,
+  String? loyaltyStatusNote,
+}) async {
+  if (printCustomer && printKitchen) {
+    return PrinterHelper.printBoth(
+      storeName: storeName,
+      storeAddress: storeAddress,
+      invoiceNumber: invoiceNumber,
+      tanggal: tanggal,
+      kasir: kasir,
+      memberNama: memberNama,
+      items: items,
+      gross: gross,
+      diskon: diskon,
+      total: total,
+      ongkir: ongkir,
+      dpp: dpp,
+      pajak: pajak,
+      caraBayar: caraBayar,
+      nominalBayar: nominalBayar,
+      kembalian: kembalian,
+      storeTax: storeTax,
+      voucherKode: voucherKode,
+      npwp: npwp,
+      invoiceNote: invoiceNote,
+      salesTipe: salesTipe,
+      keterangan: keterangan,
+      logoFileName: logoFileName,
+      logoUrl: logoUrl,
+      jamTransaksi: jamTransaksi,
+      showLoyalty: showLoyalty,
+      pointRedeemed: pointRedeemed,
+      pointDiscount: pointDiscount,
+      pointEarned: pointEarned,
+      activePoints: activePoints,
+      loyaltyStatusNote: loyaltyStatusNote,
+    );
+  }
+
+  if (printCustomer) {
+    final customerOk = await PrinterHelper.printInvoice(
+      storeName: storeName,
+      storeAddress: storeAddress,
+      npwp: npwp,
+      invoiceNote: invoiceNote,
+      invoiceNumber: invoiceNumber,
+      tanggal: tanggal,
+      kasir: kasir,
+      memberNama: memberNama,
+      items: items,
+      gross: gross,
+      diskon: diskon,
+      total: total,
+      ongkir: ongkir,
+      dpp: dpp,
+      pajak: pajak,
+      caraBayar: caraBayar,
+      nominalBayar: nominalBayar,
+      kembalian: kembalian,
+      voucherKode: voucherKode,
+      storeTax: storeTax,
+      salesTipe: salesTipe,
+      keterangan: keterangan,
+      logoFileName: logoFileName,
+      logoUrl: logoUrl,
+      jamTransaksi: jamTransaksi,
+      showLoyalty: showLoyalty,
+      pointRedeemed: pointRedeemed,
+      pointDiscount: pointDiscount,
+      pointEarned: pointEarned,
+      activePoints: activePoints,
+      loyaltyStatusNote: loyaltyStatusNote,
+    );
+    return (customer: customerOk, kitchen: false);
+  }
+
+  if (printKitchen) {
+    final kitchenOk = await PrinterHelper.printKitchen(
+      storeName: storeName,
+      invoiceNumber: invoiceNumber,
+      tanggal: tanggal,
+      kasir: kasir,
+      memberNama: memberNama,
+      items: items,
+      total: total,
+      salesTipe: salesTipe,
+      keterangan: keterangan,
+      jamTransaksi: jamTransaksi,
+    );
+    return (customer: false, kitchen: kitchenOk);
+  }
+
+  return (customer: false, kitchen: false);
 }

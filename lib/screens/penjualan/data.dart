@@ -67,6 +67,9 @@ extension PenjualanDataX on _PenjualanScreenState {
       int storeID = 0;
       int organisasiID = 0;
       String storeName = '';
+      int? dimZonaId;
+      String zonaKode = '';
+      String zonaNama = '';
 
       if (shiftUserData['has_shift'] == true) {
         // User sudah punya shift → ambil data store dari shift
@@ -74,6 +77,9 @@ extension PenjualanDataX on _PenjualanScreenState {
         organisasiID =
             int.tryParse(shiftUserData['organisasi_id']?.toString() ?? '') ?? 0;
         storeName = shiftUserData['store_nama']?.toString() ?? '';
+        dimZonaId = shiftUserData['dim_zona_id'] as int?;
+        zonaKode = (shiftUserData['zona_kode'] ?? '').toString().trim();
+        zonaNama = (shiftUserData['zona_nama'] ?? '').toString().trim();
         _shiftID = int.tryParse(shiftUserData['shift_id']?.toString() ?? '') ?? 0;
         _isFnb = shiftUserData['is_fnb'] == true;
 
@@ -86,6 +92,9 @@ extension PenjualanDataX on _PenjualanScreenState {
           storeID: storeID,
           organisasiID: organisasiID,
           storeName: storeName,
+          dimZonaId: dimZonaId,
+          zonaKode: zonaKode,
+          zonaNama: zonaNama,
         );
       } else {
         // Belum punya shift → pilih store dulu, lalu shift check
@@ -114,6 +123,61 @@ extension PenjualanDataX on _PenjualanScreenState {
         );
         organisasiID = int.tryParse(orgRes['organisasi_id']?.toString() ?? '') ?? 0;
         _isFnb = orgRes['is_fnb'] == true;
+        final rawStoreZonaId =
+            int.tryParse(pickedStore['dim_zona_id']?.toString() ?? '');
+        dimZonaId = (orgRes['dim_zona_id'] as int?) ??
+            ((rawStoreZonaId != null && rawStoreZonaId > 0)
+                ? rawStoreZonaId
+                : null);
+        zonaKode = (orgRes['zona_kode'] ?? pickedStore['zona_kode'] ?? '')
+            .toString()
+            .trim();
+        zonaNama = (orgRes['zona_nama'] ?? pickedStore['zona_nama'] ?? '')
+            .toString()
+            .trim();
+
+        // Guard perpindahan store lintas zona bila ada keranjang sisa dari sesi sebelumnya
+        final prevState = ref.read(penjualanProvider);
+        final switchingStore =
+            prevState.storeID != 0 && prevState.storeID != storeID;
+        if (switchingStore &&
+            prevState.items.isNotEmpty &&
+            prevState.dimZonaId != dimZonaId) {
+          if (!mounted) return;
+          final lanjutGanti = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => AlertDialog(
+              title: const Text('Ganti Store Berbeda Zona'),
+              content: Text(
+                'Keranjang sebelumnya masih memiliki item dari ${prevState.storeName}'
+                '${prevState.zonaNama.isNotEmpty ? ' (${prevState.zonaNama})' : ''}.\n\n'
+                'Pindah ke $storeName'
+                '${zonaNama.isNotEmpty ? ' ($zonaNama)' : ''} akan mengosongkan keranjang sebelumnya agar harga antar zona tidak tercampur. Lanjutkan?',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Batal'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1D273B),
+                  ),
+                  child: const Text(
+                    'Lanjutkan',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          );
+          if (lanjutGanti != true) {
+            _goToHome();
+            return;
+          }
+        }
 
         _activeStoreID = storeID;
         _activeOrgID = organisasiID;
@@ -125,6 +189,9 @@ extension PenjualanDataX on _PenjualanScreenState {
           storeID: storeID,
           organisasiID: organisasiID,
           storeName: storeName,
+          dimZonaId: dimZonaId,
+          zonaKode: zonaKode,
+          zonaNama: zonaNama,
         );
       }
     } catch (e) {
@@ -153,6 +220,9 @@ extension PenjualanDataX on _PenjualanScreenState {
     required int storeID,
     required int organisasiID,
     required String storeName,
+    int? dimZonaId,
+    String zonaKode = '',
+    String zonaNama = '',
   }) async {
     final shiftRes = await ShiftService.cekShift(
       token: _token,
@@ -240,6 +310,9 @@ extension PenjualanDataX on _PenjualanScreenState {
       storeID: storeID,
       organisasiID: organisasiID,
       storeName: storeName,
+      dimZonaId: dimZonaId,
+      zonaKode: zonaKode,
+      zonaNama: zonaNama,
     );
   }
 
@@ -251,7 +324,27 @@ extension PenjualanDataX on _PenjualanScreenState {
     required int storeID,
     required int organisasiID,
     required String storeName,
+    int? dimZonaId,
+    String zonaKode = '',
+    String zonaNama = '',
   }) async {
+    // Jika store berubah dibanding state sebelumnya, bersihkan state cart &
+    // cache grid produk agar harga zona lama tidak pernah terbawa.
+    final prevState = ref.read(penjualanProvider);
+    if (prevState.storeID != 0 && prevState.storeID != storeID) {
+      ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
+      if (mounted) {
+        _setState(() {
+          _imageCategories = [];
+          _activeVoucher = '';
+          _ongkir = 0;
+          _activePendingOrderID = null;
+          _activePendingLabel = '';
+        });
+      }
+      _clearKemasanState();
+    }
+
     final newNumber = await _withRetry(
       () => PosDataService.getNextOrderNumber(
         storeId: storeID,
@@ -292,20 +385,43 @@ extension PenjualanDataX on _PenjualanScreenState {
           storeName: storeName,
           organisasiID: organisasiID,
           salesTipeID: targetSalesTipeID,
+          dimZonaId: dimZonaId,
+          zonaKode: zonaKode,
+          zonaNama: zonaNama,
+          updateZona: true,
         );
 
-    // WA banner
+    // WA banner, zona store aktif & konfigurasi loyalty store aktif
     try {
       final storeData = await StoreService.getStoreData(storeID);
       _waDisconnected =
           (storeData['wa_disconnected'] as num? ?? 0).toInt();
+
+      if (storeData.containsKey('dim_zona_id') ||
+          storeData.containsKey('zona_nama')) {
+        ref.read(penjualanProvider.notifier).setStoreZona(
+              dimZonaId: storeData['dim_zona_id'] as int?,
+              zonaKode: (storeData['zona_kode'] ?? '').toString(),
+              zonaNama: (storeData['zona_nama'] ?? '').toString(),
+            );
+      }
+
+      final rawLoyaltyCfg = storeData['loyalty_config'];
+      if (rawLoyaltyCfg is Map) {
+        ref
+            .read(penjualanProvider.notifier)
+            .setLoyaltyConfig(Map<String, dynamic>.from(rawLoyaltyCfg));
+      } else {
+        ref.read(penjualanProvider.notifier).setLoyaltyConfig(null);
+      }
     } catch (_) {}
 
     if (mounted) _setState(() => _isLoading = false);
-    _loadImageProducts();
+    _loadImageProducts(clearExisting: true);
   }
 
   Future<void> _logout() async {
+    ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
     await SessionService.clearSession();
     if (mounted) {
       Navigator.pushReplacement(
@@ -421,17 +537,55 @@ extension PenjualanDataX on _PenjualanScreenState {
                             ),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Text(
-                                s['nama'].toString(),
-                                style: TextStyle(
-                                  color: isSelected
-                                      ? Colors.white
-                                      : Colors.black87,
-                                  fontWeight: isSelected
-                                      ? FontWeight.bold
-                                      : FontWeight.normal,
-                                  fontSize: 15,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    s['nama'].toString(),
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? Colors.white
+                                          : Colors.black87,
+                                      fontWeight: isSelected
+                                          ? FontWeight.bold
+                                          : FontWeight.normal,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                  if ((s['zona_nama'] ?? '')
+                                      .toString()
+                                      .trim()
+                                      .isNotEmpty) ...[
+                                    const SizedBox(height: 3),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.location_on_outlined,
+                                          size: 12,
+                                          color: isSelected
+                                              ? Colors.white70
+                                              : Colors.blue.shade700,
+                                        ),
+                                        const SizedBox(width: 3),
+                                        Flexible(
+                                          child: Text(
+                                            s['zona_nama'].toString().trim(),
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                              color: isSelected
+                                                  ? Colors.white70
+                                                  : Colors.blue.shade700,
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
                             if (isSelected)

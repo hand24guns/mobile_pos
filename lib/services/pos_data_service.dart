@@ -111,6 +111,7 @@ class PosDataService {
   static Future<List<Map<String, dynamic>>> searchMember({
     required String keyword,
     required int organisasiId,
+    int storeId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -123,6 +124,7 @@ class PosDataService {
           'keyword': keyword,
           'term': keyword,
           'organisasi_id': organisasiId,
+          if (storeId > 0) 'store_id': storeId,
         }),
       );
       responseData = res.data;
@@ -180,6 +182,7 @@ class PosDataService {
     String? ig,
     String? tglLahir,
     required int organisasiId,
+    int storeId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -191,6 +194,7 @@ class PosDataService {
       'ig': ig ?? '',
       'tgl_lahir': tglLahir ?? '',
       'organisasi_id': organisasiId,
+      if (storeId > 0) 'store_id': storeId,
     };
 
     try {

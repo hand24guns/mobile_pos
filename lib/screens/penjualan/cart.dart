@@ -109,6 +109,7 @@ extension PenjualanCartX on _PenjualanScreenState {
       builder: (_) => AddMemberSheet(
         token: _token,
         organisasiID: state.organisasiID,
+        storeID: state.storeID,
         onSuccess: (memberID, display, nama, email) async {
           // Set member ke state + field
           _memberController.text = display;
@@ -370,6 +371,8 @@ extension PenjualanCartX on _PenjualanScreenState {
 
     final cekRes = await CartService.checkReturn(
       nomorInvoice: returNumber,
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
     );
 
     if (cekRes['success'] != true) {
@@ -391,16 +394,70 @@ extension PenjualanCartX on _PenjualanScreenState {
       );
 
       if (loadRes['success'] == true) {
-        ref.read(penjualanProvider.notifier).setReturSource(returNumber);
-        if (_activeVoucher.isNotEmpty) {
-          _setState(() => _activeVoucher = '');
+        final notifier = ref.read(penjualanProvider.notifier);
+        notifier.setReturSource(returNumber);
+        notifier.setRedeemPoints(0);
+
+        // Auto-set member invoice asal bila ada agar reversal loyalty konsisten;
+        // jika invoice asal tidak punya member, bersihkan member sebelumnya.
+        final rawMember = loadRes['member'];
+        if (rawMember is Map) {
+          final mId = int.tryParse(rawMember['id']?.toString() ?? '') ?? 0;
+          if (mId > 0) {
+            final mNama = (rawMember['nama'] ?? '').toString().trim();
+            final mLabel = (rawMember['label'] ?? '').toString().trim();
+            final mEmail = (rawMember['email'] ?? '').toString().trim();
+            _memberController.text = mLabel.isNotEmpty ? mLabel : mNama;
+            notifier.setMember(
+              mId,
+              mNama.isNotEmpty ? mNama : mLabel,
+              memberEmail: mEmail,
+            );
+          } else {
+            _memberController.clear();
+            notifier.setMember(null, '');
+          }
+        } else {
+          _memberController.clear();
+          notifier.setMember(null, '');
+        }
+
+        if (_activeVoucher.isNotEmpty || _ongkir > 0) {
+          _setState(() {
+            _activeVoucher = '';
+            _ongkir = 0;
+          });
         }
         _clearKemasanState(); // mode retur: tidak ada override box
         await _refreshFromApi();
+
+        // Beri info bila transaksi asal punya mutasi poin
+        String returMsg = 'Mode retur aktif — $returNumber';
+        final rawLoyaltyOrig = loadRes['loyalty_orig'];
+        if (rawLoyaltyOrig is Map) {
+          final origEarn =
+              (rawLoyaltyOrig['point_earned'] as num?)?.toInt() ?? 0;
+          final origRedeem =
+              (rawLoyaltyOrig['point_redeemed'] as num?)?.toInt() ?? 0;
+          if (origEarn > 0 || origRedeem > 0) {
+            final parts = <String>[];
+            if (origEarn > 0) {
+              parts.add('tarik earn ${CurrencyFormat.format(origEarn)} pt');
+            }
+            if (origRedeem > 0) {
+              parts.add(
+                'kembalikan redeem ${CurrencyFormat.format(origRedeem)} pt',
+              );
+            }
+            returMsg += ' (${parts.join(', ')} saat bayar)';
+          }
+        }
+
         _showInfoToast(
-          'Mode retur aktif — $returNumber',
+          returMsg,
           backgroundColor: Colors.orange.shade800,
           icon: Icons.assignment_return_outlined,
+          duration: const Duration(seconds: 4),
         );
       } else {
         await _showErrorAlert(
@@ -556,6 +613,10 @@ extension PenjualanCartX on _PenjualanScreenState {
         deviceToken: _deviceToken,
         isFree: isFree,
         reason: reason,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        memberId: state.memberID ?? 0,
+        voucher: _activeVoucher,
       );
 
       if (resMap['success'] == true) {
@@ -631,6 +692,7 @@ extension PenjualanCartX on _PenjualanScreenState {
                 term: term,
                 organisasiId: state.organisasiID,
                 salesTipeId: state.salesTipeID,
+                storeId: state.storeID,
               );
 
               if (data.isEmpty) {

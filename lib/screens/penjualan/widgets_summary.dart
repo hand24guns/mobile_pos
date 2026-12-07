@@ -267,6 +267,37 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
                 Text('Rp ${CurrencyFormat.format(state.diskon)}'),
               ],
             ),
+            if (state.loyaltyActive &&
+                state.redeemPoints > 0 &&
+                state.redeemDiscount > 0) ...[
+              const SizedBox(height: 3),
+              InkWell(
+                onTap: _isCartSyncing ? null : _showRedeemPointDialog,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'Redeem Point (-${CurrencyFormat.format(state.redeemPoints)} Poin)',
+                        style: const TextStyle(
+                          color: Colors.deepPurple,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '- Rp ${CurrencyFormat.format(state.redeemDiscount)}',
+                      style: const TextStyle(
+                        color: Colors.red,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const Divider(height: 12),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -307,8 +338,97 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
                 ),
               ],
             ),
+            if (state.loyaltyActive &&
+                state.loyaltyCanEarn &&
+                state.memberID != null &&
+                state.returSource.isEmpty &&
+                state.items.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.green.shade50,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.green.shade200),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Estimasi Point Didapat',
+                      style: TextStyle(
+                        color: Colors.green.shade800,
+                        fontSize: _smallFontSize,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      '+${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
+                      style: TextStyle(
+                        color: Colors.green.shade800,
+                        fontSize: _smallFontSize + 1,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ] else ...[
-            // Di compact: tampilkan DPP+Pajak ringkas 1 baris
+            // Di compact: tampilkan redeem poin, estimasi poin & pajak ringkas 1 baris
+            if (state.loyaltyActive &&
+                state.redeemPoints > 0 &&
+                state.redeemDiscount > 0)
+              InkWell(
+                onTap: _isCartSyncing ? null : _showRedeemPointDialog,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Redeem (-${CurrencyFormat.format(state.redeemPoints)}pt)',
+                      style: TextStyle(
+                        color: Colors.deepPurple,
+                        fontSize: _smallFontSize,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      '-Rp ${CurrencyFormat.format(state.redeemDiscount)}',
+                      style: TextStyle(
+                        color: Colors.red,
+                        fontSize: _smallFontSize,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (state.loyaltyActive &&
+                state.loyaltyCanEarn &&
+                state.memberID != null &&
+                state.returSource.isEmpty &&
+                state.items.isNotEmpty)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Estimasi Poin',
+                    style: TextStyle(
+                      color: Colors.green.shade700,
+                      fontSize: _smallFontSize,
+                    ),
+                  ),
+                  Text(
+                    '+${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
+                    style: TextStyle(
+                      color: Colors.green.shade700,
+                      fontSize: _smallFontSize,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
             if (state.pajak > 0)
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,

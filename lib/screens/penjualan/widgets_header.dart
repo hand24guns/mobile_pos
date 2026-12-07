@@ -52,6 +52,398 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     _focusSku();
   }
 
+  // ============================================================
+  // HANDLER MEMBER (search, select, clear) — berbagi logika antara
+  // header full & compact. Selalu memicu recalculate + refreshFromApi
+  // agar diskon grup member, voucher, saldo loyalty & estimasi earn
+  // langsung tersinkronisasi dari server.
+  // ============================================================
+  Future<void> _onMemberCleared() async {
+    _memberController.clear();
+    ref.read(penjualanProvider.notifier).setMember(null, '');
+
+    final state = ref.read(penjualanProvider);
+    if (state.items.isNotEmpty || state.loyaltyActive) {
+      await _runCartMutation(() async {
+        String? voucherWarning;
+        if (state.items.isNotEmpty) {
+          final recalcRes = await CartService.recalculate(
+            number: state.number,
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            memberId: 0,
+            voucher: _activeVoucher,
+            deviceToken: _deviceToken,
+            salesTipeId: state.salesTipeID,
+          );
+          voucherWarning = _consumeVoucherValidResult(recalcRes);
+        }
+        await _refreshFromApi();
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+      });
+    }
+    _focusSku();
+  }
+
+  Future<void> _onMemberSelected(Map<String, dynamic> m) async {
+    final id = int.parse(m['dim_bp_id'].toString());
+    final nama = (m['nama'] ?? '').toString();
+    final telp = (m['telp'] ?? '').toString();
+    final email = (m['email'] ?? '').toString().trim();
+    final pts = (m['point'] as num?)?.toInt() ?? 0;
+
+    _memberController.text = '$nama - $telp';
+    ref.read(penjualanProvider.notifier).setMember(
+          id,
+          nama,
+          memberEmail: email,
+          initialPoints: pts,
+        );
+
+    final state = ref.read(penjualanProvider);
+    if (state.items.isNotEmpty || state.loyaltyActive) {
+      await _runCartMutation(() async {
+        String? voucherWarning;
+        if (state.items.isNotEmpty) {
+          final recalcRes = await CartService.recalculate(
+            number: state.number,
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            memberId: id,
+            voucher: _activeVoucher,
+            deviceToken: _deviceToken,
+            salesTipeId: state.salesTipeID,
+          );
+          voucherWarning = _consumeVoucherValidResult(recalcRes);
+        }
+        await _refreshFromApi();
+        final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+        if (finalWarning != null) {
+          await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+        }
+      });
+    }
+    _focusSku();
+  }
+
+  Future<void> _onSearchMemberSubmitted(String rawVal) async {
+    final val = rawVal.trim();
+    if (val.isEmpty) return;
+    final state = ref.read(penjualanProvider);
+
+    final data = await PosDataService.searchMember(
+      keyword: val,
+      organisasiId: state.organisasiID,
+      storeId: state.storeID,
+    );
+    if (data.isEmpty) {
+      await _showWarningAlert(
+        'Member "$val" tidak ditemukan.',
+        title: 'Member Tidak Ditemukan',
+      );
+      return;
+    }
+    if (!mounted) return;
+
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (_) => SafeArea(
+        child: ListView.separated(
+          shrinkWrap: true,
+          itemCount: data.length,
+          separatorBuilder: (_, __) => const Divider(height: 1),
+          itemBuilder: (_, i) {
+            final m = data[i];
+            final showPts = m['loyalty_active'] == true ||
+                m['loyalty_active'] == 1 ||
+                state.loyaltyActive;
+            final pts = (m['point'] as num?)?.toInt() ?? 0;
+            return ListTile(
+              leading: const Icon(Icons.person, color: Color(0xFF1D273B)),
+              title: Text(
+                (m['nama'] ?? '').toString(),
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text((m['telp'] ?? '').toString()),
+              trailing: showPts
+                  ? Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.deepPurple.shade50,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.deepPurple.shade200),
+                      ),
+                      child: Text(
+                        '${CurrencyFormat.format(pts)} Poin',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.deepPurple.shade700,
+                        ),
+                      ),
+                    )
+                  : null,
+              onTap: () {
+                Navigator.pop(context);
+                _onMemberSelected(m);
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  // ============================================================
+  // LOYALTY MEMBER BAR — tampil kompak di bawah field Member
+  // hanya saat loyalty store aktif, member terpilih, dan bukan retur.
+  // ============================================================
+  Widget _buildLoyaltyMemberBar(PenjualanState state, {bool compact = false}) {
+    if (!state.loyaltyActive ||
+        state.memberID == null ||
+        state.returSource.isNotEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final fontSize = compact ? 10.5 : 11.5;
+    final hasRedeem = state.redeemPoints > 0 && state.redeemDiscount > 0;
+
+    String statusNote = '';
+    if (!state.canRedeemNow &&
+        state.items.isNotEmpty &&
+        state.loyaltyCanRedeem &&
+        state.loyaltyBlockReason.isNotEmpty) {
+      statusNote = state.loyaltyBlockReason;
+    } else if (state.loyaltyPolicyNote.isNotEmpty) {
+      statusNote = state.loyaltyPolicyNote;
+    } else if (!state.canRedeemNow &&
+        state.memberPoints <= 0 &&
+        state.loyaltyCanRedeem) {
+      statusNote = 'Saldo poin masih 0.';
+    }
+
+    return Container(
+      width: double.infinity,
+      margin: EdgeInsets.only(top: compact ? 3 : 5),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 6 : 8,
+        vertical: compact ? 4 : 6,
+      ),
+      decoration: BoxDecoration(
+        color: Colors.deepPurple.shade50.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.deepPurple.shade100),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              // Badge Saldo Aktif
+              Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 6 : 7,
+                  vertical: 2,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple.shade100,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.stars_rounded,
+                      size: fontSize + 2,
+                      color: Colors.deepPurple.shade800,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      'Saldo: ${CurrencyFormat.format(state.memberPoints)} Poin',
+                      style: TextStyle(
+                        fontSize: fontSize,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.deepPurple.shade900,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              // Tombol atau chip Redeem Poin
+              if (state.loyaltyCanRedeem)
+                if (hasRedeem)
+                  InkWell(
+                    onTap: _isCartSyncing ? null : _showRedeemPointDialog,
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(7, 2, 4, 2),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.red.shade300),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Redeem: -${CurrencyFormat.format(state.redeemPoints)} Poin (Rp ${CurrencyFormat.format(state.redeemDiscount)})',
+                            style: TextStyle(
+                              fontSize: fontSize,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.red.shade700,
+                            ),
+                          ),
+                          const SizedBox(width: 3),
+                          Icon(
+                            Icons.edit_outlined,
+                            size: fontSize + 1,
+                            color: Colors.red.shade700,
+                          ),
+                          InkWell(
+                            onTap: _isCartSyncing ? null : _clearRedeemPoints,
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 3, right: 2),
+                              child: Icon(
+                                Icons.close,
+                                size: fontSize + 2,
+                                color: Colors.red.shade700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else
+                  InkWell(
+                    onTap: (!state.canRedeemNow || _isCartSyncing)
+                        ? null
+                        : _showRedeemPointDialog,
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 7 : 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: state.canRedeemNow
+                            ? Colors.deepPurple
+                            : Colors.grey.shade200,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        'Redeem Poin',
+                        style: TextStyle(
+                          fontSize: fontSize,
+                          fontWeight: FontWeight.w600,
+                          color: state.canRedeemNow
+                              ? Colors.white
+                              : Colors.grey.shade600,
+                        ),
+                      ),
+                    ),
+                  ),
+
+              // Badge Estimasi Earn
+              if (state.loyaltyCanEarn && state.items.isNotEmpty)
+                Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 6 : 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.green.shade100,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    'Estimasi: +${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
+                    style: TextStyle(
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.green.shade800,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (statusNote.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              statusNote,
+              style: TextStyle(
+                fontSize: compact ? 9.5 : 10.5,
+                color: Colors.grey.shade700,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // ============================================================
+  // BADGE ZONA HARGA (read-only, non-intrusif)
+  // Hanya tampil jika store memiliki zona aktif (zonaNama tidak kosong).
+  // Tidak ada dropdown/edit di layar kasir agar zona harga tidak dapat
+  // diubah manual oleh kasir.
+  // ============================================================
+  Widget _buildZonaBadge(PenjualanState state, {bool compact = false}) {
+    final zonaNama = state.zonaNama.trim();
+    if (zonaNama.isEmpty) return const SizedBox.shrink();
+
+    final fontSize = compact ? 9.5 : 10.5;
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 5 : 7,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: Colors.blue.shade50,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.blue.shade200),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.location_on_outlined,
+            size: fontSize + 1.5,
+            color: Colors.blue.shade700,
+          ),
+          const SizedBox(width: 2),
+          Flexible(
+            child: Text(
+              zonaNama,
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: FontWeight.w600,
+                color: Colors.blue.shade800,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // Header SELALU menggunakan input box (bukan ikon) untuk Member,
   // Voucher, Retur, dan Keterangan — termasuk pada tablet 7" dengan
   // 3-button navigation (body ~390-530dp landscape). Untuk ruang yang
@@ -79,19 +471,31 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // ── Baris 1: Store + No. Invoice inline (teks kecil, 1 baris) ──
+          // ── Baris 1: Store + Badge Zona (read-only) + No. Invoice inline ──
           Row(
             children: [
               const Icon(Icons.store_outlined, size: 14, color: Colors.grey),
               const SizedBox(width: 4),
               Expanded(
-                child: Text(
-                  state.storeName,
-                  style: TextStyle(
-                    fontSize: _labelFontSize,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  overflow: TextOverflow.ellipsis,
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        state.storeName,
+                        style: TextStyle(
+                          fontSize: _labelFontSize,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (state.zonaNama.trim().isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: _buildZonaBadge(state),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               const SizedBox(width: 8),
@@ -126,7 +530,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
           ),
           const SizedBox(height: 6),
 
-          // ── Baris 3: Member | Voucher | Retur ──
+          // ── Baris 3: Member | Aksi ──
           Row(
             children: [
               Expanded(
@@ -142,12 +546,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                               color: Colors.red,
                             ),
                             tooltip: 'Hapus member',
-                            onPressed: () {
-                              _memberController.clear();
-                              ref
-                                  .read(penjualanProvider.notifier)
-                                  .setMember(null, '');
-                            },
+                            onPressed: _isCartSyncing ? null : _onMemberCleared,
                           )
                         : IconButton(
                             icon: const Icon(
@@ -158,58 +557,20 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                             tooltip: 'Tambah member baru',
                             onPressed: _showAddMemberSheet,
                           ),
-                    suffixIcon: const Icon(Icons.search, size: 16),
+                    suffixIcon: IconButton(
+                      icon: const Icon(Icons.search, size: 16),
+                      onPressed: () =>
+                          _onSearchMemberSubmitted(_memberController.text),
+                    ),
                   ),
-                  onSubmitted: (val) async {
-                    if (val.isEmpty) return;
-                    final data = await PosDataService.searchMember(
-                      keyword: val,
-                      organisasiId: state.organisasiID,
-                    );
-                    if (data.isEmpty) {
-                      await _showWarningAlert(
-                        'Member "$val" tidak ditemukan.',
-                        title: 'Member Tidak Ditemukan',
-                      );
-                      return;
-                    }
-                    if (mounted) {
-                      showModalBottomSheet(
-                        context: context,
-                        builder: (_) => ListView.builder(
-                          itemCount: data.length,
-                          itemBuilder: (_, i) {
-                            final m = data[i];
-                            return ListTile(
-                              leading: const Icon(Icons.person),
-                              title: Text(m['nama']),
-                              subtitle: Text(m['telp']),
-                              onTap: () {
-                                Navigator.pop(context);
-                                _memberController.text =
-                                    '${m['nama']} - ${m['telp']}';
-                                ref
-                                    .read(penjualanProvider.notifier)
-                                    .setMember(
-                                      int.parse(m['dim_bp_id'].toString()),
-                                      m['nama'],
-                                      memberEmail:
-                                          (m['email'] ?? '').toString().trim(),
-                                    );
-                                _focusSku();
-                              },
-                            );
-                          },
-                        ),
-                      );
-                    }
-                  },
+                  onSubmitted: _onSearchMemberSubmitted,
                 ),
               ),
               const SizedBox(width: 8),
               _buildAksiButton(iconSize: 16, hPad: 14, vPad: 9),
             ],
           ),
+          _buildLoyaltyMemberBar(state),
           _buildVoucherIndicator(),
           _buildKemasanIndicator(),
           _buildOngkirIndicator(),
@@ -295,20 +656,32 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
           // ── Baris A: Store | No.Invoice | Channel ──
           Row(
             children: [
-              // Store + Invoice (compact inline)
+              // Store + Badge Zona + Invoice (compact inline)
               Expanded(
                 flex: 2,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      state.storeName,
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: fontSize,
-                      ),
-                      overflow: TextOverflow.ellipsis,
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            state.storeName,
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: fontSize,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (state.zonaNama.trim().isNotEmpty) ...[
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: _buildZonaBadge(state, compact: true),
+                          ),
+                        ],
+                      ],
                     ),
                     Text(
                       state.number,
@@ -351,9 +724,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
           ),
           SizedBox(height: rowGap),
 
-          // ── Baris B: Member | Voucher | Retur ──
-          // Ketiganya tetap berupa input box / tombol berlabel biasa,
-          // hanya dipadatkan (padding & font lebih kecil di ultraCompact).
+          // ── Baris B: Member | Aksi ──
           Row(
             children: [
               Expanded(
@@ -369,12 +740,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                                 size: iconSize, color: Colors.red),
                             tooltip: 'Hapus member',
                             padding: EdgeInsets.zero,
-                            onPressed: () {
-                              _memberController.clear();
-                              ref
-                                  .read(penjualanProvider.notifier)
-                                  .setMember(null, '');
-                            },
+                            onPressed: _isCartSyncing ? null : _onMemberCleared,
                           )
                         : IconButton(
                             icon: Icon(
@@ -386,50 +752,14 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                             padding: EdgeInsets.zero,
                             onPressed: _showAddMemberSheet,
                           ),
-                    suffixIcon: Icon(Icons.search, size: iconSize),
+                    suffixIcon: IconButton(
+                      icon: Icon(Icons.search, size: iconSize),
+                      padding: EdgeInsets.zero,
+                      onPressed: () =>
+                          _onSearchMemberSubmitted(_memberController.text),
+                    ),
                   ),
-                  onSubmitted: (val) async {
-                    if (val.isEmpty) return;
-                    final data = await PosDataService.searchMember(
-                      keyword: val,
-                      organisasiId: state.organisasiID,
-                    );
-                    if (data.isEmpty) {
-                      await _showWarningAlert(
-                        'Member "$val" tidak ditemukan.',
-                        title: 'Member Tidak Ditemukan',
-                      );
-                      return;
-                    }
-                    if (mounted) {
-                      showModalBottomSheet(
-                        context: context,
-                        builder: (_) => ListView.builder(
-                          itemCount: data.length,
-                          itemBuilder: (_, i) {
-                            final m = data[i];
-                            return ListTile(
-                              leading: const Icon(Icons.person),
-                              title: Text(m['nama']),
-                              subtitle: Text(m['telp']),
-                              onTap: () {
-                                Navigator.pop(context);
-                                _memberController.text =
-                                    '${m['nama']} - ${m['telp']}';
-                                ref.read(penjualanProvider.notifier).setMember(
-                                      int.parse(m['dim_bp_id'].toString()),
-                                      m['nama'],
-                                      memberEmail:
-                                          (m['email'] ?? '').toString().trim(),
-                                    );
-                                _focusSku();
-                              },
-                            );
-                          },
-                        ),
-                      );
-                    }
-                  },
+                  onSubmitted: _onSearchMemberSubmitted,
                 ),
               ),
               SizedBox(width: ultraCompact ? 4 : 6),
@@ -441,6 +771,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
               ),
             ],
           ),
+          _buildLoyaltyMemberBar(state, compact: true),
           _buildVoucherIndicator(),
           _buildKemasanIndicator(),
           _buildOngkirIndicator(),

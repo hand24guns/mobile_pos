@@ -32,13 +32,58 @@ class CartService {
   }
 
   // ============================================================
-  // GET CART SUMMARY (gross, diskon, total, dpp, tax)
+  // GET MEMBER LOYALTY STATUS (saldo aktif, batas redeem & estimasi earn)
+  // RPC: POST /penjualan.php (action: getMemberLoyaltyStatus)
+  // ============================================================
+  static Future<Map<String, dynamic>> getMemberLoyaltyStatus({
+    required String number,
+    required int storeId,
+    required int organisasiId,
+    required int memberId,
+    String voucher = '',
+    String returSource = '',
+    int redeemPoints = 0,
+    required String deviceToken,
+  }) async {
+    final dio = ApiService.getDio();
+    dynamic responseData;
+
+    try {
+      final res = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'getMemberLoyaltyStatus',
+          'number': number,
+          'store_id': storeId,
+          'organisasi_id': organisasiId,
+          'member_id': memberId,
+          'voucher': voucher,
+          'retur_source': returSource,
+          'redeem_points': redeemPoints,
+          'device_token': deviceToken,
+        }),
+      );
+      responseData = res.data;
+    } catch (_) {
+      return {'success': false, 'message': 'Gagal mengambil status loyalty member'};
+    }
+
+    return _parseData(responseData);
+  }
+
+  // ============================================================
+  // GET CART SUMMARY (gross, diskon, redeem, total, dpp, tax, loyalty)
   // RPC: POST /penjualan.php (action: getSummary)
   // ============================================================
   static Future<Map<String, dynamic>> getCartSummary({
     required String number,
     required int storeId,
     required String deviceToken,
+    int organisasiId = 0,
+    int memberId = 0,
+    String voucher = '',
+    String returSource = '',
+    int redeemPoints = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -51,6 +96,11 @@ class CartService {
           'number': number,
           'store_id': storeId,
           'device_token': deviceToken,
+          if (organisasiId > 0) 'organisasi_id': organisasiId,
+          'member_id': memberId,
+          'voucher': voucher,
+          'retur_source': returSource,
+          'redeem_points': redeemPoints,
         }),
       );
       responseData = res.data;
@@ -486,6 +536,8 @@ class CartService {
   // ============================================================
   static Future<Map<String, dynamic>> checkReturn({
     required String nomorInvoice,
+    int storeId = 0,
+    int organisasiId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -496,6 +548,9 @@ class CartService {
         data: FormData.fromMap({
           'action': 'cekRetur',
           'nomor_invoice': nomorInvoice,
+          'retur_number': nomorInvoice,
+          if (storeId > 0) 'store_id': storeId,
+          if (organisasiId > 0) 'organisasi_id': organisasiId,
         }),
       );
       responseData = res.data;
@@ -556,6 +611,10 @@ class CartService {
     required String deviceToken,
     required bool isFree,
     String reason = '',
+    int storeId = 0,
+    int organisasiId = 0,
+    int memberId = 0,
+    String voucher = '',
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -566,6 +625,10 @@ class CartService {
       'device_token': deviceToken,
       'is_free': isFree ? 1 : 0,
       'free_reason': reason,
+      if (storeId > 0) 'store_id': storeId,
+      if (organisasiId > 0) 'organisasi_id': organisasiId,
+      'member_id': memberId,
+      'voucher': voucher,
     };
 
     try {

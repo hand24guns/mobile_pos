@@ -53,7 +53,13 @@ class StoreService {
       );
       responseData = response.data;
     } catch (_) {
-      return {'organisasi_id': 0, 'is_fnb': false};
+      return {
+        'organisasi_id': 0,
+        'is_fnb': false,
+        'dim_zona_id': null,
+        'zona_kode': '',
+        'zona_nama': '',
+      };
     }
 
     final data = _parseResponse(responseData);
@@ -65,10 +71,27 @@ class StoreService {
     final organisasiId = int.tryParse(rawOrgId?.toString() ?? '') ?? 0;
     final rawIsFnb = payload['is_fnb'] ?? data['is_fnb'];
     final bool isFnb = rawIsFnb == 1 || rawIsFnb == true || rawIsFnb == '1';
+    final rawIsPoint = payload['is_point'] ?? data['is_point'];
+    final int isPoint = int.tryParse(rawIsPoint?.toString() ?? '') ?? 0;
+    final rawLoyaltyCfg = payload['loyalty_config'] ?? data['loyalty_config'];
+    final Map<String, dynamic>? loyaltyConfig = rawLoyaltyCfg is Map
+        ? Map<String, dynamic>.from(rawLoyaltyCfg)
+        : null;
+    final int? dimZonaId =
+        _parseNullableZonaId(payload['dim_zona_id'] ?? data['dim_zona_id']);
+    final String zonaKode =
+        (payload['zona_kode'] ?? data['zona_kode'] ?? '').toString().trim();
+    final String zonaNama =
+        (payload['zona_nama'] ?? data['zona_nama'] ?? '').toString().trim();
 
     return {
       'organisasi_id': organisasiId,
       'is_fnb': isFnb,
+      'dim_zona_id': dimZonaId,
+      'zona_kode': zonaKode,
+      'zona_nama': zonaNama,
+      'is_point': isPoint,
+      if (loyaltyConfig != null) 'loyalty_config': loyaltyConfig,
     };
   }
 
@@ -94,10 +117,18 @@ class StoreService {
     }
 
     final data = _parseResponse(responseData);
-    if (data['data'] is Map<String, dynamic>) {
-      return data['data'] as Map<String, dynamic>;
+    final result = (data['data'] is Map<String, dynamic>)
+        ? Map<String, dynamic>.from(data['data'] as Map<String, dynamic>)
+        : Map<String, dynamic>.from(data);
+
+    if (result['loyalty_config'] is Map) {
+      result['loyalty_config'] =
+          Map<String, dynamic>.from(result['loyalty_config'] as Map);
     }
-    return data;
+    result['dim_zona_id'] = _parseNullableZonaId(result['dim_zona_id']);
+    result['zona_kode'] = (result['zona_kode'] ?? '').toString().trim();
+    result['zona_nama'] = (result['zona_nama'] ?? '').toString().trim();
+    return result;
   }
 
   // ============================================================
@@ -168,6 +199,12 @@ class StoreService {
     }
 
     return _parseResponse(responseData);
+  }
+
+  // ── Helper parsing zona ID nullable ────────────────────────
+  static int? _parseNullableZonaId(dynamic raw) {
+    final parsed = int.tryParse(raw?.toString() ?? '');
+    return (parsed != null && parsed > 0) ? parsed : null;
   }
 
   // ── Helper parsing response JSON / Map ─────────────────────

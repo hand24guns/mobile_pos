@@ -24,6 +24,7 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
 
   List<Map<String, dynamic>> _stores = [];
   int? _selectedStoreId;
+  String _selectedZonaNama = '';
 
   final _telpCtrl = TextEditingController();
   final _alamatCtrl = TextEditingController();
@@ -89,6 +90,7 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
 
     setState(() {
       _selectedStoreId = storeId;
+      _selectedZonaNama = (store['zona_nama'] ?? '').toString().trim();
       _telpCtrl.text = store['telp'] ?? '';
       _alamatCtrl.text = store['alamat'] ?? '';
       _npwpCtrl.text = store['npwp'] ?? '';
@@ -211,6 +213,10 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
                   ),
                   const SizedBox(height: 20),
                   _buildOutletSelector(),
+                  if (_selectedZonaNama.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    _buildZonaInfoCard(),
+                  ],
                   const SizedBox(height: 16),
                   _buildTextField(
                     label: 'No. Telp (HP)',
@@ -344,6 +350,48 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
             ),
           ),
       ],
+    );
+  }
+
+  Widget _buildZonaInfoCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.blue.shade50,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.blue.shade200),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.location_on_outlined,
+              size: 18, color: Colors.blue.shade700),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Zona Harga: $_selectedZonaNama',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.blue.shade900,
+                  ),
+                ),
+                Text(
+                  'Pengaturan zona dikelola di Web POS',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Colors.blue.shade700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

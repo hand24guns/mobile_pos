@@ -99,10 +99,17 @@ class OrderService {
         ) ??
         0;
 
+    final rawLoyaltySummary =
+        payload['loyalty_summary'] ?? data['loyalty_summary'];
+    final Map<String, dynamic>? loyaltySummary = rawLoyaltySummary is Map
+        ? Map<String, dynamic>.from(rawLoyaltySummary)
+        : null;
+
     return {
       'items': items,
       'keterangan': keterangan,
       'ongkir': ongkir,
+      'loyalty_summary': loyaltySummary,
     };
   }
 
@@ -199,6 +206,7 @@ class OrderService {
     String keterangan = '',
     int pendingOrderId = 0,
     double ongkir = 0, // ongkos kirim (0 = tanpa ongkir)
+    int redeemPoints = 0, // jumlah poin loyalty yang diredeem
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -219,6 +227,7 @@ class OrderService {
       'keterangan': keterangan,
       'pending_order_id': pendingOrderId,
       'ongkir': ongkir,
+      'redeem_points': redeemPoints,
     };
 
     try {

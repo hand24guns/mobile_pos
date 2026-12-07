@@ -139,6 +139,7 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // Struktur: [ { 'id': int, 'nama': String, 'produk': [ {kode,nama,hpj,image} ] } ]
   List<Map<String, dynamic>> _imageCategories = [];
   bool _isLoadingImages = false;
+  int _imageLoadRequestId = 0;
   // true jika load terakhir GAGAL (network/timeout/parse), dibedakan
   // dari _imageCategories.isEmpty yang berarti "memang tidak ada produk
   // bergambar" — supaya UI bisa tampilkan tombol retry, bukan pesan

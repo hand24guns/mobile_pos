@@ -23,6 +23,10 @@ class CartItem {
   /// "Jadikan gratis" ditampilkan untuk baris ini di cart.
   final bool isGiftEligible;
 
+  /// Sumber diskon pemenang per baris ('normal', 'promo', 'member', 'voucher', 'is_free')
+  /// untuk kalkulasi kelayakan redeem loyalty point & penanda visual di UI.
+  final String diskonSource;
+
   CartItem({
     required this.id,
     required this.kode,
@@ -38,6 +42,7 @@ class CartItem {
     this.isFree = false,
     this.freeReason,
     this.isGiftEligible = false,
+    this.diskonSource = 'normal',
   }) : subtotal = subtotal ?? (qty * hpj);
 
   double get gross => qty * hpj;
@@ -54,6 +59,8 @@ class CartItem {
   }
 
   factory CartItem.fromJson(Map<String, dynamic> json) {
+    final isFree = (json['is_free']?.toString() ?? '0') == '1';
+    final rawDiskonSource = (json['diskon_source']?.toString() ?? '').trim();
     return CartItem(
       id: int.tryParse(json['id'].toString()) ?? 0,
       kode: json['kode'] ?? '',
@@ -72,11 +79,14 @@ class CartItem {
           double.tryParse(json['diskon_nominal']?.toString() ?? '0') ?? 0,
       subtotal:
           double.tryParse(json['subtotal'].toString().replaceAll(',', '')) ?? 0,
-      isFree: (json['is_free']?.toString() ?? '0') == '1',
+      isFree: isFree,
       freeReason: (json['free_reason'] as String?)?.isNotEmpty == true
           ? json['free_reason'] as String
           : null,
       isGiftEligible: (json['produk_is_gift']?.toString() ?? '0') == '1',
+      diskonSource: rawDiskonSource.isNotEmpty
+          ? rawDiskonSource
+          : (isFree ? 'is_free' : 'normal'),
     );
   }
 }

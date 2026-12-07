@@ -435,6 +435,7 @@ extension PenjualanShiftX on _PenjualanScreenState {
     if (!mounted) return;
 
     if (berhasil) {
+      ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
       await showDialog(
         context: context,
         barrierDismissible: false,

@@ -12,6 +12,7 @@ class ProductService {
     required String term,
     required int organisasiId,
     required int salesTipeId,
+    int storeId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -24,6 +25,7 @@ class ProductService {
           'term': term,
           'organisasi_id': organisasiId,
           'salestipe_id': salesTipeId,
+          'store_id': storeId.toString(),
         }),
       );
       responseData = res.data;
@@ -50,6 +52,7 @@ class ProductService {
     required String sku,
     required int organisasiId,
     required int salesTipeId,
+    int storeId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -62,6 +65,7 @@ class ProductService {
           'sku': sku,
           'organisasi_id': organisasiId,
           'salestipe_id': salesTipeId,
+          'store_id': storeId.toString(),
         }),
         options: Options(responseType: ResponseType.plain),
       );
@@ -96,6 +100,7 @@ class ProductService {
   static Future<dynamic> getImageProducts({
     required int organisasiId,
     required int salesTipeId,
+    int storeId = 0,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -107,6 +112,7 @@ class ProductService {
           'action': 'getImageProducts',
           'organisasi_id': organisasiId,
           'salestipe_id': salesTipeId,
+          'store_id': storeId.toString(),
         }),
         options: Options(responseType: ResponseType.plain),
       );

@@ -8,6 +8,54 @@
 part of 'penjualan_screen.dart';
 
 extension PenjualanCartWidgetsX on _PenjualanScreenState {
+  Widget _buildDiskonSourceBadge(CartItem item, {bool compact = false}) {
+    if (item.isFree) return const SizedBox.shrink();
+    final src = item.diskonSource.toLowerCase();
+    if (src != 'promo' && src != 'member' && src != 'voucher') {
+      return const SizedBox.shrink();
+    }
+    final Color bg;
+    final Color border;
+    final Color fg;
+    final String label;
+    if (src == 'promo') {
+      bg = Colors.orange.shade50;
+      border = Colors.orange.shade300;
+      fg = Colors.orange.shade800;
+      label = 'Promo';
+    } else if (src == 'member') {
+      bg = Colors.teal.shade50;
+      border = Colors.teal.shade300;
+      fg = Colors.teal.shade800;
+      label = 'Member';
+    } else {
+      bg = Colors.indigo.shade50;
+      border = Colors.indigo.shade300;
+      fg = Colors.indigo.shade800;
+      label = 'Voucher';
+    }
+    return Container(
+      margin: const EdgeInsets.only(left: 4),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 5 : 6,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: border),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: compact ? 9 : 10,
+          color: fg,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
   Widget _buildCart(PenjualanState state) {
     if (state.items.isEmpty) {
       return ListView(
@@ -131,6 +179,7 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                           ),
                         ),
                       ),
+                    _buildDiskonSourceBadge(item),
                   ],
                   ),
                 ),
@@ -475,6 +524,7 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                             ),
                           ),
                         ),
+                      _buildDiskonSourceBadge(item, compact: true),
                     ],
                   ),
                 ),

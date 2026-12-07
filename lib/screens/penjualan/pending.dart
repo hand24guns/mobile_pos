@@ -348,10 +348,13 @@ extension PenjualanPendingX on _PenjualanScreenState {
       // Reload grid image jika salestipe berubah
       _loadImageProducts();
 
-      // Simpan ID pending order yang sedang aktif agar bisa di-update (bukan insert baru)
-      // Bersihkan voucher dari keranjang sebelumnya agar tidak terbawa ke order pending
+      // Bersihkan voucher, ongkir, & redeem poin dari keranjang sebelumnya
+      // agar tidak terbawa ke order pending
+      ref.read(penjualanProvider.notifier).setReturSource('');
+      ref.read(penjualanProvider.notifier).setRedeemPoints(0);
       _setState(() {
         _activeVoucher = '';
+        _ongkir = 0;
         _activePendingOrderID = salesOrderID;
         _activePendingLabel = res['order_nama'] as String? ?? '';
       });
@@ -362,6 +365,27 @@ extension PenjualanPendingX on _PenjualanScreenState {
       // _refreshFromApi() yang lama menyebabkan hpj di-overwrite dengan harga
       // default dari dim_produk, mengabaikan harga salestipe (ShopeeFood, GrabFood, dll).
       await _loadItemsFromTemp(restoredNumber);
+
+      // Sinkronkan status loyalty member (saldo aktif, estimasi earn, batas redeem)
+      // tanpa menimpa harga salestipe di temp_invoice.
+      final latestState = ref.read(penjualanProvider);
+      if (latestState.loyaltyActive && latestState.memberID != null) {
+        final loyaltyRes = await CartService.getMemberLoyaltyStatus(
+          number: restoredNumber,
+          storeId: latestState.storeID,
+          organisasiId: latestState.organisasiID,
+          memberId: latestState.memberID!,
+          voucher: '',
+          returSource: '',
+          redeemPoints: 0,
+          deviceToken: _deviceToken,
+        );
+        if (loyaltyRes['success'] == true && loyaltyRes['loyalty'] is Map) {
+          ref.read(penjualanProvider.notifier).updateLoyaltyStatus(
+                Map<String, dynamic>.from(loyaltyRes['loyalty'] as Map),
+              );
+        }
+      }
 
       // Fokus ke SKU setelah retrieve agar scanner langsung bisa scan item berikutnya
       _focusSku();

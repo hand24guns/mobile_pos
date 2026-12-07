@@ -249,6 +249,7 @@ class ShiftService {
         payload['has_shift'] == 1 ||
         payload['has_shift'] == '1';
 
+    final rawZonaId = int.tryParse(payload['dim_zona_id']?.toString() ?? '');
     return {
       'has_shift': hasShift,
       'shift_id': int.tryParse(payload['shift_id']?.toString() ?? '') ?? 0,
@@ -260,6 +261,9 @@ class ShiftService {
       'is_fnb': payload['is_fnb'] == 1 ||
           payload['is_fnb'] == true ||
           payload['is_fnb'] == '1',
+      'dim_zona_id': (rawZonaId != null && rawZonaId > 0) ? rawZonaId : null,
+      'zona_kode': (payload['zona_kode'] ?? '').toString().trim(),
+      'zona_nama': (payload['zona_nama'] ?? '').toString().trim(),
     };
   }
 

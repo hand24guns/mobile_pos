@@ -18,6 +18,7 @@ import '../services/pos_data_service.dart';
 class AddMemberSheet extends StatefulWidget {
   final String token;
   final int organisasiID;
+  final int storeID;
 
   /// Dipanggil setelah member berhasil disimpan.
   /// [memberID]  — dim_bp_id baru
@@ -31,6 +32,7 @@ class AddMemberSheet extends StatefulWidget {
     super.key,
     required this.token,
     required this.organisasiID,
+    this.storeID = 0,
     required this.onSuccess,
   });
 
@@ -103,6 +105,7 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
         ig: ig,
         tglLahir: tgl,
         organisasiId: widget.organisasiID,
+        storeId: widget.storeID,
       );
 
       if (insertRes['success'] == true) {

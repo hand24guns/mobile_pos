@@ -30,6 +30,7 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
   bool _hasLoadedOnce = false;
   List<dynamic> _rows = [];
   Map<String, dynamic> _summary = {};
+  Map<String, dynamic>? _zonaInfo;
   String? _error;
 
   final TextEditingController _searchCtrl = TextEditingController();
@@ -109,6 +110,7 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
         setState(() {
           _rows = res.items;
           _summary = res.summary;
+          _zonaInfo = res.zona;
           _hasLoadedOnce = true;
         });
       } else {
@@ -306,6 +308,57 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
     );
   }
 
+  Widget _buildZonaReferenceBadge({bool compact = false}) {
+    final z = _zonaInfo;
+    if (z == null) return const SizedBox.shrink();
+    final nama = (z['zona_nama'] ?? '').toString().trim();
+    if (nama.isEmpty) return const SizedBox.shrink();
+    final kode = (z['zona_kode'] ?? '').toString().trim();
+    final isSingle = z['is_single_store'] == true || z['is_single_store'] == 1;
+    final isFallback = z['is_fallback'] == true || z['is_fallback'] == 1;
+    final labelZona = kode.isNotEmpty ? '[$kode] $nama' : nama;
+    final text = isSingle
+        ? 'Harga Jual: $labelZona${isFallback ? ' (Default)' : ''}'
+        : 'Harga Jual: Zona Default $labelZona';
+
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 10,
+        vertical: compact ? 4 : 5,
+      ),
+      decoration: BoxDecoration(
+        color: isSingle ? Colors.blue.shade50 : Colors.grey.shade100,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: isSingle ? Colors.blue.shade200 : Colors.grey.shade300,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.location_on_outlined,
+            size: compact ? 13 : 14,
+            color: isSingle ? Colors.blue.shade700 : Colors.grey.shade700,
+          ),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 11 : 11.5,
+                fontWeight: FontWeight.w600,
+                color: isSingle ? Colors.blue.shade800 : Colors.grey.shade700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ── Portrait header: 4 baris ─────────────────────────────────
   // Row 1: Store (dropdown bila akses banyak store)
   // Row 2: Total Item (SKU) + Total Qty berdampingan
@@ -371,6 +424,14 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
               value: _formatCurrency(totalNominal),
               fullWidth: true,
             ),
+            if (_zonaInfo != null &&
+                (_zonaInfo!['zona_nama'] ?? '').toString().trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: _buildZonaReferenceBadge(),
+              ),
+            ],
             const SizedBox(height: 10),
             // Row 4: Search box
             _buildSearchField(),

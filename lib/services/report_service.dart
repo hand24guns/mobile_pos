@@ -19,12 +19,14 @@ class OnhandReportResult {
   final String? message;
   final List<Map<String, dynamic>> items;
   final Map<String, dynamic> summary;
+  final Map<String, dynamic>? zona;
 
   const OnhandReportResult({
     this.success = false,
     this.message,
     this.items = const [],
     this.summary = const {},
+    this.zona,
   });
 }
 
@@ -119,10 +121,15 @@ class ReportService {
           ? Map<String, dynamic>.from(payload['summary'])
           : <String, dynamic>{};
 
+      final zona = (payload['zona'] is Map)
+          ? Map<String, dynamic>.from(payload['zona'] as Map)
+          : null;
+
       return OnhandReportResult(
         success: true,
         items: items,
         summary: summary,
+        zona: zona,
       );
     }
 

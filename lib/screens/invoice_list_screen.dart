@@ -521,6 +521,24 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       final fetchResult = results[0] as Map<String, dynamic>;
       final items = fetchResult['items'] as List<Map<String, dynamic>>;
       final keteranganTrx = fetchResult['keterangan'] as String;
+      final detailOngkir = (fetchResult['ongkir'] as num?)?.toDouble() ??
+          (invoice['ongkir'] as num?)?.toDouble() ??
+          0;
+      final loyaltySummary =
+          fetchResult['loyalty_summary'] as Map<String, dynamic>?;
+      final showLoyalty = loyaltySummary != null &&
+          (loyaltySummary['show_loyalty'] == true ||
+              loyaltySummary['show_loyalty'] == 1);
+      final pointRedeemed =
+          (loyaltySummary?['point_redeemed'] as num?)?.toInt() ?? 0;
+      final pointDiscount =
+          (loyaltySummary?['point_discount'] as num?)?.toDouble() ?? 0;
+      final pointEarned =
+          (loyaltySummary?['point_earned'] as num?)?.toInt() ?? 0;
+      final activePoints =
+          (loyaltySummary?['active_points'] as num?)?.toInt() ?? 0;
+      final loyaltyStatusNote =
+          (loyaltySummary?['status_note'] ?? '').toString().trim();
 
       // Print dari invoice list SELALU reprint — pastikan ribbon muncul.
       // trackPrint sudah increment di server; kalau first print POS tidak
@@ -564,7 +582,7 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           // total dari server sudah termasuk ongkir; baris Ongkir di struk
           // hanya tampil bila > 0
           total: (invoice['total'] as num).toDouble(),
-          ongkir: (invoice['ongkir'] as num?)?.toDouble() ?? 0,
+          ongkir: detailOngkir,
           dpp: 0,
           pajak: 0,
           caraBayar: invoice['cara_bayar'] ?? '',
@@ -577,6 +595,13 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           copyCount: copyCount,
           salesTipe: invoice['sales_tipe'] ?? '',
           jamTransaksi: jamTransaksi.isNotEmpty ? jamTransaksi : null,
+          showLoyalty: showLoyalty,
+          pointRedeemed: pointRedeemed,
+          pointDiscount: pointDiscount,
+          pointEarned: pointEarned,
+          activePoints: activePoints,
+          loyaltyStatusNote:
+              loyaltyStatusNote.isNotEmpty ? loyaltyStatusNote : null,
         );
       }
 
@@ -671,6 +696,11 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     // Alasan yang memunculkan checkbox "Box terpakai"
     const boxReasons = ['Cancel Order', 'Lainnya'];
 
+    final int invPointEarned = (invoice['point_earned'] as num?)?.toInt() ?? 0;
+    final int invPointRedeemed =
+        (invoice['point_redeemed'] as num?)?.toInt() ?? 0;
+    final bool hasLoyaltyMutation = invPointEarned > 0 || invPointRedeemed > 0;
+
     final Map<String, dynamic>? result = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -695,6 +725,41 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                   'Invoice: ${invoice['kode']}',
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
+                if (hasLoyaltyMutation) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.deepPurple.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.deepPurple.shade200),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.stars_rounded,
+                          size: 16,
+                          color: Colors.deepPurple.shade700,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Transaksi ini memiliki mutasi Loyalty Point '
+                            '(${[
+                              if (invPointEarned > 0) '+${CurrencyFormat.format(invPointEarned)} pt',
+                              if (invPointRedeemed > 0) '-${CurrencyFormat.format(invPointRedeemed)} pt',
+                            ].join(', ')}). Poin member akan otomatis disesuaikan saat permintaan void disetujui admin.',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.deepPurple.shade900,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 const Text(
                   'Pilih alasan void:',
@@ -1788,6 +1853,8 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     // Invoice yang sedang menunggu approval void — tetap dihitung sebagai
     // transaksi valid, hanya tombol void diganti badge keterangan.
     final isPendingVoid = (inv['status'] ?? '').toString() == 'REQ VO';
+    final pointEarned = (inv['point_earned'] as num?)?.toInt() ?? 0;
+    final pointRedeemed = (inv['point_redeemed'] as num?)?.toInt() ?? 0;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -1879,6 +1946,56 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                     child: Text('Kasir: ${inv['kasir']}',
                         style: TextStyle(
                             fontSize: 11, color: Colors.grey.shade500)),
+                  ),
+                if (pointEarned > 0 || pointRedeemed > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      children: [
+                        if (pointRedeemed > 0)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.red.shade200),
+                            ),
+                            child: Text(
+                              '-${CurrencyFormat.format(pointRedeemed)} pt',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.red.shade700,
+                              ),
+                            ),
+                          ),
+                        if (pointEarned > 0)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green.shade50,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.green.shade200),
+                            ),
+                            child: Text(
+                              '+${CurrencyFormat.format(pointEarned)} pt',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.green.shade700,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
               ],
             ),
