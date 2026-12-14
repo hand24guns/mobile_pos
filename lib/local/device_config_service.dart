@@ -357,6 +357,50 @@ class DeviceConfigService {
     }
   }
 
+  /// Ambil semua konfigurasi device tersimpan untuk [baseUrl] aktif.
+  static Future<List<LocalDeviceConfig>> getAllCachedConfigs({
+    String? baseUrl,
+    Database? dbOverride,
+  }) async {
+    try {
+      final db = dbOverride ?? await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return [];
+      final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+      final rows = await db.query(
+        'local_device_config',
+        where: "(base_url = '' OR base_url = ?)",
+        whereArgs: [scopedUrl],
+        orderBy: 'last_registered_at DESC',
+      );
+      return rows.map(LocalDeviceConfig.fromRow).toList();
+    } catch (e) {
+      debugPrint('[DeviceConfigService] getAllCachedConfigs error: $e');
+      return [];
+    }
+  }
+
+  /// Ambil 1 konfigurasi device aktif terbaru (memprioritaskan outlet milik user
+  /// di [preferredStoreIds]) — dipakai untuk menampilkan chip `Dev A` di HomeScreen.
+  static Future<LocalDeviceConfig?> getPrimaryCachedConfig({
+    List<int>? preferredStoreIds,
+    String? baseUrl,
+    Database? dbOverride,
+  }) async {
+    final configs = await getAllCachedConfigs(
+      baseUrl: baseUrl,
+      dbOverride: dbOverride,
+    );
+    if (configs.isEmpty) return null;
+    final active = configs.where((c) => c.isActive && c.deviceCode.isNotEmpty);
+    if (preferredStoreIds != null && preferredStoreIds.isNotEmpty) {
+      final allowed = preferredStoreIds.toSet();
+      for (final c in active) {
+        if (allowed.contains(c.storeId)) return c;
+      }
+    }
+    return active.isNotEmpty ? active.first : configs.first;
+  }
+
   static Future<DeviceRegistrationResult> _persistServerDeviceResponse({
     required Map<String, dynamic> data,
     required String scopedUrl,

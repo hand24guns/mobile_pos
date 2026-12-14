@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -37,33 +38,39 @@ class ApiService {
     _initialized = true;
   }
 
+  /// Normalisasi calon URL server tanpa mengubah state aktif — dipakai
+  /// untuk mengecek apakah URL benar-benar berubah sebelum `setBaseUrl`.
+  static String normalizeBaseUrl(String? url) {
+    if (url == null || url.trim().isEmpty) {
+      return defaultBaseUrl;
+    }
+    var cleaned = url.trim();
+    while (cleaned.endsWith('/')) {
+      cleaned = cleaned.substring(0, cleaned.length - 1);
+    }
+    if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+      cleaned = 'https://$cleaned';
+    }
+    return cleaned;
+  }
+
   /// Simpan custom base URL. Kirim null / string kosong untuk reset
   /// kembali ke [defaultBaseUrl].
   ///
   /// Kalau URL yang aktif benar-benar berubah (pindah server), session
   /// lama otomatis di-clear (`SessionService.clearSession()`) karena
   /// token dari server sebelumnya tidak akan valid di server baru.
-  /// device_token TIDAK ikut terhapus (lihat SessionService).
+  /// `device_token` dan SQLite outbox lokal TIDAK ikut terhapus sehingga
+  /// antrean sync tetap aman saat kembali ke server sebelumnya.
   static Future<void> setBaseUrl(String? url) async {
     final prefs = await SharedPreferences.getInstance();
     final oldUrl = _baseUrl;
 
-    String newUrl;
+    final newUrl = normalizeBaseUrl(url);
     if (url == null || url.trim().isEmpty) {
       await prefs.remove(_prefsKey);
-      newUrl = defaultBaseUrl;
     } else {
-      var cleaned = url.trim();
-      // Buang trailing slash biar konsisten sama format defaultBaseUrl.
-      while (cleaned.endsWith('/')) {
-        cleaned = cleaned.substring(0, cleaned.length - 1);
-      }
-      // Kalau user lupa isi skema, asumsikan https.
-      if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
-        cleaned = 'https://$cleaned';
-      }
-      await prefs.setString(_prefsKey, cleaned);
-      newUrl = cleaned;
+      await prefs.setString(_prefsKey, newUrl);
     }
 
     _baseUrl = newUrl;
@@ -82,9 +89,38 @@ class ApiService {
     return '$origin/dist/img/produk/';
   }
 
+  /// Deteksi respons token expired/invalid baik dari HTTP 401 maupun
+  /// body JSON PHP middleware (`error_code: 'TOKEN_EXPIRED'` / `'TOKEN_INVALID'`).
+  static bool isTokenExpiredResponse(dynamic rawData, {int? statusCode}) {
+    if (statusCode == 401) return true;
+    Map<String, dynamic>? map;
+    if (rawData is Map<String, dynamic>) {
+      map = rawData;
+    } else if (rawData is Map) {
+      map = Map<String, dynamic>.from(rawData);
+    } else if (rawData is String && rawData.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawData);
+        if (decoded is Map<String, dynamic>) {
+          map = decoded;
+        } else if (decoded is Map) {
+          map = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+    if (map == null || map['success'] == true) return false;
+    final code = (map['error_code'] ?? '').toString().trim().toUpperCase();
+    return code == 'TOKEN_EXPIRED' || code == 'TOKEN_INVALID';
+  }
+
   /// Instance Dio terkonfigurasi dengan BaseOptions, Auth Interceptor,
   /// 401 Unauthorized Interceptor, dan Debug Logger.
-  static Dio getDio({String? token}) {
+  ///
+  /// Set [suppressAutoLogout] = `true` untuk background worker (`SyncEngine`)
+  /// agar token expired tidak memaksa logout / menendang kasir keluar layar POS
+  /// dan tidak menyentuh SQLite lokal — worker cukup pause & tampilkan banner
+  /// re-login halus.
+  static Dio getDio({String? token, bool suppressAutoLogout = false}) {
     final headers = <String, dynamic>{
       'Accept': 'application/json',
     };
@@ -122,9 +158,12 @@ class ApiService {
             final path = error.requestOptions.path;
             final isLoginEndpoint =
                 path.contains('/auth/login') || path.contains('auth.php');
+            final shouldSuppress = suppressAutoLogout ||
+                error.requestOptions.extra['suppress_auto_logout'] == true;
 
-            // Hanya auto-logout bila 401 bukan dari endpoint login
-            if (!isLoginEndpoint) {
+            // Hanya auto-logout bila 401 bukan dari endpoint login dan bukan
+            // dari background SyncEngine.
+            if (!isLoginEndpoint && !shouldSuppress) {
               await SessionService.clearSession();
               if (navigatorKey.currentState != null) {
                 navigatorKey.currentState!.pushAndRemoveUntil(

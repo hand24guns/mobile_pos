@@ -116,9 +116,16 @@ class OrderService {
   // ============================================================
   // TRACK PRINT — Tambah counter cetak invoice
   // RPC: POST /penjualan.php (action: trackPrint)
+  // Parameter opsional [userId] & [printedAt] dipakai oleh SyncEngine
+  // saat mem-flush `local_print_queue` (backward compatible 100%).
   // ============================================================
-  static Future<int> trackPrint(String kode) async {
-    final dio = ApiService.getDio();
+  static Future<int> trackPrint(
+    String kode, {
+    int? userId,
+    String? printedAt,
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -127,6 +134,9 @@ class OrderService {
         data: FormData.fromMap({
           'action': 'trackPrint',
           'kode': kode,
+          if (userId != null && userId > 0) 'user_id': userId.toString(),
+          if (printedAt != null && printedAt.trim().isNotEmpty)
+            'printed_at': printedAt.trim(),
         }),
       );
       responseData = response.data;
@@ -247,6 +257,96 @@ class OrderService {
   }
 
   // ============================================================
+  // SYNC OFFLINE INVOICE — tunggal (dipakai Jalur B strict_mode=1)
+  // RPC: POST /penjualan.php (action: syncOfflineInvoice)
+  //
+  // Menggunakan `suppressAutoLogout: true` agar token expired saat
+  // transaksi offline-first tidak langsung menendang kasir / wipe SQLite.
+  // ============================================================
+  static Future<Map<String, dynamic>> syncOfflineInvoice(
+    Map<String, dynamic> payload, {
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio(suppressAutoLogout: true);
+
+    try {
+      final res = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'syncOfflineInvoice',
+          'payload': jsonEncode(payload),
+        }),
+        options: Options(
+          sendTimeout: const Duration(seconds: 20),
+          receiveTimeout: const Duration(seconds: 25),
+          extra: const {'suppress_auto_logout': true},
+        ),
+      );
+
+      final parsed = _parseResponse(res.data);
+      if (ApiService.isTokenExpiredResponse(
+        parsed.isNotEmpty ? parsed : res.data,
+        statusCode: res.statusCode,
+      )) {
+        return {
+          'success': false,
+          'auth_expired': true,
+          'status': 'auth_expired',
+          'message': parsed['message']?.toString() ??
+              'Sesi login berakhir, silakan login ulang.',
+        };
+      }
+      if (parsed.isEmpty) {
+        return {
+          'success': false,
+          'network_error': true,
+          'status': 'failed_retryable',
+          'message': 'Respons server tidak valid saat sinkronisasi transaksi.',
+        };
+      }
+      return parsed;
+    } on DioException catch (e) {
+      final status = e.response?.statusCode;
+      final errParsed = _parseResponse(e.response?.data);
+      if (ApiService.isTokenExpiredResponse(
+        errParsed.isNotEmpty ? errParsed : e.response?.data,
+        statusCode: status,
+      )) {
+        return {
+          'success': false,
+          'auth_expired': true,
+          'status': 'auth_expired',
+          'message': errParsed['message']?.toString() ??
+              'Sesi login berakhir, silakan login ulang.',
+        };
+      }
+      final isNetwork = e.type == DioExceptionType.connectionTimeout ||
+          e.type == DioExceptionType.sendTimeout ||
+          e.type == DioExceptionType.receiveTimeout ||
+          e.type == DioExceptionType.connectionError ||
+          status == null ||
+          status >= 500;
+      return {
+        'success': false,
+        'network_error': isNetwork,
+        'status': 'failed_retryable',
+        'message': errParsed['message']?.toString().isNotEmpty == true
+            ? errParsed['message'].toString()
+            : (isNetwork
+                ? 'Koneksi ke server bermasalah atau timeout.'
+                : 'Gagal menghubungi server: ${e.message ?? e}'),
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'network_error': true,
+        'status': 'failed_retryable',
+        'message': 'Gagal memproses sinkronisasi transaksi: $e',
+      };
+    }
+  }
+
+  // ============================================================
   // SEND RECEIPT WHATSAPP
   // RPC: POST /penjualan.php (action: kirimWA)
   // ============================================================
@@ -315,8 +415,9 @@ class OrderService {
     required String email,
     int memberId = 0,
     String nama = '',
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -338,13 +439,24 @@ class OrderService {
       );
       responseData = res.data;
     } on DioException catch (e) {
+      final status = e.response?.statusCode;
+      final isNetwork = e.type == DioExceptionType.receiveTimeout ||
+          e.type == DioExceptionType.connectionTimeout ||
+          e.type == DioExceptionType.sendTimeout ||
+          e.type == DioExceptionType.connectionError ||
+          status == null ||
+          status >= 500;
       final msg = e.type == DioExceptionType.receiveTimeout ||
               e.type == DioExceptionType.connectionTimeout
           ? 'Koneksi ke server timeout saat mengirim email'
           : 'Gagal terhubung ke server: ${e.message ?? e}';
-      return {'success': false, 'message': msg};
+      return {'success': false, 'network_error': isNetwork, 'message': msg};
     } catch (e) {
-      return {'success': false, 'message': 'Gagal mengirim email: $e'};
+      return {
+        'success': false,
+        'network_error': true,
+        'message': 'Gagal mengirim email: $e',
+      };
     }
 
     final data = _parseResponse(responseData);

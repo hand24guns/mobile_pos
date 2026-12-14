@@ -13,7 +13,7 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   static const String dbFileName = 'mobile_pos_offline.db';
-  static const int schemaVersion = 1;
+  static const int schemaVersion = 2;
 
   Database? _db;
   Future<Database?>? _initFuture;
@@ -54,10 +54,12 @@ class LocalDatabase {
         version: schemaVersion,
         onConfigure: configureDatabase,
         onCreate: (Database db, int version) async {
-          await createSchemaV1(db);
+          await createAllSchemas(db);
         },
         onUpgrade: (Database db, int oldVersion, int newVersion) async {
-          // Schema v1 — migrasi versi mendatang ditambahkan secara additive di sini.
+          if (oldVersion < 2) {
+            await createSchemaV2(db);
+          }
         },
       );
 
@@ -92,6 +94,11 @@ class LocalDatabase {
       await db.rawQuery('PRAGMA synchronous = NORMAL');
     } catch (e) {
       debugPrint('[LocalDatabase] PRAGMA synchronous=NORMAL skipped: $e');
+    }
+    try {
+      await db.rawQuery('PRAGMA busy_timeout = 5000');
+    } catch (e) {
+      debugPrint('[LocalDatabase] PRAGMA busy_timeout=5000 skipped: $e');
     }
   }
 
@@ -581,6 +588,76 @@ class LocalDatabase {
     );
     batch.execute(
       'CREATE INDEX IF NOT EXISTS idx_local_print_queue_inv ON local_print_queue (local_invoice_id)',
+    );
+
+    await batch.commit(noResult: true);
+  }
+
+  /// Membuat seluruh tabel schema v1 + v2 sekaligus (untuk instalasi baru & test).
+  static Future<void> createAllSchemas(Database db) async {
+    await createSchemaV1(db);
+    await createSchemaV2(db);
+  }
+
+  /// Migrasi additive schema v2 (Phase 5b — Pending Order Lokal per Device).
+  static Future<void> createSchemaV2(Database db) async {
+    final batch = db.batch();
+
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS local_pending_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        base_url TEXT NOT NULL DEFAULT '',
+        store_id INTEGER NOT NULL,
+        organisasi_id INTEGER NOT NULL DEFAULT 0,
+        user_id INTEGER NOT NULL DEFAULT 0,
+        kode TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        sales_tipe_id INTEGER NOT NULL DEFAULT 0,
+        sales_tipe_nama TEXT NOT NULL DEFAULT '',
+        member_id INTEGER,
+        member_nama TEXT NOT NULL DEFAULT '',
+        member_telp TEXT NOT NULL DEFAULT '',
+        member_email TEXT NOT NULL DEFAULT '',
+        member_diskon_grupbp REAL NOT NULL DEFAULT 0,
+        member_active_point INTEGER NOT NULL DEFAULT 0,
+        ongkir REAL NOT NULL DEFAULT 0,
+        keterangan TEXT NOT NULL DEFAULT '',
+        gross REAL NOT NULL DEFAULT 0,
+        diskon REAL NOT NULL DEFAULT 0,
+        total REAL NOT NULL DEFAULT 0,
+        device_created_at TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_local_pending_orders_store ON local_pending_orders (store_id, updated_at DESC)',
+    );
+
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS local_pending_order_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        local_pending_order_id INTEGER NOT NULL,
+        dim_produk_id INTEGER NOT NULL,
+        kode TEXT NOT NULL,
+        nama TEXT NOT NULL,
+        qty INTEGER NOT NULL DEFAULT 1,
+        base_hpj REAL NOT NULL DEFAULT 0,
+        package_addon_harga REAL NOT NULL DEFAULT 0,
+        hpj REAL NOT NULL DEFAULT 0,
+        packages_notes TEXT,
+        keterangan TEXT,
+        diskon_persen REAL NOT NULL DEFAULT 0,
+        diskon_nominal REAL NOT NULL DEFAULT 0,
+        subtotal REAL NOT NULL DEFAULT 0,
+        is_free INTEGER NOT NULL DEFAULT 0,
+        free_reason TEXT,
+        is_gift_eligible INTEGER NOT NULL DEFAULT 0,
+        diskon_source TEXT NOT NULL DEFAULT 'normal'
+      )
+    ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_local_pending_items_order ON local_pending_order_items (local_pending_order_id)',
     );
 
     await batch.commit(noResult: true);

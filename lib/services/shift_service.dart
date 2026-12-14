@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import '../local/local_sync_monitor_repository.dart';
 import 'api_service.dart';
 
 /// Status shift di divisi
@@ -140,6 +142,7 @@ class ShiftService {
     required int shiftID,
     required int storeID,
     required int organisasiID,
+    String? deviceToken,
   }) async {
     final dio = ApiService.getDio(token: token);
     dynamic responseData;
@@ -152,6 +155,8 @@ class ShiftService {
           'shift_id': shiftID,
           'store_id': storeID,
           'organisasi_id': organisasiID,
+          if (deviceToken != null && deviceToken.trim().isNotEmpty)
+            'device_token': deviceToken.trim(),
         }),
       );
       responseData = res.data;
@@ -164,11 +169,19 @@ class ShiftService {
       final payload = (data['data'] is Map<String, dynamic>)
           ? data['data'] as Map<String, dynamic>
           : data;
+      final rawOtherDevices = payload['other_devices'] ?? data['other_devices'];
+      final otherDevices = (rawOtherDevices is List)
+          ? rawOtherDevices
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
       return {
         'open_shift': payload['open_shift'] ?? '',
         'modal_kasir': (payload['modal_kasir'] as num?)?.toDouble() ?? 0,
         'jumlah_invoice': payload['jumlah_invoice'] ?? 0,
         'total_sales': (payload['total_sales'] as num?)?.toDouble() ?? 0,
+        'other_devices': otherDevices,
       };
     }
     return {};
@@ -177,6 +190,8 @@ class ShiftService {
   // ============================================================
   // TUTUP SHIFT
   // RPC: POST /penjualan.php (action: tutupShift)
+  // Guard keras: menolak tutup shift bila masih ada invoice lokal
+  // outlet tsb yang belum tersinkronisasi ke server.
   // ============================================================
   static Future<bool> tutupShift({
     String? token,
@@ -185,8 +200,21 @@ class ShiftService {
     required int organisasiID,
     required double totalSales,
     required int jumlahInvoice,
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio(token: token);
+    // Hard guard level service: pastikan 0 invoice lokal belum sync
+    final unsynced = await LocalSyncMonitorRepository.getUnsyncedSummary(
+      storeId: storeID,
+    );
+    if (unsynced.hasUnsyncedInvoices) {
+      debugPrint(
+        '[ShiftService.tutupShift] Blocked: ${unsynced.unsyncedInvoices} '
+        'invoice lokal pada store $storeID belum tersinkronisasi.',
+      );
+      return false;
+    }
+
+    final dio = dioOverride ?? ApiService.getDio(token: token);
     dynamic responseData;
 
     try {
@@ -227,8 +255,12 @@ class ShiftService {
         }),
       );
       responseData = res.data;
-    } catch (_) {
-      return {'has_shift': false};
+    } catch (e) {
+      return {
+        'has_shift': false,
+        'network_error': true,
+        'message': e.toString(),
+      };
     }
 
     Map<String, dynamic> data = {};

@@ -800,6 +800,54 @@ class CartService {
     });
   }
 
+  // ============================================================
+  // VALIDATE VOUCHER OFFLINE (stateless tanpa temp_invoice)
+  // Dipakai khusus mode Offline-First saat perangkat online untuk
+  // mengambil metadata voucher bagi kalkulasi 2-pass lokal.
+  // RPC: POST /penjualan.php (action: validateVoucherOffline)
+  // ============================================================
+  static Future<Map<String, dynamic>> validateVoucherOffline({
+    required String code,
+    required int storeId,
+    required int organisasiId,
+    required double paidGross,
+    required bool hasPaidItems,
+  }) async {
+    final dio = ApiService.getDio();
+    dynamic responseData;
+
+    try {
+      final res = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'validateVoucherOffline',
+          'code': code,
+          'store_id': storeId,
+          'organisasi_id': organisasiId,
+          'paid_gross': paidGross,
+          'has_paid_items': hasPaidItems ? 1 : 0,
+        }),
+      );
+      responseData = res.data;
+    } catch (_) {
+      return {
+        'success': false,
+        'valid': false,
+        'message': 'Gagal terhubung ke server untuk validasi voucher',
+      };
+    }
+
+    final parsed = _parseData(responseData);
+    if (parsed.isEmpty) {
+      return {
+        'success': false,
+        'valid': false,
+        'message': 'Respons validasi voucher tidak valid',
+      };
+    }
+    return parsed;
+  }
+
   static Map<String, dynamic> _parseData(dynamic rawData) {
     if (rawData is Map<String, dynamic>) {
       return rawData;

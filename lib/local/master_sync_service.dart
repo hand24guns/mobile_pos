@@ -810,6 +810,63 @@ class MasterSyncService {
     }
   }
 
+  /// Ambil daftar channel aktif dari SQLite (`local_channels`) untuk [storeId].
+  /// Format output identik dengan `PosDataService.getChannels`.
+  static Future<List<Map<String, dynamic>>> getLocalChannels(
+    int storeId, {
+    Database? dbOverride,
+  }) async {
+    try {
+      final db = dbOverride ?? await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return [];
+      final rows = await db.query(
+        'local_channels',
+        where: 'store_id = ?',
+        whereArgs: [storeId],
+        orderBy: 'is_default DESC, nama ASC',
+      );
+      return rows
+          .map<Map<String, dynamic>>(
+            (r) => {
+              'dim_salestipe_id': (r['dim_salestipe_id'] as num?)?.toInt() ?? 0,
+              'nama': (r['nama'] ?? '').toString(),
+              'is_default': (r['is_default'] as num?)?.toInt() ?? 0,
+            },
+          )
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Ambil daftar cara bayar dari SQLite (`local_cara_bayar`) untuk [storeId].
+  /// Format output identik dengan `PosDataService.getCaraBayar`.
+  static Future<List<Map<String, dynamic>>> getLocalCaraBayar(
+    int storeId, {
+    Database? dbOverride,
+  }) async {
+    try {
+      final db = dbOverride ?? await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return [];
+      final rows = await db.query(
+        'local_cara_bayar',
+        where: 'store_id = ?',
+        whereArgs: [storeId],
+        orderBy: 'nama ASC',
+      );
+      return rows
+          .map<Map<String, dynamic>>(
+            (r) => {
+              'dim_carabayar_id': (r['dim_carabayar_id'] as num?)?.toInt() ?? 0,
+              'nama': (r['nama'] ?? '').toString(),
+            },
+          )
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
   static Future<String> _safeGetDeviceToken() async {
     try {
       return await SessionService.getDeviceToken();

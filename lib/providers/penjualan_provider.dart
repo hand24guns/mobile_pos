@@ -227,6 +227,10 @@ class PenjualanNotifier extends StateNotifier<PenjualanState> {
     );
   }
 
+  void setNumber(String number) {
+    state = state.copyWith(number: number);
+  }
+
   void setLoyaltyConfig(Map<String, dynamic>? config) {
     if (config == null || config.isEmpty) {
       state = state.copyWith(

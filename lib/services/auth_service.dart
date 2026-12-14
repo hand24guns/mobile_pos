@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'api_service.dart';
 import 'session_service.dart';
+import 'sync_engine.dart';
 
 class AuthService {
   // ============================================================
@@ -103,6 +104,10 @@ class AuthService {
           menus: menus,
           editable: editable,
         );
+
+        try {
+          SyncEngine.instance.notifyAuthRestored();
+        } catch (_) {}
       }
 
       return responseData;

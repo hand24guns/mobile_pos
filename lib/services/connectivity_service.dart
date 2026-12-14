@@ -68,6 +68,7 @@ class ConnectivityService {
 
   @visibleForTesting
   void setOnlineForTesting(bool online) {
+    _initialized = true;
     _updateStatus(online);
   }
 

@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
+import '../services/connectivity_service.dart';
 
 // ── Ukuran kertas yang didukung ────────────────────────────────
 //
@@ -193,9 +194,14 @@ class PrinterHelper {
       Uint8List imageBytes;
 
       if (await localFile.exists()) {
-        // ── Pakai file lokal (cache) ──────────────────────────
+        // ── Pakai file lokal (cache) — 0ms network, siap offline ──
         imageBytes = await localFile.readAsBytes();
       } else {
+        // Saat offline atau logoUrl kosong, langsung skip download agar print
+        // tetap instan (< 100ms) tanpa menunggu HTTP timeout.
+        if (logoUrl.trim().isEmpty || !ConnectivityService.instance.isOnline) {
+          return null;
+        }
         // ── Download dari server ──────────────────────────────
         final response = await http
             .get(Uri.parse(logoUrl))
@@ -385,14 +391,11 @@ class PrinterHelper {
     // ── RESET printer — pastikan mulai dari state bersih ────────
     bytes += generator.reset();
     // ── LOGO — sebelum nama toko ─────────────────────────────────
-    // Cek lokal dulu, download jika belum ada, skip jika gagal
-    if (logoFileName != null &&
-        logoFileName.isNotEmpty &&
-        logoUrl != null &&
-        logoUrl.isNotEmpty) {
+    // Cek lokal dulu (<appDocs>/logos/), download jika belum ada & online, skip jika gagal
+    if (logoFileName != null && logoFileName.isNotEmpty) {
       final logoImage = await _getLogoImage(
         logoFileName: logoFileName,
-        logoUrl: logoUrl,
+        logoUrl: logoUrl ?? '',
       );
       if (logoImage != null) {
         bytes += _gimage(generator, logoImage);
