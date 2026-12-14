@@ -9,6 +9,19 @@ extension PenjualanCartX on _PenjualanScreenState {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.deleteItem(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          itemId: item.id,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Hapus Item',
+        );
+        return;
+      }
+
       final delRes = await CartService.deleteItem(
         itemId: item.id,
         number: state.number,
@@ -44,6 +57,20 @@ extension PenjualanCartX on _PenjualanScreenState {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.updateQty(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          itemId: item.id,
+          qty: qty,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Ubah Qty',
+        );
+        return;
+      }
 
       final resMap = await CartService.updateQty(
         itemId: item.id,
@@ -82,6 +109,18 @@ extension PenjualanCartX on _PenjualanScreenState {
     final state = ref.read(penjualanProvider);
     final item = state.items[index];
 
+    if (_isOfflineFirstMode) {
+      await LocalCartRepository.updateItemKeterangan(
+        storeId: state.storeID,
+        itemId: item.id,
+        keterangan: keterangan,
+      );
+      _itemNotesControllers[index]?.dispose();
+      _itemNotesControllers.remove(index);
+      await _refreshLocalCart();
+      return;
+    }
+
     await CartService.updateItemNotes(
       itemId: item.id,
       number: state.number,
@@ -101,6 +140,13 @@ extension PenjualanCartX on _PenjualanScreenState {
   // MEMBER — Add Member Baru (bottom sheet)
   // ============================================================
   void _showAddMemberSheet() {
+    if (_isOfflineFirstMode && !_isOnline) {
+      _showWarningAlert(
+        'Tambah member baru membutuhkan koneksi internet.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
     final state = ref.read(penjualanProvider);
     showModalBottomSheet(
       context: context,
@@ -117,8 +163,48 @@ extension PenjualanCartX on _PenjualanScreenState {
               .read(penjualanProvider.notifier)
               .setMember(memberID, nama, memberEmail: email);
 
+          // Ekstrak no. HP dari format display "$nama - $hp" untuk cache lokal
+          final telp = display.startsWith('$nama - ')
+              ? display.substring(nama.length + 3).trim()
+              : '';
+
+          // Selalu upsert member baru ke cache SQLite bila tersedia agar
+          // langsung bisa dicari saat perangkat masuk mode offline.
+          if (LocalDatabase.instance.isAvailable) {
+            await LocalCartRepository.upsertMember(
+              organisasiId: state.organisasiID,
+              memberId: memberID,
+              nama: nama,
+              telp: telp,
+              email: email,
+              kode: telp,
+              diskonGrupBp: 0,
+              activePoint: 0,
+            );
+          }
+
           // Recalculate diskon dengan member baru
           await _runCartMutation(() async {
+            if (_isOfflineFirstMode) {
+              final latestState = ref.read(penjualanProvider);
+              final localRes = await LocalCartRepository.setMember(
+                storeId: latestState.storeID,
+                organisasiId: latestState.organisasiID,
+                salesTipeId: latestState.salesTipeID,
+                memberId: memberID,
+                memberNama: nama,
+                memberTelp: telp,
+                memberEmail: email,
+                diskonGrupBp: 0,
+                activePoint: 0,
+              );
+              await _applyLocalCartMutationResult(
+                localRes,
+                errorTitle: 'Gagal Terapkan Member',
+              );
+              return;
+            }
+
             final recalcRes = await CartService.recalculate(
               number: state.number,
               storeId: state.storeID,
@@ -146,6 +232,15 @@ extension PenjualanCartX on _PenjualanScreenState {
   // VOUCHER
   // ============================================================
   void _showVoucherDialog() {
+    final offlineRestricted = _isOfflineFirstMode && !_isOnline;
+    if (offlineRestricted && _activeVoucher.isEmpty) {
+      _showWarningAlert(
+        'Voucher membutuhkan koneksi internet.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
+
     final voucherController = TextEditingController();
     showDialog(
       context: context,
@@ -185,18 +280,22 @@ extension PenjualanCartX on _PenjualanScreenState {
               ),
             TextField(
               controller: voucherController,
-              decoration: const InputDecoration(
+              enabled: !offlineRestricted,
+              decoration: InputDecoration(
                 labelText: 'Kode Voucher',
-                border: OutlineInputBorder(),
+                helperText: offlineRestricted ? 'Butuh koneksi internet' : null,
+                border: const OutlineInputBorder(),
               ),
-              autofocus: true,
+              autofocus: !offlineRestricted,
               textInputAction: TextInputAction.done,
-              onSubmitted: (val) async {
-                final kode = val.trim();
-                if (kode.isEmpty) return;
-                Navigator.pop(context);
-                await _applyVoucher(kode);
-              },
+              onSubmitted: offlineRestricted
+                  ? null
+                  : (val) async {
+                      final kode = val.trim();
+                      if (kode.isEmpty) return;
+                      Navigator.pop(context);
+                      await _applyVoucher(kode);
+                    },
             ),
           ],
         ),
@@ -206,12 +305,14 @@ extension PenjualanCartX on _PenjualanScreenState {
             child: const Text('Batal'),
           ),
           ElevatedButton(
-            onPressed: () async {
-              final kode = voucherController.text.trim();
-              if (kode.isEmpty) return;
-              Navigator.pop(context);
-              await _applyVoucher(kode);
-            },
+            onPressed: offlineRestricted
+                ? null
+                : () async {
+                    final kode = voucherController.text.trim();
+                    if (kode.isEmpty) return;
+                    Navigator.pop(context);
+                    await _applyVoucher(kode);
+                  },
             child: const Text('Apply'),
           ),
         ],
@@ -222,6 +323,14 @@ extension PenjualanCartX on _PenjualanScreenState {
   Future<void> _applyVoucher(String kode) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode && !_isOnline) {
+        await _showWarningAlert(
+          'Voucher membutuhkan koneksi internet.',
+          title: 'Butuh Koneksi Internet',
+        );
+        return;
+      }
 
       if (state.items.isEmpty) {
         await _showWarningAlert(
@@ -237,6 +346,59 @@ extension PenjualanCartX on _PenjualanScreenState {
           'Voucher tidak dapat digunakan karena semua item di keranjang adalah item gratis.',
           title: 'Voucher Tidak Berlaku',
         );
+        return;
+      }
+
+      if (_isOfflineFirstMode) {
+        double paidGross = 0;
+        for (final it in state.items) {
+          if (!it.isFree && it.qty > 0) {
+            paidGross += it.gross;
+          }
+        }
+
+        final res = await CartService.validateVoucherOffline(
+          code: kode,
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          paidGross: paidGross,
+          hasPaidItems: hasPaidItem,
+        );
+
+        if (res['success'] == true &&
+            res['valid'] == true &&
+            res['voucher'] is Map) {
+          final voucherMeta = LocalVoucherMeta.fromJson(
+            Map<String, dynamic>.from(res['voucher'] as Map),
+          );
+          final applyRes = await LocalCartRepository.applyValidatedVoucher(
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            salesTipeId: state.salesTipeID,
+            voucher: voucherMeta,
+          );
+          if (applyRes.success && applyRes.voucherValid) {
+            final appliedKode = voucherMeta.kode.isNotEmpty
+                ? voucherMeta.kode
+                : kode;
+            _setState(() => _activeVoucher = appliedKode);
+            await _refreshLocalCart(snapshotOverride: applyRes.snapshot);
+            _showSuccessToast('Voucher $appliedKode berhasil diterapkan');
+          } else {
+            await _refreshLocalCart(snapshotOverride: applyRes.snapshot);
+            await _showWarningAlert(
+              applyRes.message.isNotEmpty
+                  ? applyRes.message
+                  : 'Voucher tidak memenuhi syarat minimal belanja.',
+              title: 'Voucher Tidak Berlaku',
+            );
+          }
+        } else {
+          await _showWarningAlert(
+            res['message']?.toString() ?? 'Voucher tidak valid',
+            title: 'Voucher Tidak Berlaku',
+          );
+        }
         return;
       }
 
@@ -302,6 +464,17 @@ extension PenjualanCartX on _PenjualanScreenState {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.removeVoucher(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+        );
+        _setState(() => _activeVoucher = '');
+        await _refreshLocalCart(snapshotOverride: localRes.snapshot);
+        _showInfoToast('Voucher dilepas');
+        return;
+      }
+
       await CartService.resetDiscount(
         number: state.number,
         deviceToken: _deviceToken,
@@ -327,6 +500,13 @@ extension PenjualanCartX on _PenjualanScreenState {
   // RETUR
   // ============================================================
   void _showReturDialog() {
+    if (_isOfflineFirstMode && !_isOnline) {
+      _showWarningAlert(
+        'Retur membutuhkan koneksi internet.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
     final returController = TextEditingController();
     showDialog(
       context: context,
@@ -367,6 +547,26 @@ extension PenjualanCartX on _PenjualanScreenState {
   // insert produk/ganti channel/voucher — supaya Pending/Bayar tidak
   // bisa dipencet sebelum item retur selesai masuk ke cart.
   Future<void> _prosesRetur(String returNumber) async {
+    if (_isOfflineFirstMode && !_isOnline) {
+      await _showWarningAlert(
+        'Retur membutuhkan koneksi internet.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
+
+    // Phase 5: Tolak retur secara jelas bila invoice masih pending lokal
+    if (await LocalInvoiceHistoryRepository.isInvoiceUnsyncedLocally(
+      returNumber,
+    )) {
+      await _showWarningAlert(
+        'Invoice $returNumber masih menunggu sinkronisasi ke server.\n'
+        'Selesaikan sinkronisasi di Antrean Sync terlebih dahulu sebelum melakukan retur.',
+        title: 'Invoice Belum Tersinkronisasi',
+      );
+      return;
+    }
+
     final state = ref.read(penjualanProvider);
 
     final cekRes = await CartService.checkReturn(
@@ -394,6 +594,11 @@ extension PenjualanCartX on _PenjualanScreenState {
       );
 
       if (loadRes['success'] == true) {
+        // Bersihkan sisa keranjang SQLite lokal agar tidak bentrok saat
+        // sesi transaksi beralih ke mode Retur (online-only).
+        if (LocalDatabase.instance.isAvailable) {
+          await LocalCartRepository.clearCart(state.storeID);
+        }
         final notifier = ref.read(penjualanProvider.notifier);
         notifier.setReturSource(returNumber);
         notifier.setRedeemPoints(0);
@@ -607,6 +812,21 @@ extension PenjualanCartX on _PenjualanScreenState {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.setItemFree(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          itemId: item.id,
+          isFree: isFree,
+          reason: reason,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Ubah Status Gratis',
+        );
+        return;
+      }
+
       final resMap = await CartService.setItemFree(
         itemId: item.id,
         number: state.number,
@@ -688,12 +908,18 @@ extension PenjualanCartX on _PenjualanScreenState {
 
             try {
               final state = ref.read(penjualanProvider);
-              final data = await ProductService.searchProducts(
-                term: term,
-                organisasiId: state.organisasiID,
-                salesTipeId: state.salesTipeID,
-                storeId: state.storeID,
-              );
+              final data = _isOfflineFirstMode
+                  ? await LocalCartRepository.searchProducts(
+                      storeId: state.storeID,
+                      salesTipeId: state.salesTipeID,
+                      term: term,
+                    )
+                  : await ProductService.searchProducts(
+                      term: term,
+                      organisasiId: state.organisasiID,
+                      salesTipeId: state.salesTipeID,
+                      storeId: state.storeID,
+                    );
 
               if (data.isEmpty) {
                 setSheetState(() => isSearching = false);
@@ -968,6 +1194,23 @@ extension PenjualanCartX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.insertItemNewRow(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+          qty: qty,
+          isFree: isFree,
+          reason: reason,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Tambah Item',
+        );
+        return;
+      }
 
       final res = await CartService.insertItemNewRow(
         number: state.number,

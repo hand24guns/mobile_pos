@@ -1,13 +1,19 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../local/local_checkout_repository.dart';
+import '../local/local_invoice_history_repository.dart';
+import '../local/master_sync_service.dart';
+import '../services/connectivity_service.dart';
 import '../services/session_service.dart';
 import '../services/order_service.dart';
 import '../services/store_service.dart';
 import '../services/shift_service.dart';
+import '../services/sync_engine.dart';
 import '../utils/currency_format.dart';
 import '../utils/printer_helper.dart';
 import '../widgets/send_invoice_email_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'sync_queue_screen.dart';
 
 class InvoiceListScreen extends StatefulWidget {
   // Filter awal opsional — dipakai saat masuk dari laporan lain
@@ -38,6 +44,8 @@ class InvoiceListScreen extends StatefulWidget {
 
 class _InvoiceListScreenState extends State<InvoiceListScreen> {
   int _userID = 0;
+  String _kasirNama = '';
+  List<int> _allowedOutlets = [];
   int _organisasiID = 0;
 
   // Store aktif shift — HANYA untuk filter invoice & isFnB.
@@ -45,6 +53,9 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   int _activeStoreID = 0;
   bool _isFnB = false;
   bool _isLoading = true;
+  bool _isOfflineMode = false;
+  StreamSubscription<int>? _syncedSub;
+  StreamSubscription<bool>? _connSub;
   DateTime _dateFrom = DateTime.now();
   DateTime _dateTo = DateTime.now();
   List<Map<String, dynamic>> _invoices = [];
@@ -88,9 +99,11 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       if (!matchCaraBayar || !matchChannel || !matchStore) return false;
       if (query.isEmpty) return true;
       final kode = (inv['kode'] ?? '').toString().toLowerCase();
+      final printedKode = (inv['printed_kode'] ?? '').toString().toLowerCase();
       final member = (inv['member'] ?? '').toString().toLowerCase();
       final kasir = (inv['kasir'] ?? '').toString().toLowerCase();
       return kode.contains(query) ||
+          printedKode.contains(query) ||
           member.contains(query) ||
           kasir.contains(query);
     }).toList();
@@ -142,11 +155,26 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     _searchCtrl.addListener(() {
       _onSearchChanged(_searchCtrl.text);
     });
+    _syncedSub = SyncEngine.instance.onInvoiceSynced.listen((_) {
+      if (mounted && !_isLoading) {
+        _loadInvoices();
+      }
+    });
+    _connSub = ConnectivityService.instance.onStatusChanged.listen((online) {
+      if (mounted && _isOfflineMode == online) {
+        setState(() => _isOfflineMode = !online);
+        if (online && !_isLoading) {
+          _loadInvoices();
+        }
+      }
+    });
     _loadData();
   }
 
   @override
   void dispose() {
+    _syncedSub?.cancel();
+    _connSub?.cancel();
     _searchDebounce?.cancel();
     _searchCtrl.dispose();
     super.dispose();
@@ -156,28 +184,49 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     try {
       final session = await SessionService.getSession();
       _userID = session['user_id'] ?? 0;
+      _kasirNama = (session['nama'] ?? '').toString();
+      _allowedOutlets = List<int>.from(session['outlets'] ?? []);
 
-      // 1. Ambil daftar store yang accessible
-      final stores = await StoreService.getStores(userId: _userID);
-      _storeOptions = stores;
+      final onlineNow = await ConnectivityService.instance.checkOnlineNow();
+      _isOfflineMode = !onlineNow;
+
+      // Fallback store lokal dari SQLite agar halaman tetap terbuka saat offline
+      final localStores =
+          await LocalInvoiceHistoryRepository.getLocalStoreOptions(
+        allowedStoreIds: _allowedOutlets,
+      );
+
+      List<Map<String, dynamic>> stores = [];
+      if (onlineNow) {
+        stores = await StoreService.getStores(userId: _userID);
+      }
 
       if (stores.isNotEmpty) {
-        // Default ke store pertama
+        _storeOptions = stores;
         _activeStoreID =
             int.tryParse(stores.first['id']?.toString() ?? '') ?? 0;
-
         final orgData = await StoreService.getOrganisasiId(_activeStoreID);
         _organisasiID = orgData['organisasi_id'] ?? 0;
         _isFnB = orgData['is_fnb'] == true;
+      } else if (localStores.isNotEmpty) {
+        _storeOptions = localStores;
+        _activeStoreID =
+            int.tryParse(localStores.first['id']?.toString() ?? '') ?? 0;
+        _organisasiID =
+            int.tryParse(localStores.first['organisasi_id']?.toString() ?? '') ??
+                0;
+        _isFnB = localStores.first['is_fnb'] == true;
       }
 
-      // 2. Cek shift aktif user — override activeStoreID & organisasiID
+      // 2. Cek shift aktif user jika online — override activeStoreID & organisasiID
       //    untuk keperluan FILTER INVOICE saja.
-      final shiftData = await ShiftService.cekShiftUser(userId: _userID);
-      if (shiftData['has_shift'] == true) {
-        _activeStoreID = shiftData['store_id'] ?? _activeStoreID;
-        _organisasiID = shiftData['organisasi_id'] ?? _organisasiID;
-        _isFnB = shiftData['is_fnb'] == true;
+      if (onlineNow) {
+        final shiftData = await ShiftService.cekShiftUser(userId: _userID);
+        if (shiftData['has_shift'] == true) {
+          _activeStoreID = shiftData['store_id'] ?? _activeStoreID;
+          _organisasiID = shiftData['organisasi_id'] ?? _organisasiID;
+          _isFnB = shiftData['is_fnb'] == true;
+        }
       }
 
       await _loadInvoices();
@@ -192,18 +241,36 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   Future<void> _loadInvoices() async {
     final dateFrom = _dateFrom.toIso8601String().substring(0, 10);
     final dateTo = _dateTo.toIso8601String().substring(0, 10);
+    final onlineNow = await ConnectivityService.instance.checkOnlineNow();
 
-    final invoices = await OrderService.getInvoices(
-      userId: _userID,
-      organisasiId: _organisasiID,
-      storeId: _activeStoreID,
+    final localInvoices = await LocalInvoiceHistoryRepository.getLocalInvoices(
       dateFrom: dateFrom,
       dateTo: dateTo,
+      allowedStoreIds: _allowedOutlets,
+      currentUserId: _userID,
+      currentKasirNama: _kasirNama,
+    );
+
+    List<Map<String, dynamic>> remoteInvoices = [];
+    if (onlineNow) {
+      remoteInvoices = await OrderService.getInvoices(
+        userId: _userID,
+        organisasiId: _organisasiID,
+        storeId: _activeStoreID,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+      );
+    }
+
+    final invoices = LocalInvoiceHistoryRepository.mergeHybridInvoices(
+      localInvoices: localInvoices,
+      remoteInvoices: remoteInvoices,
     );
 
     if (!mounted) return;
 
     setState(() {
+      _isOfflineMode = !onlineNow;
       _baseInvoices = invoices;
       _invoices = invoices;
       _currentPage = 0;
@@ -307,20 +374,39 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     final dateTo = _dateTo.toIso8601String().substring(0, 10);
 
     try {
-      final results = await OrderService.getInvoices(
-        userId: _userID,
-        organisasiId: _organisasiID,
-        storeId: _activeStoreID,
+      final onlineNow = await ConnectivityService.instance.checkOnlineNow();
+      final localResults =
+          await LocalInvoiceHistoryRepository.getLocalInvoices(
         dateFrom: dateFrom,
         dateTo: dateTo,
         search: q,
+        allowedStoreIds: _allowedOutlets,
+        currentUserId: _userID,
+        currentKasirNama: _kasirNama,
+      );
+      List<Map<String, dynamic>> remoteResults = [];
+      if (onlineNow) {
+        remoteResults = await OrderService.getInvoices(
+          userId: _userID,
+          organisasiId: _organisasiID,
+          storeId: _activeStoreID,
+          dateFrom: dateFrom,
+          dateTo: dateTo,
+          search: q,
+        );
+      }
+
+      final merged = LocalInvoiceHistoryRepository.mergeHybridInvoices(
+        localInvoices: localResults,
+        remoteInvoices: remoteResults,
       );
 
       if (!mounted) return;
 
       setState(() {
+        _isOfflineMode = !onlineNow;
         _isSearchingServer = false;
-        _invoices = results;
+        _invoices = merged;
         _currentPage = 0;
       });
     } catch (e) {
@@ -411,7 +497,8 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   // Untuk FnB → tampilkan bottom sheet pilih Customer/Kitchen/Keduanya
   // Untuk non-FnB → langsung print customer
   Future<void> _handlePrint(Map<String, dynamic> invoice) async {
-    if (_isFnB) {
+    final isFnbForInvoice = invoice['store_is_fnb'] == true || _isFnB;
+    if (isFnbForInvoice) {
       await _showReprintSheet(invoice);
     } else {
       await _doPrint(invoice, printCustomer: true, printKitchen: false);
@@ -510,19 +597,77 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
 
       // 2. Ambil store_id dari invoice — ini yang BENAR untuk header struk
       final invoiceStoreId = invoice['store_id'] as int? ?? _activeStoreID;
+      final localInvoiceId =
+          (invoice['local_invoice_id'] as num?)?.toInt() ?? 0;
+      final serverInvoiceId = (invoice['id'] as num?)?.toInt() ?? 0;
+      final syncStatus = (invoice['sync_status'] ?? 'synced').toString();
+      final isSynced =
+          syncStatus == 'synced' || syncStatus == 'synced_with_warning';
+      final onlineNow = await ConnectivityService.instance.checkOnlineNow();
+      final useLocalSource = localInvoiceId > 0 &&
+          (!isSynced || !onlineNow || serverInvoiceId <= 0);
 
-      // 3. Fetch items, copyCount, dan store data secara paralel
-      final results = await Future.wait([
-        _fetchItems(invoice['id'] as int),
-        _trackPrint(invoice['kode']),
-        _fetchStoreData(invoiceStoreId),
-      ]);
+      Map<String, dynamic> fetchResult;
+      int rawCount;
+      Map<String, dynamic> storeData;
 
-      final fetchResult = results[0] as Map<String, dynamic>;
+      if (useLocalSource) {
+        final localDetail =
+            await LocalInvoiceHistoryRepository.getLocalInvoiceDetail(
+          localInvoiceId,
+        );
+        if (localDetail == null) {
+          throw Exception('Detail invoice lokal tidak ditemukan.');
+        }
+        fetchResult = localDetail;
+
+        final localStoreCfg =
+            await MasterSyncService.getLocalStoreConfig(invoiceStoreId);
+        storeData = localStoreCfg ??
+            (onlineNow ? await _fetchStoreData(invoiceStoreId) : {});
+
+        // Catat log reprint lokal ke local_print_queue agar disync ke trackPrint
+        final clientTxUuid = (invoice['client_tx_uuid'] ?? '').toString();
+        final invOrgId =
+            (invoice['organisasi_id'] as num?)?.toInt() ?? _organisasiID;
+        final printType = printCustomer && printKitchen
+            ? 'both'
+            : (printKitchen ? 'kitchen' : 'customer');
+        await LocalCheckoutRepository.enqueuePrintLog(
+          localInvoiceId: localInvoiceId,
+          clientTxUuid: clientTxUuid,
+          storeId: invoiceStoreId,
+          organisasiId: invOrgId,
+          userId: _userID,
+          printType: printType,
+        );
+        SyncEngine.instance.triggerSync();
+
+        final prevLocalPrints =
+            (localDetail['local_print_count'] as num?)?.toInt() ?? 1;
+        rawCount = prevLocalPrints + 1;
+      } else {
+        // 3. Fetch items, copyCount, dan store data secara paralel (jalur cloud)
+        final results = await Future.wait([
+          _fetchItems(serverInvoiceId),
+          _trackPrint(invoice['kode']),
+          _fetchStoreData(invoiceStoreId),
+        ]);
+        fetchResult = results[0] as Map<String, dynamic>;
+        rawCount = results[1] as int;
+        storeData = results[2] as Map<String, dynamic>;
+      }
+
       final items = fetchResult['items'] as List<Map<String, dynamic>>;
-      final keteranganTrx = fetchResult['keterangan'] as String;
+      final keteranganTrx = (fetchResult['keterangan'] ?? '').toString();
       final detailOngkir = (fetchResult['ongkir'] as num?)?.toDouble() ??
           (invoice['ongkir'] as num?)?.toDouble() ??
+          0;
+      final detailDpp = (fetchResult['dpp'] as num?)?.toDouble() ??
+          (invoice['dpp'] as num?)?.toDouble() ??
+          0;
+      final detailPajak = (fetchResult['pajak'] as num?)?.toDouble() ??
+          (invoice['pajak'] as num?)?.toDouble() ??
           0;
       final loyaltySummary =
           fetchResult['loyalty_summary'] as Map<String, dynamic>?;
@@ -543,12 +688,13 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       // Print dari invoice list SELALU reprint — pastikan ribbon muncul.
       // trackPrint sudah increment di server; kalau first print POS tidak
       // track, offset +1 agar copyCount minimal 2 (ribbon selalu tampil).
-      final rawCount = results[1] as int;
       final copyCount = rawCount < 2 ? 2 : rawCount;
 
       // 4. Store data dari invoice — BUKAN dari shift user
-      final storeData = results[2] as Map<String, dynamic>;
-      final storeName = invoice['store']?.toString() ?? '';
+      final storeName =
+          (invoice['store']?.toString().isNotEmpty == true)
+              ? invoice['store'].toString()
+              : (storeData['nama']?.toString() ?? '');
       final storeAddress = storeData['alamat']?.toString() ?? '';
       final storeNpwp = storeData['npwp']?.toString() ?? '';
       final invoiceNote = storeData['invoice_note']?.toString() ?? '';
@@ -583,8 +729,8 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           // hanya tampil bila > 0
           total: (invoice['total'] as num).toDouble(),
           ongkir: detailOngkir,
-          dpp: 0,
-          pajak: 0,
+          dpp: detailDpp,
+          pajak: detailPajak,
           caraBayar: invoice['cara_bayar'] ?? '',
           nominalBayar: (invoice['bayar'] as num).toDouble(),
           kembalian: (invoice['kembalian'] as num).toDouble(),
@@ -649,32 +795,47 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     }
   }
 
-  // ── Kirim ulang invoice via email + PDF ──────────────────────
+  // ── Kirim ulang invoice via email + PDF (Smart Queue untuk invoice lokal) ──
   Future<void> _handleSendEmail(Map<String, dynamic> invoice) async {
     final kode = (invoice['kode'] ?? '').toString().trim();
     if (kode.isEmpty) return;
 
+    final localInvoiceId =
+        (invoice['local_invoice_id'] as num?)?.toInt();
+    final clientTxUuid = (invoice['client_tx_uuid'] ?? '').toString().trim();
     final invoiceStoreId =
         int.tryParse(invoice['store_id']?.toString() ?? '') ?? _activeStoreID;
+    final invoiceOrgId =
+        int.tryParse(invoice['organisasi_id']?.toString() ?? '') ??
+            _organisasiID;
     final memberId = int.tryParse(invoice['dim_bp_id']?.toString() ?? '') ?? 0;
     final memberNama = (invoice['member'] ?? '').toString().trim();
     final memberEmail = (invoice['member_email'] ?? '').toString().trim();
 
-    final sentTo = await showSendInvoiceEmailDialog(
+    final res = await showSendInvoiceEmailResultDialog(
       context: context,
       invoiceNumber: kode,
       storeId: invoiceStoreId,
-      organisasiId: _organisasiID,
+      organisasiId: invoiceOrgId,
       memberId: memberId,
       memberNama: memberNama,
       initialEmail: memberEmail,
+      localInvoiceId: (localInvoiceId != null && localInvoiceId > 0)
+          ? localInvoiceId
+          : null,
+      clientTxUuid: clientTxUuid.isNotEmpty ? clientTxUuid : null,
     );
 
-    if (sentTo != null && mounted) {
+    if (res != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Invoice $kode berhasil dikirim ke $sentTo'),
-          backgroundColor: Colors.green,
+          content: Text(
+            res.queued
+                ? 'Email masuk antrean (${res.email}) — otomatis terkirim setelah sync'
+                : 'Invoice ${res.invoiceNumber} berhasil dikirim ke ${res.email}',
+          ),
+          backgroundColor:
+              res.queued ? Colors.orange.shade800 : Colors.green,
         ),
       );
     }
@@ -1266,6 +1427,25 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                           ),
                         ),
                         IconButton(
+                          icon: const Icon(Icons.sync_rounded,
+                              color: Colors.white),
+                          tooltip: 'Antrean Sync',
+                          onPressed: () async {
+                            await Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => SyncQueueScreen(
+                                  storeId:
+                                      _activeStoreID > 0 ? _activeStoreID : null,
+                                  organisasiId:
+                                      _organisasiID > 0 ? _organisasiID : null,
+                                ),
+                              ),
+                            );
+                            if (mounted) _loadInvoices();
+                          },
+                        ),
+                        IconButton(
                           icon: const Icon(Icons.refresh, color: Colors.white),
                           tooltip: 'Refresh',
                           onPressed: _loadInvoices,
@@ -1273,6 +1453,37 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                       ],
                     ),
                   ),
+
+                  // ── Banner mode offline (Phase 5 Hybrid Invoice List) ──
+                  if (_isOfflineMode)
+                    Container(
+                      width: double.infinity,
+                      color: Colors.orange.shade50,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.wifi_off_rounded,
+                            size: 16,
+                            color: Colors.orange.shade800,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Mode Offline — menampilkan transaksi lokal di perangkat ini. Reprint tetap tersedia.',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.orange.shade900,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
 
                   // ── Konten putih ───────────────────────────────
                   Expanded(
@@ -1853,6 +2064,17 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     // Invoice yang sedang menunggu approval void — tetap dihitung sebagai
     // transaksi valid, hanya tombol void diganti badge keterangan.
     final isPendingVoid = (inv['status'] ?? '').toString() == 'REQ VO';
+    final syncStatus = (inv['sync_status'] ?? 'synced').toString();
+    final isSynced =
+        syncStatus == 'synced' || syncStatus == 'synced_with_warning';
+    final localInvoiceId = (inv['local_invoice_id'] as num?)?.toInt() ?? 0;
+    final serverInvoiceId = (inv['id'] as num?)?.toInt() ?? 0;
+    final isRenamed = inv['is_renamed'] == true;
+    final printedKode = (inv['printed_kode'] ?? '').toString();
+    final canPrintNow = !isPendingVoid && (localInvoiceId > 0 || !_isOfflineMode);
+    final canEmailNow = !isPendingVoid && (localInvoiceId > 0 || !_isOfflineMode);
+    final canVoidNow =
+        !isPendingVoid && isSynced && serverInvoiceId > 0 && !_isOfflineMode;
     final pointEarned = (inv['point_earned'] as num?)?.toInt() ?? 0;
     final pointRedeemed = (inv['point_redeemed'] as num?)?.toInt() ?? 0;
 
@@ -1860,10 +2082,20 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: isPendingVoid ? Colors.orange.withValues(alpha: 0.04) : Colors.white,
+        color: isPendingVoid
+            ? Colors.orange.withValues(alpha: 0.04)
+            : (syncStatus == 'failed_manual'
+                ? Colors.red.withValues(alpha: 0.03)
+                : Colors.white),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
-          color: isPendingVoid ? Colors.orange.shade200 : Colors.grey.shade200,
+          color: isPendingVoid
+              ? Colors.orange.shade200
+              : (syncStatus == 'failed_manual'
+                  ? Colors.red.shade200
+                  : (!isSynced
+                      ? Colors.orange.shade200
+                      : Colors.grey.shade200)),
         ),
       ),
       child: Row(
@@ -1880,17 +2112,36 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                 color: Colors.white, size: 18),
           ),
           const SizedBox(width: 14),
-          // Kode + store
+          // Kode + status sync badge + store
           Expanded(
             flex: 3,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(inv['kode'] ?? '',
-                    style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                        color: Color(0xFF1D273B))),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 3,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(inv['kode'] ?? '',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                            color: Color(0xFF1D273B))),
+                    _buildSyncStatusBadge(inv),
+                  ],
+                ),
+                if (isRenamed && printedKode.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    'Struk cetak: $printedKode',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: Colors.amber.shade900,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 2),
                 Text(inv['store'] ?? '',
                     style: TextStyle(
@@ -2010,28 +2261,34 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
             ),
           ),
           const SizedBox(width: 10),
-          // Print button — dimatikan kalau invoice sedang REQ VO
+          // Print button — dimatikan kalau invoice sedang REQ VO atau cloud-only saat offline
           _squareIconButton(
             icon: Icons.print_outlined,
             tooltip: isPendingVoid
                 ? 'Tidak bisa print — menunggu approval void'
-                : (_isFnB ? 'Print Ulang' : 'Print'),
-            enabled: !isPendingVoid,
+                : (!canPrintNow
+                    ? 'Detail invoice cloud membutuhkan koneksi internet'
+                    : ((inv['store_is_fnb'] == true || _isFnB)
+                        ? 'Print Ulang'
+                        : 'Print')),
+            enabled: canPrintNow,
             onPressed: () => _handlePrint(inv),
           ),
           const SizedBox(width: 8),
-          // Kirim Email button — dimatikan kalau invoice sedang REQ VO
+          // Kirim Email button — aktif offline untuk invoice lokal (Smart Queue)
           _squareIconButton(
             icon: Icons.email_outlined,
             tooltip: isPendingVoid
                 ? 'Tidak bisa kirim email — menunggu approval void'
-                : 'Kirim Email Invoice',
+                : (!canEmailNow
+                    ? 'Kirim email invoice cloud membutuhkan koneksi internet'
+                    : 'Kirim Email Invoice'),
             iconColor: const Color(0xFF206BC4),
-            enabled: !isPendingVoid,
+            enabled: canEmailNow,
             onPressed: () => _handleSendEmail(inv),
           ),
           const SizedBox(width: 8),
-          // Request Void — disembunyikan & diganti badge kalau sudah REQ VO
+          // Request Void — dinonaktifkan sementara untuk baris yang belum synced / offline
           if (isPendingVoid)
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -2059,13 +2316,106 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           else
             _squareIconButton(
               icon: Icons.cancel_outlined,
-              tooltip: 'Request Void',
+              tooltip: !isSynced
+                  ? 'Void dinonaktifkan sementara — invoice belum tersinkronisasi'
+                  : (_isOfflineMode
+                      ? 'Request Void membutuhkan koneksi internet'
+                      : 'Request Void'),
               iconColor: Colors.red,
+              enabled: canVoidNow,
               onPressed: () => _requestVoid(inv),
             ),
         ],
       ),
     );
+  }
+
+  Widget _buildSyncStatusBadge(Map<String, dynamic> inv) {
+    final status = (inv['sync_status'] ?? 'synced').toString();
+    final isRenamed = inv['is_renamed'] == true;
+
+    String label;
+    Color bg;
+    Color fg;
+    Color border;
+    IconData icon;
+
+    switch (status) {
+      case 'pending':
+      case 'syncing':
+      case 'failed_retryable':
+        label = 'Menunggu Sync';
+        bg = Colors.orange.shade50;
+        fg = Colors.orange.shade900;
+        border = Colors.orange.shade300;
+        icon = Icons.cloud_upload_outlined;
+        break;
+      case 'synced_with_warning':
+        label = isRenamed ? 'Warning / Renamed' : 'Warning';
+        bg = Colors.amber.shade50;
+        fg = Colors.amber.shade900;
+        border = Colors.amber.shade400;
+        icon = Icons.warning_amber_rounded;
+        break;
+      case 'failed_manual':
+        label = 'Gagal Sync';
+        bg = Colors.red.shade50;
+        fg = Colors.red.shade800;
+        border = Colors.red.shade300;
+        icon = Icons.error_outline_rounded;
+        break;
+      default:
+        label = 'Tersinkron';
+        bg = Colors.green.shade50;
+        fg = Colors.green.shade800;
+        border = Colors.green.shade200;
+        icon = Icons.cloud_done_outlined;
+        break;
+    }
+
+    final badge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: fg),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (status == 'failed_manual' || status == 'synced_with_warning') {
+      return InkWell(
+        onTap: () async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => SyncQueueScreen(
+                storeId: _activeStoreID > 0 ? _activeStoreID : null,
+                organisasiId: _organisasiID > 0 ? _organisasiID : null,
+              ),
+            ),
+          );
+          if (mounted) _loadInvoices();
+        },
+        borderRadius: BorderRadius.circular(10),
+        child: badge,
+      );
+    }
+    return badge;
   }
 
   Widget _squareIconButton({

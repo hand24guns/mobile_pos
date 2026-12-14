@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import '../local/local_sync_monitor_repository.dart';
 import '../services/auth_service.dart';
 import '../services/api_service.dart';
+import '../services/sync_engine.dart';
+import '../widgets/unsynced_guard_dialog.dart';
 import 'home_screen.dart';
 
 /// Palet warna login screen (basis: #151F2C)
@@ -140,12 +143,33 @@ class _LoginScreenState extends State<LoginScreen> {
                 TextButton(
                   onPressed: () async {
                     final oldUrl = ApiService.baseUrl;
+                    final targetUrl = ApiService.normalizeBaseUrl(null);
+                    if (targetUrl != oldUrl) {
+                      final unsynced =
+                          await LocalSyncMonitorRepository.getUnsyncedSummary(
+                        baseUrlOverride: oldUrl,
+                      );
+                      if (!dialogContext.mounted) return;
+                      if (unsynced.hasAnyUnsynced) {
+                        final proceed = await showUnsyncedOutboxWarningDialog(
+                          context: dialogContext,
+                          summary: unsynced,
+                          actionTitle: 'Ganti Server — Ada Antrean Belum Sync',
+                          confirmLabel: 'Tetap Reset Server',
+                          explanation:
+                              'Server saat ini ($oldUrl) masih memiliki transaksi lokal yang belum tersinkronisasi.',
+                          showOpenQueueButton: false,
+                        );
+                        if (!proceed || !dialogContext.mounted) return;
+                      }
+                    }
                     await ApiService.setBaseUrl(null);
-                    if (mounted) {
+                    await SyncEngine.instance.refreshCounts();
+                    if (mounted && dialogContext.mounted) {
                       Navigator.pop(dialogContext);
                       _showSnack(
                         ApiService.baseUrl != oldUrl
-                            ? 'URL server direset ke default. Sesi lama direset.'
+                            ? 'URL server direset ke default. Sesi lama direset (antrean lokal tetap aman).'
                             : 'URL server direset ke default',
                       );
                     }
@@ -156,14 +180,37 @@ class _LoginScreenState extends State<LoginScreen> {
                   onPressed: () async {
                     final oldUrl = ApiService.baseUrl;
                     final value = controller.text.trim();
+                    final targetUrl = ApiService.normalizeBaseUrl(
+                      value.isEmpty ? null : value,
+                    );
+                    if (targetUrl != oldUrl) {
+                      final unsynced =
+                          await LocalSyncMonitorRepository.getUnsyncedSummary(
+                        baseUrlOverride: oldUrl,
+                      );
+                      if (!dialogContext.mounted) return;
+                      if (unsynced.hasAnyUnsynced) {
+                        final proceed = await showUnsyncedOutboxWarningDialog(
+                          context: dialogContext,
+                          summary: unsynced,
+                          actionTitle: 'Ganti Server — Ada Antrean Belum Sync',
+                          confirmLabel: 'Tetap Ganti Server',
+                          explanation:
+                              'Server saat ini ($oldUrl) masih memiliki transaksi lokal yang belum tersinkronisasi.',
+                          showOpenQueueButton: false,
+                        );
+                        if (!proceed || !dialogContext.mounted) return;
+                      }
+                    }
                     await ApiService.setBaseUrl(
                       value.isEmpty ? null : value,
                     );
-                    if (mounted) {
+                    await SyncEngine.instance.refreshCounts();
+                    if (mounted && dialogContext.mounted) {
                       Navigator.pop(dialogContext);
                       _showSnack(
                         ApiService.baseUrl != oldUrl
-                            ? 'URL server disimpan: ${ApiService.baseUrl}. Sesi lama direset.'
+                            ? 'URL server disimpan: ${ApiService.baseUrl}. Sesi lama direset (antrean lokal tetap aman).'
                             : 'URL server disimpan: ${ApiService.baseUrl}',
                       );
                     }

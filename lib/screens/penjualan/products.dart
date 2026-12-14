@@ -11,12 +11,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
     if (sku.isEmpty) return;
     final state = ref.read(penjualanProvider);
 
-    final data = await ProductService.searchProducts(
-      term: sku,
-      organisasiId: state.organisasiID,
-      salesTipeId: state.salesTipeID,
-      storeId: state.storeID,
-    );
+    final data = _isOfflineFirstMode
+        ? await LocalCartRepository.searchProducts(
+            storeId: state.storeID,
+            salesTipeId: state.salesTipeID,
+            term: sku,
+          )
+        : await ProductService.searchProducts(
+            term: sku,
+            organisasiId: state.organisasiID,
+            salesTipeId: state.salesTipeID,
+            storeId: state.storeID,
+          );
 
     if (data.isEmpty) {
       await _showWarningAlert(
@@ -52,12 +58,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
     try {
       final state = ref.read(penjualanProvider);
-      final cekData = await ProductService.checkPackage(
-        sku: sku,
-        organisasiId: state.organisasiID,
-        salesTipeId: state.salesTipeID,
-        storeId: state.storeID,
-      );
+      final cekData = _isOfflineFirstMode
+          ? await LocalCartRepository.checkPackage(
+              storeId: state.storeID,
+              salesTipeId: state.salesTipeID,
+              sku: sku,
+            )
+          : await ProductService.checkPackage(
+              sku: sku,
+              organisasiId: state.organisasiID,
+              salesTipeId: state.salesTipeID,
+              storeId: state.storeID,
+            );
 
       final isPackage =
           cekData['is_package'] == true || cekData['is_package'] == 1;
@@ -89,10 +101,27 @@ extension PenjualanProductsX on _PenjualanScreenState {
     }
   }
 
-  /// Insert produk biasa ke temp_invoice
+  /// Insert produk biasa ke keranjang (SQLite lokal jika Offline-First,
+  /// atau `temp_invoice` server pada mode Online Eksisting).
   Future<void> _doInsertProduk(String sku) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.addItem(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Tambah Produk',
+          focusSkuOnSuccess: true,
+        );
+        _skuController.clear();
+        return;
+      }
 
       final res = await CartService.addItem(
         number: state.number,
@@ -127,7 +156,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
     });
   }
 
-  /// Insert produk package ke temp_invoice
+  /// Insert produk package ke keranjang (dual-mode lokal vs online).
   Future<void> _doInsertPackage({
     required String sku,
     required List<Map<String, dynamic>> isianDipilih,
@@ -137,6 +166,24 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.addPackage(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+          isianDipilih: isianDipilih,
+          addonDipilih: addonDipilih,
+          keterangan: keterangan,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Tambah Package',
+          focusSkuOnSuccess: true,
+        );
+        return;
+      }
 
       final res = await CartService.addPackage(
         number: state.number,
@@ -198,12 +245,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
     Map<String, dynamic> cekData = {};
     try {
-      cekData = await ProductService.checkPackage(
-        sku: item.kode,
-        organisasiId: state.organisasiID,
-        salesTipeId: state.salesTipeID,
-        storeId: state.storeID,
-      );
+      cekData = _isOfflineFirstMode
+          ? await LocalCartRepository.checkPackage(
+              storeId: state.storeID,
+              salesTipeId: state.salesTipeID,
+              sku: item.kode,
+            )
+          : await ProductService.checkPackage(
+              sku: item.kode,
+              organisasiId: state.organisasiID,
+              salesTipeId: state.salesTipeID,
+              storeId: state.storeID,
+            );
       if (cekData.isEmpty) throw Exception('Response cekPackage tidak valid');
     } catch (e) {
       debugPrint('[_editPackageItem] gagal ambil data package: $e');
@@ -259,6 +312,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
         isEditMode: true,
         onConfirm: (isianDipilih, addonDipilih, addonTotal, keterangan) {
           _doEditPackage(
+            itemId: item.id,
             sku: item.kode,
             oldPackagesNotes: item.packagesNotes!,
             isianDipilih: isianDipilih,
@@ -272,6 +326,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }
 
   Future<void> _doEditPackage({
+    int? itemId,
     required String sku,
     required String oldPackagesNotes,
     required List<Map<String, dynamic>> isianDipilih,
@@ -281,6 +336,26 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.editPackage(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          itemId: itemId,
+          sku: sku,
+          oldPackagesNotes: oldPackagesNotes,
+          salesTipeId: state.salesTipeID,
+          isianDipilih: isianDipilih,
+          addonDipilih: addonDipilih,
+          keterangan: keterangan,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Ubah Package',
+          successToast: 'Pilihan package berhasil diubah',
+        );
+        return;
+      }
 
       final res = await CartService.editPackage(
         number: state.number,
@@ -389,6 +464,161 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }
 
   // ============================================================
+  // LOCAL CART SNAPSHOT SYNC (Phase 3 — Offline-First Mode)
+  // ============================================================
+
+  /// Terapkan hasil mutasi `LocalCartRepository` ke UI & Riverpod state.
+  Future<void> _applyLocalCartMutationResult(
+    LocalCartMutationResult res, {
+    String errorTitle = 'Gagal',
+    String? successToast,
+    bool focusSkuOnSuccess = false,
+  }) async {
+    if (!res.success) {
+      await _showErrorAlert(
+        res.message.isNotEmpty ? res.message : 'Operasi keranjang lokal gagal',
+        title: errorTitle,
+      );
+      return;
+    }
+
+    final hadKemasanOverride = _kemasanOverrideActive;
+    final kemasanWasReset = res.kemasanReset && hadKemasanOverride;
+    if (res.kemasanReset) {
+      _clearKemasanState();
+    }
+
+    final prevVoucher =
+        res.removedVoucherKode.isNotEmpty ? res.removedVoucherKode : _activeVoucher;
+    String? voucherWarning;
+    if (res.voucherRemoved && prevVoucher.isNotEmpty) {
+      if (mounted) _setState(() => _activeVoucher = '');
+      voucherWarning = res.voucherReason.isNotEmpty
+          ? 'Voucher $prevVoucher otomatis dilepas: ${res.voucherReason}'
+          : 'Voucher $prevVoucher otomatis dilepas karena total belanja tidak memenuhi syarat minimal belanja.';
+    }
+
+    await _refreshLocalCart(snapshotOverride: res.snapshot);
+
+    final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
+    if (finalWarning != null) {
+      await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
+    }
+    if (kemasanWasReset) {
+      await _showKemasanResetWarning();
+    }
+    if (successToast != null && successToast.isNotEmpty) {
+      _showSuccessToast(successToast);
+    }
+    if (focusSkuOnSuccess) {
+      _focusSku();
+    }
+  }
+
+  /// Muat ulang items, summary, loyalty, dan metadata keranjang dari SQLite
+  /// lokal ke `PenjualanNotifier` & state UI layar (0ms network).
+  Future<void> _refreshLocalCart({
+    LocalCartSnapshot? snapshotOverride,
+    bool syncMetaToUi = false,
+  }) async {
+    final state = ref.read(penjualanProvider);
+    final hadRedeemBefore = state.redeemPoints;
+
+    final snap = snapshotOverride ??
+        await LocalCartRepository.getCartSnapshot(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          liveLoyaltyConfigOverride: _liveLoyaltyConfigOverride,
+        );
+
+    final notifier = ref.read(penjualanProvider.notifier);
+    if (syncMetaToUi) {
+      if (snap.meta.salesTipeId > 0 &&
+          _channels.any(
+            (c) =>
+                int.tryParse(c['dim_salestipe_id'].toString()) ==
+                snap.meta.salesTipeId,
+          )) {
+        notifier.setSalesTipe(snap.meta.salesTipeId);
+      }
+      if (snap.meta.memberId != null && snap.meta.memberId! > 0) {
+        final display = snap.meta.memberTelp.isNotEmpty
+            ? '${snap.meta.memberNama} - ${snap.meta.memberTelp}'
+            : snap.meta.memberNama;
+        _memberController.text = display;
+        notifier.setMember(
+          snap.meta.memberId,
+          snap.meta.memberNama,
+          memberEmail: snap.meta.memberEmail,
+          initialPoints: snap.meta.memberActivePoint,
+        );
+      }
+      if (snap.meta.keterangan.isNotEmpty && _keteranganController.text.isEmpty) {
+        _keteranganController.text = snap.meta.keterangan;
+      }
+    }
+
+    notifier.updateItems(snap.items);
+    if (snap.items.isEmpty) {
+      _clearKemasanState();
+    } else if (mounted) {
+      _setState(() {
+        _kemasanOverrideActive = snap.kemasanOverrideActive;
+        _kemasanSummary = snap.kemasanSummary;
+      });
+    }
+
+    if (mounted) {
+      final metaVoucher = snap.meta.voucherKode;
+      final metaOngkir = snap.meta.ongkir;
+      if (_activeVoucher != metaVoucher || _ongkir != metaOngkir) {
+        _setState(() {
+          _activeVoucher = metaVoucher;
+          _ongkir = metaOngkir;
+        });
+      }
+    }
+
+    notifier.updateSummary(
+      gross: snap.summary.gross,
+      diskon: snap.summary.diskon,
+      total: snap.summary.total,
+      dpp: snap.summary.dpp,
+      pajak: snap.summary.pajak,
+    );
+
+    final loyaltyMap = snap.loyalty.toLoyaltyMap();
+    notifier.updateLoyaltyStatus(loyaltyMap);
+
+    if (hadRedeemBefore > 0) {
+      if (!snap.loyalty.isActive ||
+          snap.loyalty.bpId <= 0 ||
+          snap.loyalty.isRetur) {
+        final blockReason = snap.loyalty.redeemBlockReason.trim();
+        _showInfoToast(
+          blockReason.isNotEmpty ? blockReason : 'Redeem point direset',
+          backgroundColor: Colors.orange.shade800,
+          duration: const Duration(seconds: 3),
+        );
+      } else if (snap.loyalty.adjusted ||
+          snap.loyalty.redeemPoints != hadRedeemBefore) {
+        final adjReason = snap.loyalty.reason.trim();
+        final blockReason = snap.loyalty.redeemBlockReason.trim();
+        final msg = adjReason.isNotEmpty
+            ? adjReason
+            : (blockReason.isNotEmpty
+                ? blockReason
+                : 'Redeem point disesuaikan karena perubahan transaksi');
+        _showInfoToast(
+          msg,
+          backgroundColor: Colors.orange.shade800,
+          duration: const Duration(seconds: 3),
+        );
+      }
+    }
+  }
+
+  // ============================================================
   // REFRESH CART & SUMMARY (termasuk evaluasi & auto-cap loyalty)
   // ============================================================
   Future<void> _refreshFromApi() async {
@@ -416,6 +646,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
     final notifier = ref.read(penjualanProvider.notifier);
     notifier.updateItems(items);
+    _onlineCartSessionLocked = items.isNotEmpty;
     // Cart kosong → override box tidak relevan lagi
     if (items.isEmpty) _clearKemasanState();
     notifier.updateSummary(
@@ -485,6 +716,19 @@ extension PenjualanProductsX on _PenjualanScreenState {
     }
     try {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localCategories = await LocalCartRepository.getImageProducts(
+          storeId: state.storeID,
+          salesTipeId: state.salesTipeID,
+        );
+        if (!mounted || reqId != _imageLoadRequestId) return;
+        _setState(() => _imageCategories = localCategories);
+        if (_isOnline) {
+          _prewarmImageCache();
+        }
+        return;
+      }
 
       final parsed = await _withRetry(
         () => ProductService.getImageProducts(

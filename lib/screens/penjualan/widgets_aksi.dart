@@ -50,6 +50,7 @@ extension PenjualanAksiX on _PenjualanScreenState {
       ),
       builder: (ctx) {
         final state = ref.read(penjualanProvider);
+        final offlineRestricted = _isOfflineFirstMode && !_isOnline;
         void run(VoidCallback fn) {
           Navigator.pop(ctx);
           fn();
@@ -81,6 +82,8 @@ extension PenjualanAksiX on _PenjualanScreenState {
                       sub: _activeVoucher.isNotEmpty ? _activeVoucher : null,
                       color: Colors.indigo,
                       active: _activeVoucher.isNotEmpty,
+                      enabled: !offlineRestricted,
+                      disabledHint: 'Butuh koneksi internet',
                       onTap: () => run(_showVoucherDialog),
                     ),
                     if (state.loyaltyActive && state.loyaltyCanRedeem)
@@ -92,6 +95,8 @@ extension PenjualanAksiX on _PenjualanScreenState {
                             : null,
                         color: Colors.deepPurple,
                         active: state.redeemPoints > 0,
+                        enabled: !offlineRestricted,
+                        disabledHint: 'Butuh koneksi internet',
                         onTap: () => run(_showRedeemPointDialog),
                       ),
                     _AksiTile(
@@ -116,14 +121,14 @@ extension PenjualanAksiX on _PenjualanScreenState {
                       sub: _kemasanOverrideActive ? _kemasanSummary : null,
                       color: const Color(0xFF1D273B),
                       active: _kemasanOverrideActive,
-                      // TODO: samakan dengan method yang dipanggil oleh
-                      // _buildKemasanButton di kemasan.dart
                       onTap: () => run(_showKemasanSheet),
                     ),
                     _AksiTile(
                       icon: Icons.assignment_return_outlined,
                       label: 'Retur',
                       color: Colors.red,
+                      enabled: !offlineRestricted,
+                      disabledHint: 'Butuh koneksi internet',
                       onTap: () => run(_showReturDialog),
                     ),
                   ],
@@ -138,9 +143,21 @@ extension PenjualanAksiX on _PenjualanScreenState {
 
   // ── Hapus Redeem Point aktif ──────────────────────────────
   Future<void> _clearRedeemPoints() async {
+    final state = ref.read(penjualanProvider);
     ref.read(penjualanProvider.notifier).setRedeemPoints(0);
     await _runCartMutation(() async {
-      await _refreshFromApi();
+      if (_isOfflineFirstMode) {
+        final snap = await LocalCartRepository.setRedeemPoints(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          redeemPoints: 0,
+          liveLoyaltyConfigOverride: _liveLoyaltyConfigOverride,
+        );
+        await _refreshLocalCart(snapshotOverride: snap);
+      } else {
+        await _refreshFromApi();
+      }
     });
     _showInfoToast('Redeem poin dihapus');
     _focusSku();
@@ -150,6 +167,14 @@ extension PenjualanAksiX on _PenjualanScreenState {
   Future<void> _showRedeemPointDialog() async {
     final state = ref.read(penjualanProvider);
     if (!state.loyaltyActive) return;
+
+    if (_isOfflineFirstMode && !_isOnline) {
+      await _showWarningAlert(
+        'Redeem point membutuhkan koneksi internet.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
 
     if (state.returSource.isNotEmpty) {
       await _showWarningAlert(
@@ -201,7 +226,34 @@ extension PenjualanAksiX on _PenjualanScreenState {
       return;
     }
 
-    final loyalty = Map<String, dynamic>.from(statusRes['loyalty'] as Map);
+    final serverLoyalty = Map<String, dynamic>.from(statusRes['loyalty'] as Map);
+
+    Map<String, dynamic> loyalty;
+    if (_isOfflineFirstMode) {
+      // Pada mode Offline-First, keranjang berada di SQLite (`local_cart_items`),
+      // bukan di `temp_invoice` server. Ambil saldo poin live & config dari
+      // respons `getMemberLoyaltyStatus`, lalu evaluasi batas redeem terhadap
+      // item keranjang lokal via `LocalLoyaltyEstimator`.
+      final livePoints = (serverLoyalty['member_points'] as num?)?.toInt() ?? 0;
+      _liveLoyaltyConfigOverride = serverLoyalty;
+      await LocalCartRepository.updateMemberActivePoints(
+        organisasiId: state.organisasiID,
+        storeId: state.storeID,
+        memberId: state.memberID!,
+        activePoint: livePoints,
+      );
+      final localSnap = await LocalCartRepository.getCartSnapshot(
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        liveLoyaltyConfigOverride: serverLoyalty,
+        liveMemberPointsOverride: livePoints,
+      );
+      loyalty = localSnap.loyalty.toLoyaltyMap();
+    } else {
+      loyalty = serverLoyalty;
+    }
+
+    if (!mounted) return;
     ref.read(penjualanProvider.notifier).updateLoyaltyStatus(loyalty);
 
     final canRedeem =
@@ -247,7 +299,20 @@ extension PenjualanAksiX on _PenjualanScreenState {
       final prevPts = ref.read(penjualanProvider).redeemPoints;
       ref.read(penjualanProvider.notifier).setRedeemPoints(result);
       await _runCartMutation(() async {
-        await _refreshFromApi();
+        if (_isOfflineFirstMode) {
+          final latestState = ref.read(penjualanProvider);
+          final snap = await LocalCartRepository.setRedeemPoints(
+            storeId: latestState.storeID,
+            organisasiId: latestState.organisasiID,
+            salesTipeId: latestState.salesTipeID,
+            redeemPoints: result,
+            freshMemberPoints: memberPoints,
+            liveLoyaltyConfigOverride: _liveLoyaltyConfigOverride,
+          );
+          await _refreshLocalCart(snapshotOverride: snap);
+        } else {
+          await _refreshFromApi();
+        }
       });
       if (result > 0) {
         _showSuccessToast(
@@ -274,7 +339,19 @@ extension PenjualanAksiX on _PenjualanScreenState {
       context: context,
       builder: (_) => _OngkirDialog(initial: _ongkir),
     );
-    if (result != null) _setState(() => _ongkir = result < 0 ? 0 : result);
+    if (result != null) {
+      final safeVal = result < 0 ? 0.0 : result;
+      _setState(() => _ongkir = safeVal);
+      if (_isOfflineFirstMode) {
+        final state = ref.read(penjualanProvider);
+        await LocalCartRepository.setOngkir(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          ongkir: safeVal,
+        );
+      }
+    }
     _focusSku();
   }
 
@@ -286,6 +363,7 @@ extension PenjualanAksiX on _PenjualanScreenState {
       text: 'Voucher: $_activeVoucher',
       color: Colors.indigo,
       onTap: _showVoucherDialog,
+      onRemove: _isCartSyncing ? null : () => _removeVoucher(),
     );
   }
 
@@ -296,7 +374,18 @@ extension PenjualanAksiX on _PenjualanScreenState {
       text: 'Ongkir: Rp ${CurrencyFormat.format(_ongkir)}',
       color: Colors.orange.shade800,
       onTap: _showOngkirDialog, // tap = edit
-      onRemove: () => _setState(() => _ongkir = 0), // ✕ = hapus
+      onRemove: () async {
+        _setState(() => _ongkir = 0); // ✕ = hapus
+        if (_isOfflineFirstMode) {
+          final state = ref.read(penjualanProvider);
+          await LocalCartRepository.setOngkir(
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            salesTipeId: state.salesTipeID,
+            ongkir: 0,
+          );
+        }
+      },
     );
   }
 
@@ -360,6 +449,8 @@ class _AksiTile extends StatelessWidget {
   final String? sub;
   final Color color;
   final bool active;
+  final bool enabled;
+  final String? disabledHint;
   final VoidCallback onTap;
 
   const _AksiTile({
@@ -369,27 +460,36 @@ class _AksiTile extends StatelessWidget {
     required this.onTap,
     this.sub,
     this.active = false,
+    this.enabled = true,
+    this.disabledHint,
   });
 
   @override
   Widget build(BuildContext context) {
+    final effectiveColor = enabled ? color : Colors.grey.shade500;
+    final displaySub = !enabled && disabledHint != null ? disabledHint : sub;
+
     return InkWell(
-      onTap: onTap,
+      onTap: enabled ? onTap : null,
       borderRadius: BorderRadius.circular(12),
       child: Container(
         padding: const EdgeInsets.all(6),
         decoration: BoxDecoration(
-          color: active ? color.withOpacity(0.10) : Colors.grey.shade50,
+          color: !enabled
+              ? Colors.grey.shade100
+              : (active ? color.withValues(alpha: 0.10) : Colors.grey.shade50),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: active ? color : Colors.grey.shade300,
-            width: active ? 2 : 1,
+            color: !enabled
+                ? Colors.grey.shade300
+                : (active ? color : Colors.grey.shade300),
+            width: enabled && active ? 2 : 1,
           ),
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 30, color: color),
+            Icon(icon, size: 30, color: effectiveColor),
             const SizedBox(height: 4),
             Text(
               label,
@@ -397,15 +497,19 @@ class _AksiTile extends StatelessWidget {
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
-                color: color,
+                color: effectiveColor,
               ),
             ),
-            if (sub != null)
+            if (displaySub != null)
               Text(
-                sub!,
+                displaySub,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 10, color: color),
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: !enabled ? 9 : 10,
+                  color: effectiveColor,
+                ),
               ),
           ],
         ),

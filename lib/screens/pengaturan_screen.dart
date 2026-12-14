@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'pengaturan/outlet_setting_screen.dart';
+import 'sync_queue_screen.dart';
 
 // ─── Palette (samain dengan home_screen.dart / laporan_screen.dart) ───
 const Color _navy = Color(0xFF0D1B3E);
@@ -10,7 +11,7 @@ const Color _bgGray = Color(0xFFF0F4FA);
 // nilai di m_menu_detail_pos.path di DB.
 const String _pathMasterStore = 'konfigurasi/MasterStore';
 
-enum _SettingType { none, outlet }
+enum _SettingType { none, outlet, syncQueue }
 
 /// Halaman Pengaturan: sidebar menu di kiri (icon kotak + label di
 /// bawahnya), konten setting di kanan. Default kosong — form baru
@@ -81,7 +82,13 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
                   selected: _selected == _SettingType.outlet,
                   onTap: () => setState(() => _selected = _SettingType.outlet),
                 ),
-              // Menu pengaturan lain nanti ditambahkan di sini.
+              // Antrean Sync & Offline Monitor — selalu tersedia untuk semua kasir
+              _SidebarMenuItem(
+                icon: Icons.sync_rounded,
+                label: 'Sync',
+                selected: _selected == _SettingType.syncQueue,
+                onTap: () => setState(() => _selected = _SettingType.syncQueue),
+              ),
             ],
           ),
         ),
@@ -96,6 +103,8 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
     switch (_selected) {
       case _SettingType.outlet:
         return OutletSettingScreen(outlets: widget.outlets);
+      case _SettingType.syncQueue:
+        return const SyncQueueScreen(embedded: true);
       case _SettingType.none:
         return _buildEmptyState();
     }
@@ -111,9 +120,7 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
           Icon(Icons.settings_rounded, size: 56, color: Colors.grey[350]),
           const SizedBox(height: 12),
           Text(
-            _hasOutletAccess
-                ? 'Pilih pengaturan di samping'
-                : 'Tidak ada menu pengaturan yang dapat diakses',
+            'Pilih pengaturan di samping',
             textAlign: TextAlign.center,
             style: TextStyle(color: Colors.grey[500], fontSize: 14),
           ),

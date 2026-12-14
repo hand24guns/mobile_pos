@@ -17,6 +17,23 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     ref.read(penjualanProvider.notifier).setSalesTipe(val);
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.recalculateChannel(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: val,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Ganti Channel',
+        );
+      });
+      _loadImageProducts();
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty) {
       await _runCartMutation(() async {
         try {
@@ -54,15 +71,32 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
 
   // ============================================================
   // HANDLER MEMBER (search, select, clear) — berbagi logika antara
-  // header full & compact. Selalu memicu recalculate + refreshFromApi
+  // header full & compact. Selalu memicu recalculate + refresh
   // agar diskon grup member, voucher, saldo loyalty & estimasi earn
-  // langsung tersinkronisasi dari server.
+  // langsung tersinkronisasi.
   // ============================================================
   Future<void> _onMemberCleared() async {
     _memberController.clear();
     ref.read(penjualanProvider.notifier).setMember(null, '');
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.setMember(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          memberId: null,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Hapus Member',
+        );
+      });
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty || state.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
@@ -94,6 +128,7 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     final telp = (m['telp'] ?? '').toString();
     final email = (m['email'] ?? '').toString().trim();
     final pts = (m['point'] as num?)?.toInt() ?? 0;
+    final rawDiskonGrup = (m['diskon_grupbp'] as num?)?.toDouble();
 
     _memberController.text = '$nama - $telp';
     ref.read(penjualanProvider.notifier).setMember(
@@ -104,6 +139,28 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
         );
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.setMember(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          memberId: id,
+          memberNama: nama,
+          memberTelp: telp,
+          memberEmail: email,
+          diskonGrupBp: rawDiskonGrup,
+          activePoint: pts,
+        );
+        await _applyLocalCartMutationResult(
+          localRes,
+          errorTitle: 'Gagal Pilih Member',
+        );
+      });
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty || state.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
@@ -134,11 +191,17 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     if (val.isEmpty) return;
     final state = ref.read(penjualanProvider);
 
-    final data = await PosDataService.searchMember(
-      keyword: val,
-      organisasiId: state.organisasiID,
-      storeId: state.storeID,
-    );
+    final data = _isOfflineFirstMode
+        ? await LocalCartRepository.searchMembers(
+            organisasiId: state.organisasiID,
+            storeId: state.storeID,
+            keyword: val,
+          )
+        : await PosDataService.searchMember(
+            keyword: val,
+            organisasiId: state.organisasiID,
+            storeId: state.storeID,
+          );
     if (data.isEmpty) {
       await _showWarningAlert(
         'Member "$val" tidak ditemukan.',
@@ -216,9 +279,12 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
 
     final fontSize = compact ? 10.5 : 11.5;
     final hasRedeem = state.redeemPoints > 0 && state.redeemDiscount > 0;
+    final offlineRestricted = _isOfflineFirstMode && !_isOnline;
 
     String statusNote = '';
-    if (!state.canRedeemNow &&
+    if (offlineRestricted && state.loyaltyCanRedeem) {
+      statusNote = 'Redeem poin: Butuh koneksi internet.';
+    } else if (!state.canRedeemNow &&
         state.items.isNotEmpty &&
         state.loyaltyCanRedeem &&
         state.loyaltyBlockReason.isNotEmpty) {
@@ -287,7 +353,9 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
               if (state.loyaltyCanRedeem)
                 if (hasRedeem)
                   InkWell(
-                    onTap: _isCartSyncing ? null : _showRedeemPointDialog,
+                    onTap: (_isCartSyncing || offlineRestricted)
+                        ? null
+                        : _showRedeemPointDialog,
                     borderRadius: BorderRadius.circular(10),
                     child: Container(
                       padding: const EdgeInsets.fromLTRB(7, 2, 4, 2),
@@ -308,11 +376,12 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                             ),
                           ),
                           const SizedBox(width: 3),
-                          Icon(
-                            Icons.edit_outlined,
-                            size: fontSize + 1,
-                            color: Colors.red.shade700,
-                          ),
+                          if (!offlineRestricted)
+                            Icon(
+                              Icons.edit_outlined,
+                              size: fontSize + 1,
+                              color: Colors.red.shade700,
+                            ),
                           InkWell(
                             onTap: _isCartSyncing ? null : _clearRedeemPoints,
                             child: Padding(
@@ -329,30 +398,39 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                     ),
                   )
                 else
-                  InkWell(
-                    onTap: (!state.canRedeemNow || _isCartSyncing)
-                        ? null
-                        : _showRedeemPointDialog,
-                    borderRadius: BorderRadius.circular(10),
-                    child: Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 7 : 8,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: state.canRedeemNow
-                            ? Colors.deepPurple
-                            : Colors.grey.shade200,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        'Redeem Poin',
-                        style: TextStyle(
-                          fontSize: fontSize,
-                          fontWeight: FontWeight.w600,
-                          color: state.canRedeemNow
-                              ? Colors.white
-                              : Colors.grey.shade600,
+                  Tooltip(
+                    message: offlineRestricted
+                        ? 'Butuh koneksi internet'
+                        : 'Redeem Poin',
+                    child: InkWell(
+                      onTap: (!state.canRedeemNow ||
+                              _isCartSyncing ||
+                              offlineRestricted)
+                          ? null
+                          : _showRedeemPointDialog,
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 7 : 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: (state.canRedeemNow && !offlineRestricted)
+                              ? Colors.deepPurple
+                              : Colors.grey.shade200,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          offlineRestricted
+                              ? 'Redeem Poin (Offline)'
+                              : 'Redeem Poin',
+                          style: TextStyle(
+                            fontSize: fontSize,
+                            fontWeight: FontWeight.w600,
+                            color: (state.canRedeemNow && !offlineRestricted)
+                                ? Colors.white
+                                : Colors.grey.shade600,
+                          ),
                         ),
                       ),
                     ),
@@ -452,37 +530,62 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     final code = state.deviceCode.trim();
     if (code.isEmpty) return const SizedBox.shrink();
 
+    final isOfflineNow = _isOfflineFirstMode && !_isOnline;
     final fontSize = compact ? 9.5 : 10.5;
-    return Container(
-      padding: EdgeInsets.symmetric(
-        horizontal: compact ? 5 : 6,
-        vertical: compact ? 1 : 2,
-      ),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1D273B).withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: const Color(0xFF1D273B).withValues(alpha: 0.25),
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.tablet_android_outlined,
-            size: fontSize + 1,
-            color: const Color(0xFF1D273B),
-          ),
-          const SizedBox(width: 2),
-          Text(
-            'Dev $code',
-            style: TextStyle(
-              fontSize: fontSize,
-              fontWeight: FontWeight.w700,
-              color: const Color(0xFF1D273B),
+    final fgColor =
+        isOfflineNow ? Colors.orange.shade900 : const Color(0xFF1D273B);
+    final bgColor = isOfflineNow
+        ? Colors.orange.shade50
+        : const Color(0xFF1D273B).withValues(alpha: 0.08);
+    final borderColor = isOfflineNow
+        ? Colors.orange.shade300
+        : const Color(0xFF1D273B).withValues(alpha: 0.25);
+
+    return InkWell(
+      onTap: () async {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => SyncQueueScreen(
+              storeId: state.storeID > 0 ? state.storeID : null,
+              organisasiId: state.organisasiID > 0 ? state.organisasiID : null,
             ),
           ),
-        ],
+        );
+        _onReturnedFromSyncQueue();
+      },
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 5 : 6,
+          vertical: compact ? 1 : 2,
+        ),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: borderColor),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isOfflineNow
+                  ? Icons.wifi_off_rounded
+                  : Icons.tablet_android_outlined,
+              size: fontSize + 1,
+              color: fgColor,
+            ),
+            const SizedBox(width: 2),
+            Text(
+              isOfflineNow ? 'Dev $code · Offline' : 'Dev $code',
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: FontWeight.w700,
+                color: fgColor,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -596,13 +699,19 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                             onPressed: _isCartSyncing ? null : _onMemberCleared,
                           )
                         : IconButton(
-                            icon: const Icon(
+                            icon: Icon(
                               Icons.person_add,
                               size: 16,
-                              color: Color(0xFF1D273B),
+                              color: (_isOfflineFirstMode && !_isOnline)
+                                  ? Colors.grey.shade400
+                                  : const Color(0xFF1D273B),
                             ),
-                            tooltip: 'Tambah member baru',
-                            onPressed: _showAddMemberSheet,
+                            tooltip: (_isOfflineFirstMode && !_isOnline)
+                                ? 'Tambah member baru — Butuh koneksi internet'
+                                : 'Tambah member baru',
+                            onPressed: (_isOfflineFirstMode && !_isOnline)
+                                ? null
+                                : _showAddMemberSheet,
                           ),
                     suffixIcon: IconButton(
                       icon: const Icon(Icons.search, size: 16),
@@ -636,6 +745,18 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                   ),
                   maxLines: 1,
                   textInputAction: TextInputAction.done,
+                  onChanged: (val) {
+                    if (_isOfflineFirstMode) {
+                      unawaited(
+                        LocalCartRepository.setKeterangan(
+                          storeId: state.storeID,
+                          organisasiId: state.organisasiID,
+                          salesTipeId: state.salesTipeID,
+                          keterangan: val,
+                        ),
+                      );
+                    }
+                  },
                   onSubmitted: (_) => _focusSku(),
                 ),
               ),
@@ -804,11 +925,17 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                             icon: Icon(
                               Icons.person_add,
                               size: iconSize,
-                              color: const Color(0xFF1D273B),
+                              color: (_isOfflineFirstMode && !_isOnline)
+                                  ? Colors.grey.shade400
+                                  : const Color(0xFF1D273B),
                             ),
-                            tooltip: 'Tambah member baru',
+                            tooltip: (_isOfflineFirstMode && !_isOnline)
+                                ? 'Tambah member baru — Butuh koneksi internet'
+                                : 'Tambah member baru',
                             padding: EdgeInsets.zero,
-                            onPressed: _showAddMemberSheet,
+                            onPressed: (_isOfflineFirstMode && !_isOnline)
+                                ? null
+                                : _showAddMemberSheet,
                           ),
                     suffixIcon: IconButton(
                       icon: Icon(Icons.search, size: iconSize),
@@ -848,6 +975,18 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                   ),
                   maxLines: 1,
                   textInputAction: TextInputAction.done,
+                  onChanged: (val) {
+                    if (_isOfflineFirstMode) {
+                      unawaited(
+                        LocalCartRepository.setKeterangan(
+                          storeId: state.storeID,
+                          organisasiId: state.organisasiID,
+                          salesTipeId: state.salesTipeID,
+                          keterangan: val,
+                        ),
+                      );
+                    }
+                  },
                 ),
               ),
               SizedBox(width: ultraCompact ? 4 : 6),

@@ -15,7 +15,12 @@ import 'pengaturan_screen.dart';
 import 'petikes/petikes_screen.dart';
 import 'transfer_order/transfer_order_screen.dart';
 import '../services/transfer_order_service.dart';
+import '../services/sync_engine.dart';
+import '../local/device_config_service.dart';
+import '../local/local_sync_monitor_repository.dart';
+import '../widgets/sync_status_chip.dart';
 import '../widgets/trial_alert_banner.dart';
+import '../widgets/unsynced_guard_dialog.dart';
 
 // ─── Palette ────────────────────────────────────────────────
 // Warna utama: slate gelap #151F2C. Gradasi dibuat dengan menaikkan
@@ -87,6 +92,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _firstPendingKode = '';
   String _firstPendingPengirim = '';
   bool _alertDismissed = false;
+
+  // Device config lokal (Phase 5 — chip Dev A + status sync di header)
+  String _cachedDeviceCode = '';
+  int? _cachedDeviceStoreId;
+  int? _cachedDeviceOrgId;
 
   // ── Path menu (sesuai kolom `path` di m_menu_pos / m_menu_detail_pos
   //    dan kolom `link` di m_submenu) ─────────────────────────────────
@@ -253,6 +263,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!mounted) return;
     _checkPrinterStatus();
     _loadStats();
+    _loadCachedDeviceBadge();
+  }
+
+  Future<void> _loadCachedDeviceBadge() async {
+    try {
+      final cfg = await DeviceConfigService.getPrimaryCachedConfig(
+        preferredStoreIds: _outlets,
+      );
+      await SyncEngine.instance.refreshCounts();
+      if (!mounted) return;
+      setState(() {
+        _cachedDeviceCode = cfg?.deviceCode ?? '';
+        _cachedDeviceStoreId = cfg?.storeId;
+        _cachedDeviceOrgId = cfg?.organisasiId;
+      });
+    } catch (_) {}
   }
 
   Future<void> _loadSession() async {
@@ -267,6 +293,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _sessionLoaded = true;
     });
     _loadStats();
+    _loadCachedDeviceBadge();
   }
 
   // ── Hak akses ────────────────────────────────────────────
@@ -381,26 +408,45 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _logout() async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Keluar'),
-        content: const Text('Yakin ingin keluar dari aplikasi?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: ElevatedButton.styleFrom(backgroundColor: _navy),
-            child: const Text('Keluar', style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
-    if (confirm == true && mounted) {
+    final unsynced = await LocalSyncMonitorRepository.getUnsyncedSummary();
+    if (!mounted) return;
+
+    bool confirmed = false;
+    if (unsynced.hasAnyUnsynced) {
+      confirmed = await showUnsyncedOutboxWarningDialog(
+        context: context,
+        summary: unsynced,
+        actionTitle: 'Keluar — Ada Antrean Belum Sync',
+        confirmLabel: 'Tetap Keluar',
+        explanation:
+            'Disarankan menyelesaikan sinkronisasi sebelum logout agar laporan cloud langsung ter-update.',
+        storeId: _cachedDeviceStoreId,
+        organisasiId: _cachedDeviceOrgId,
+      );
+    } else {
+      final res = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text('Keluar'),
+          content: const Text('Yakin ingin keluar dari aplikasi?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(context, true),
+              style: ElevatedButton.styleFrom(backgroundColor: _navy),
+              child: const Text('Keluar', style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      );
+      confirmed = res == true;
+    }
+
+    if (confirmed && mounted) {
       await AuthService.logout();
       if (!mounted) return;
       Navigator.pushAndRemoveUntil(
@@ -526,7 +572,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       ],
                     ),
                     const SizedBox(height: 4),
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           'AIBIPI POS',
@@ -536,7 +585,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             letterSpacing: 0.5,
                           ),
                         ),
-                        const SizedBox(width: 8),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 8,
@@ -558,6 +606,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             ),
                           ),
                         ),
+                        if (!isTablet)
+                          SyncStatusChip(
+                            deviceCode: _cachedDeviceCode,
+                            storeId: _cachedDeviceStoreId,
+                            organisasiId: _cachedDeviceOrgId,
+                            compact: true,
+                            onReturned: _loadCachedDeviceBadge,
+                          ),
                       ],
                     ),
                     if (_username.isNotEmpty) ...[
@@ -595,6 +651,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ),
               // Action buttons
+              if (isTablet) ...[
+                SyncStatusChip(
+                  deviceCode: _cachedDeviceCode,
+                  storeId: _cachedDeviceStoreId,
+                  organisasiId: _cachedDeviceOrgId,
+                  onReturned: _loadCachedDeviceBadge,
+                ),
+                const SizedBox(width: 8),
+              ],
               _HeaderIconBtn(
                 icon: Icons.print_rounded,
                 label: 'Printer',

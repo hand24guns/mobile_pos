@@ -136,10 +136,14 @@ extension PenjualanKemasanX on _PenjualanScreenState {
   // ============================================================
   Future<void> _resetKemasanFromIndicator() async {
     final state = ref.read(penjualanProvider);
-    final res = await CartService.resetKemasan(
-      number: state.number,
-      deviceToken: _deviceToken,
-    );
+    final res = _isOfflineFirstMode
+        ? await LocalCartRepository.resetKemasanOverride(
+            storeId: state.storeID,
+          )
+        : await CartService.resetKemasan(
+            number: state.number,
+            deviceToken: _deviceToken,
+          );
     if (res['success'] == true) {
       _clearKemasanState();
     } else if (mounted) {
@@ -178,12 +182,14 @@ extension PenjualanKemasanX on _PenjualanScreenState {
     _setState(() => _kemasanLoading = true);
     Map<String, dynamic> res;
     try {
-      res = await CartService.getKemasan(
-        number: state.number,
-        storeId: state.storeID,
-        organisasiId: state.organisasiID,
-        deviceToken: _deviceToken,
-      );
+      res = _isOfflineFirstMode
+          ? await LocalCartRepository.getKemasan(storeId: state.storeID)
+          : await CartService.getKemasan(
+              number: state.number,
+              storeId: state.storeID,
+              organisasiId: state.organisasiID,
+              deviceToken: _deviceToken,
+            );
     } finally {
       if (mounted) _setState(() => _kemasanLoading = false);
     }
@@ -275,15 +281,20 @@ extension PenjualanKemasanX on _PenjualanScreenState {
               }
 
               setSheet(() => saving = true);
-              final r = await CartService.simpanKemasan(
-                number: state.number,
-                organisasiId: state.organisasiID,
-                deviceToken: _deviceToken,
-                items: [
-                  for (final e in merged.entries)
-                    {'id': e.key, 'qty': e.value},
-                ],
-              );
+              final itemsPayload = [
+                for (final e in merged.entries) {'id': e.key, 'qty': e.value},
+              ];
+              final r = _isOfflineFirstMode
+                  ? await LocalCartRepository.saveKemasanOverride(
+                      storeId: state.storeID,
+                      items: itemsPayload,
+                    )
+                  : await CartService.simpanKemasan(
+                      number: state.number,
+                      organisasiId: state.organisasiID,
+                      deviceToken: _deviceToken,
+                      items: itemsPayload,
+                    );
               if (!mounted) return;
 
               if (r['success'] == true) {
@@ -302,10 +313,14 @@ extension PenjualanKemasanX on _PenjualanScreenState {
 
             Future<void> resetOtomatis() async {
               setSheet(() => saving = true);
-              final r = await CartService.resetKemasan(
-                number: state.number,
-                deviceToken: _deviceToken,
-              );
+              final r = _isOfflineFirstMode
+                  ? await LocalCartRepository.resetKemasanOverride(
+                      storeId: state.storeID,
+                    )
+                  : await CartService.resetKemasan(
+                      number: state.number,
+                      deviceToken: _deviceToken,
+                    );
               if (!mounted) return;
               if (r['success'] == true) {
                 _clearKemasanState();

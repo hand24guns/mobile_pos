@@ -38,6 +38,88 @@ extension PenjualanDataX on _PenjualanScreenState {
     throw lastError!;
   }
 
+  void _refreshClockStatus({bool resetDismissIfSevere = false}) {
+    final status = ClockService.instance.evaluateStatus();
+    if (!mounted) return;
+    _setState(() {
+      _clockStatus = status;
+      if (!status.hasWarning) {
+        _clockBannerDismissed = false;
+      } else if (resetDismissIfSevere && status.isSevere) {
+        _clockBannerDismissed = false;
+      }
+    });
+  }
+
+  Future<void> _onReturnedFromSyncQueue() async {
+    _refreshClockStatus();
+    if (_activeStoreID <= 0) return;
+    try {
+      final cachedDev =
+          await DeviceConfigService.getCachedConfig(_activeStoreID);
+      final hasSnap = await MasterSyncService.hasLocalSnapshot(_activeStoreID);
+      if (!mounted) return;
+      if (cachedDev != null &&
+          cachedDev.isActive &&
+          cachedDev.deviceCode.isNotEmpty) {
+        ref.read(penjualanProvider.notifier).setDeviceConfig(
+              deviceCode: cachedDev.deviceCode,
+              offlineFirstEnabled: cachedDev.offlineFirstEnabled,
+            );
+      }
+      _setState(() => _hasLocalSnapshot = hasSnap);
+      if (_isOfflineFirstMode) {
+        final preview = await LocalInvoiceNumberGenerator.previewNextNumber(
+          storeId: _activeStoreID,
+        );
+        if (mounted && preview != null && preview.isNotEmpty) {
+          ref.read(penjualanProvider.notifier).setNumber(preview);
+        }
+        _loadImageProducts();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _retryRefreshMasterBanner() async {
+    if (_isRefreshingSnapshotBanner || _activeStoreID <= 0) return;
+    _setState(() => _isRefreshingSnapshotBanner = true);
+    try {
+      final res = await MasterSyncService.syncSnapshot(
+        storeId: _activeStoreID,
+        organisasiId: _activeOrgID,
+        minInterval: null,
+      );
+      _refreshClockStatus();
+      if (!mounted) return;
+      if (res.success) {
+        final localChannels =
+            await MasterSyncService.getLocalChannels(_activeStoreID);
+        final localCaraBayar =
+            await MasterSyncService.getLocalCaraBayar(_activeStoreID);
+        if (mounted) {
+          _setState(() {
+            if (localChannels.isNotEmpty) _channels = localChannels;
+            if (localCaraBayar.isNotEmpty) _caraBayarList = localCaraBayar;
+            _hasLocalSnapshot = true;
+            _snapshotFallbackBannerMessage = null;
+            _snapshotBannerDismissed = false;
+          });
+        }
+        _loadImageProducts();
+        _showSuccessToast(
+          'Master data berhasil disegarkan (${res.productCount} produk)',
+        );
+      } else {
+        _showWarningAlert(
+          res.message ?? 'Masih gagal menyegarkan master data. Data lokal tetap digunakan.',
+          title: 'Refresh Master Gagal',
+        );
+      }
+    } finally {
+      if (mounted) _setState(() => _isRefreshingSnapshotBanner = false);
+    }
+  }
+
   /// Dipanggil dari tombol "Coba Lagi" di layar error (lihat build()
   /// di penjualan_screen.dart). Reset state loading lalu ulangi chain
   /// dari awal.
@@ -46,6 +128,7 @@ extension PenjualanDataX on _PenjualanScreenState {
       _setState(() {
         _isLoading = true;
         _loadError = false;
+        _loadErrorIsShiftOffline = false;
       });
     }
     await _loadMinimalData();
@@ -59,10 +142,35 @@ extension PenjualanDataX on _PenjualanScreenState {
       _userID = session['user_id'];
       _deviceToken = await SessionService.getDeviceToken();
 
-      // Cek apakah user sudah punya shift aktif
+      // Phase 5 — Verifikasi shift WAJIB ONLINE saat masuk POS (tidak boleh
+      // mem-bypass aturan shift lock 1 user = 1 session secara offline).
+      final onlineNow = await ConnectivityService.instance.checkOnlineNow();
+      if (!onlineNow) {
+        if (mounted) {
+          _setState(() {
+            _isLoading = false;
+            _loadError = true;
+            _loadErrorIsShiftOffline = true;
+          });
+        }
+        return;
+      }
+
+      // Cek apakah user sudah punya shift aktif (online)
       final shiftUserData = await _withRetry(
         () => ShiftService.cekShiftUser(userId: _userID),
       );
+
+      if (shiftUserData['network_error'] == true) {
+        if (mounted) {
+          _setState(() {
+            _isLoading = false;
+            _loadError = true;
+            _loadErrorIsShiftOffline = true;
+          });
+        }
+        return;
+      }
 
       int storeID = 0;
       int organisasiID = 0;
@@ -97,10 +205,22 @@ extension PenjualanDataX on _PenjualanScreenState {
           zonaNama: zonaNama,
         );
       } else {
-        // Belum punya shift → pilih store dulu, lalu shift check
+        // Belum punya shift → pilih store dulu, lalu shift check online
         final stores = await _withRetry(
           () => StoreService.getStores(userId: _userID),
         );
+
+        if (stores.isEmpty) {
+          final stillOnline = await ConnectivityService.instance.checkOnlineNow();
+          if (mounted) {
+            _setState(() {
+              _isLoading = false;
+              _loadError = true;
+              _loadErrorIsShiftOffline = !stillOnline;
+            });
+          }
+          return;
+        }
 
         Map<String, dynamic>? pickedStore;
         if (stores.length == 1) {
@@ -233,26 +353,11 @@ extension PenjualanDataX on _PenjualanScreenState {
 
     if (shiftRes.status == ShiftStatus.error) {
       if (!mounted) return;
-      await showDialog(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Gagal Memeriksa Shift'),
-          content: const Text(
-            'Koneksi internet bermasalah saat memeriksa status shift.\n'
-            'Silakan periksa koneksi Anda dan coba lagi.',
-          ),
-          actions: [
-            ElevatedButton(
-              onPressed: () => Navigator.pop(context),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF1D273B),
-              ),
-              child: const Text('OK', style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        ),
-      );
-      _goToHome();
+      _setState(() {
+        _isLoading = false;
+        _loadError = true;
+        _loadErrorIsShiftOffline = true;
+      });
       return;
     }
 
@@ -339,11 +444,168 @@ extension PenjualanDataX on _PenjualanScreenState {
           _activeVoucher = '';
           _ongkir = 0;
           _activePendingOrderID = null;
+          _activeLocalPendingOrderID = null;
           _activePendingLabel = '';
+          _hasLocalSnapshot = false;
+          _onlineCartSessionLocked = false;
+          _liveLoyaltyConfigOverride = null;
+          _snapshotFallbackBannerMessage = null;
+          _snapshotBannerDismissed = false;
         });
       }
       _clearKemasanState();
     }
+
+    // Phase 5: Setelah shift terverifikasi online → registerDevice →
+    // jika offline_first_enabled == true, refresh master snapshot (dengan
+    // fallback ke snapshot lokal eksisting + banner info bila sinyal lemah).
+    DeviceRegistrationResult reg = const DeviceRegistrationResult();
+    try {
+      reg = await DeviceConfigService.registerDevice(
+        storeId: storeID,
+        organisasiId: organisasiID,
+      );
+    } catch (e) {
+      debugPrint('[_loadPosData] registerDevice fallback aman: $e');
+    }
+
+    if (!mounted || _activeStoreID != storeID) return;
+
+    if (reg.registered && reg.deviceCode.isNotEmpty) {
+      ref.read(penjualanProvider.notifier).setDeviceConfig(
+            deviceCode: reg.deviceCode,
+            offlineFirstEnabled: reg.offlineFirstEnabled,
+          );
+    } else if (reg.unsupportedByServer || reg.errorCode == 'DEVICE_INACTIVE') {
+      ref.read(penjualanProvider.notifier).setDeviceConfig(
+            deviceCode: '',
+            offlineFirstEnabled: false,
+          );
+    }
+
+    _refreshClockStatus(resetDismissIfSevere: true);
+
+    String? snapshotFallbackMsg;
+    if (reg.offlineFirstEnabled && !reg.unsupportedByServer) {
+      final syncRes = await MasterSyncService.syncSnapshot(
+        storeId: storeID,
+        organisasiId: organisasiID,
+        minInterval: const Duration(minutes: 5),
+      );
+      if (!mounted || _activeStoreID != storeID) return;
+      _refreshClockStatus(resetDismissIfSevere: true);
+
+      final hasSnap = await MasterSyncService.hasLocalSnapshot(storeID);
+      _hasLocalSnapshot = hasSnap;
+
+      if (!syncRes.success && hasSnap) {
+        final lastAt = await MasterSyncService.getLastSnapshotAt(storeID);
+        final lastLabel = lastAt != null && lastAt > 0
+            ? ClockService.formatWibDateTimeSql(
+                DateTime.fromMillisecondsSinceEpoch(lastAt),
+              )
+            : 'sebelumnya';
+        snapshotFallbackMsg =
+            'Sinyal lemah — gagal menyegarkan master data. POS menggunakan snapshot lokal terakhir ($lastLabel WIB).';
+      }
+
+      if (hasSnap && LocalDatabase.instance.isAvailable) {
+        var localChannels = await MasterSyncService.getLocalChannels(storeID);
+        var localCaraBayar = await MasterSyncService.getLocalCaraBayar(storeID);
+
+        if (localChannels.isEmpty) {
+          localChannels = await _withRetry(
+            () => PosDataService.getChannels(organisasiId: organisasiID),
+          );
+        }
+        if (localCaraBayar.isEmpty) {
+          localCaraBayar = await _withRetry(
+            () => PosDataService.getCaraBayar(organisasiId: organisasiID),
+          );
+        }
+
+        _channels = localChannels;
+        _caraBayarList = localCaraBayar;
+
+        final Map<String, dynamic>? defaultChannel = _channels.isNotEmpty
+            ? _channels.firstWhere(
+                (c) => c['is_default'].toString() == '1',
+                orElse: () => _channels.first,
+              )
+            : null;
+        final targetSalesTipeID = int.tryParse(
+                defaultChannel?['dim_salestipe_id']?.toString() ?? '') ??
+            0;
+
+        final localPreview =
+            await LocalInvoiceNumberGenerator.previewNextNumber(
+                  storeId: storeID,
+                ) ??
+                '';
+
+        final localStoreCfg =
+            await MasterSyncService.getLocalStoreConfig(storeID);
+        final resolvedZonaId =
+            (localStoreCfg?['dim_zona_id'] as num?)?.toInt() ?? dimZonaId;
+        final resolvedZonaKode =
+            (localStoreCfg?['zona_kode'] ?? zonaKode).toString().trim();
+        final resolvedZonaNama =
+            (localStoreCfg?['zona_nama'] ?? zonaNama).toString().trim();
+        _waDisconnected =
+            (localStoreCfg?['wa_disconnected'] as num? ?? 0).toInt();
+        if (localStoreCfg != null) {
+          final isFnbLocal =
+              ((localStoreCfg['is_fnb'] as num?)?.toInt() ?? 0) == 1 ||
+                  ((localStoreCfg['use_kitchen_print'] as num?)?.toInt() ??
+                          0) ==
+                      1;
+          _isFnb = isFnbLocal;
+        }
+
+        ref.read(penjualanProvider.notifier).setInitialData(
+              number: localPreview,
+              storeID: storeID,
+              storeName: storeName,
+              organisasiID: organisasiID,
+              salesTipeID: targetSalesTipeID,
+              dimZonaId: resolvedZonaId,
+              zonaKode: resolvedZonaKode,
+              zonaNama: resolvedZonaNama,
+              updateZona: true,
+            );
+
+        final rawLoyaltyCfg = localStoreCfg?['loyalty_config'];
+        if (rawLoyaltyCfg is Map) {
+          ref
+              .read(penjualanProvider.notifier)
+              .setLoyaltyConfig(Map<String, dynamic>.from(rawLoyaltyCfg));
+        } else {
+          ref.read(penjualanProvider.notifier).setLoyaltyConfig(null);
+        }
+
+        await LocalCartRepository.ensureCartMeta(
+          storeId: storeID,
+          organisasiId: organisasiID,
+          salesTipeId: targetSalesTipeID,
+        );
+        await _refreshLocalCart(syncMetaToUi: true);
+
+        if (mounted) {
+          _setState(() {
+            _snapshotFallbackBannerMessage = snapshotFallbackMsg;
+            _snapshotBannerDismissed = false;
+            _isLoading = false;
+          });
+        }
+        _loadImageProducts(clearExisting: true);
+        SyncEngine.instance.triggerSync();
+        return;
+      }
+    }
+
+    // ── Jalur Online Eksisting (100% utuh bila offline_first_enabled = 0,
+    // server versi lama, atau snapshot lokal belum tersedia) ──
+    _hasLocalSnapshot = await MasterSyncService.hasLocalSnapshot(storeID);
 
     final newNumber = await _withRetry(
       () => PosDataService.getNextOrderNumber(
@@ -364,11 +626,6 @@ extension PenjualanDataX on _PenjualanScreenState {
       ),
     );
 
-    // Channel awal = yang is_default = 1. Backend (getChannels) memang
-    // sudah ORDER BY is_default DESC jadi selama ini _channels.first
-    // "kebetulan" selalu default — di sini dibuat eksplisit supaya tidak
-    // diam-diam salah kalau urutan query backend berubah suatu saat,
-    // dengan fallback ke channel pertama kalau tidak ada is_default = 1.
     final Map<String, dynamic>? defaultChannel = _channels.isNotEmpty
         ? _channels.firstWhere(
             (c) => c['is_default'].toString() == '1',
@@ -416,71 +673,34 @@ extension PenjualanDataX on _PenjualanScreenState {
       }
     } catch (_) {}
 
-    if (mounted) _setState(() => _isLoading = false);
-    _loadImageProducts(clearExisting: true);
-    unawaited(
-      _initOfflineFoundation(
-        storeID: storeID,
-        organisasiID: organisasiID,
-      ),
-    );
-  }
-
-  /// Phase 2 Foundation (non-blocking, zero impact ke flow online eksisting):
-  /// - Registrasi / auto-reclaim kode device (`A`–`Z`) agar badge `Dev A` tampil.
-  /// - Bila outlet diaktifkan `offline_first_enabled = 1` di server, hangat-kan
-  ///   snapshot master SQLite + logo + gambar di background.
-  Future<void> _initOfflineFoundation({
-    required int storeID,
-    required int organisasiID,
-  }) async {
-    try {
-      // 1. Tampilkan segera dari cache lokal jika perangkat sudah pernah terdaftar
-      final cached = await DeviceConfigService.getCachedConfig(storeID);
-      if (mounted &&
-          _activeStoreID == storeID &&
-          cached != null &&
-          cached.isActive &&
-          cached.deviceCode.isNotEmpty) {
-        ref.read(penjualanProvider.notifier).setDeviceConfig(
-              deviceCode: cached.deviceCode,
-              offlineFirstEnabled: cached.offlineFirstEnabled,
-            );
-      }
-
-      // 2. Registrasi / sinkronisasi status terbaru dari server
-      final reg = await DeviceConfigService.registerDevice(
-        storeId: storeID,
-        organisasiId: organisasiID,
-      );
-      if (!mounted || _activeStoreID != storeID) return;
-
-      if (reg.registered && reg.deviceCode.isNotEmpty) {
-        ref.read(penjualanProvider.notifier).setDeviceConfig(
-              deviceCode: reg.deviceCode,
-              offlineFirstEnabled: reg.offlineFirstEnabled,
-            );
-
-        // 3. Hangatkan snapshot master di background khusus bila outlet diaktifkan
-        if (reg.offlineFirstEnabled && !reg.unsupportedByServer) {
-          await MasterSyncService.syncSnapshot(
-            storeId: storeID,
-            organisasiId: organisasiID,
-            minInterval: const Duration(minutes: 5),
-          );
-        }
-      } else if (reg.unsupportedByServer || reg.errorCode == 'DEVICE_INACTIVE') {
-        ref.read(penjualanProvider.notifier).setDeviceConfig(
-              deviceCode: '',
-              offlineFirstEnabled: false,
-            );
-      }
-    } catch (e) {
-      debugPrint('[_initOfflineFoundation] dilewati secara aman: $e');
+    if (mounted) {
+      _setState(() {
+        _snapshotFallbackBannerMessage = null;
+        _isLoading = false;
+      });
     }
+    _loadImageProducts(clearExisting: true);
+    // Remote kill-switch safe: tetap drain outbox lokal yang tersisa
+    SyncEngine.instance.triggerSync();
   }
 
   Future<void> _logout() async {
+    final unsynced = await LocalSyncMonitorRepository.getUnsyncedSummary();
+    if (!mounted) return;
+    if (unsynced.hasAnyUnsynced) {
+      final proceed = await showUnsyncedOutboxWarningDialog(
+        context: context,
+        summary: unsynced,
+        actionTitle: 'Keluar — Ada Antrean Belum Sync',
+        confirmLabel: 'Tetap Keluar',
+        explanation:
+            'Masih terdapat transaksi/notifikasi lokal yang belum tersinkronisasi ke server.',
+        storeId: _activeStoreID > 0 ? _activeStoreID : null,
+        organisasiId: _activeOrgID > 0 ? _activeOrgID : null,
+      );
+      if (!proceed || !mounted) return;
+    }
+
     ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
     await SessionService.clearSession();
     if (mounted) {

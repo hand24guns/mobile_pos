@@ -365,44 +365,211 @@ extension PenjualanShiftX on _PenjualanScreenState {
   }
 
   // ============================================================
-  // TUTUP SHIFT
+  // TUTUP SHIFT — Wajib Sync Penuh Sebelum Close Shift:
+  // 1. Paksa sinkronisasi semua transaksi lokal outlet sampai habis.
+  // 2. Jika masih ada invoice lokal yang belum tersinkronisasi, BLOKIR
+  //    Tutup Shift (tidak ada opsi "Tetap Tutup"): kasir wajib Sync Ulang,
+  //    cek Antrean Sync, atau Login Ulang hingga 0 invoice pending/gagal.
+  // 3. Re-verifikasi terakhir tepat sebelum memanggil ShiftService.tutupShift.
+  // 4. Tampilkan daftar `other_devices` + `last_seen_at` dari `getRekapShift`.
   // ============================================================
   Future<void> _tutupShift() async {
     final state = ref.read(penjualanProvider);
+    final activeStoreId = state.storeID > 0 ? state.storeID : _activeStoreID;
+    final activeOrgId =
+        state.organisasiID > 0 ? state.organisasiID : _activeOrgID;
 
+    // 1. Wajib sync & verifikasi seluruh invoice lokal outlet sudah tersinkron
+    while (true) {
+      if (mounted) {
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const AlertDialog(
+            content: Row(
+              children: [
+                SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                ),
+                SizedBox(width: 14),
+                Expanded(
+                  child: Text(
+                    'Menyinkronkan semua invoice lokal sebelum tutup shift...',
+                    style: TextStyle(fontSize: 13.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      final gate = await LocalSyncMonitorRepository.syncAndVerifyBeforeCloseShift(
+        storeId: activeStoreId,
+      );
+
+      if (mounted) {
+        Navigator.pop(context); // tutup progress dialog
+      }
+      if (!mounted) return;
+
+      if (gate.canCloseShift) {
+        break;
+      }
+
+      // 2. Masih ada invoice lokal belum sync -> BLOKIR tutup shift (tanpa bypass)
+      final action = await showCloseShiftSyncRequiredDialog(
+        context: context,
+        summary: gate.unsynced,
+        isOnline: gate.isOnline,
+        authRequired: gate.authRequired,
+      );
+
+      if (!mounted) return;
+      if (action == CloseShiftSyncBlockAction.retrySync) {
+        continue;
+      }
+      if (action == CloseShiftSyncBlockAction.openQueue) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => SyncQueueScreen(
+              storeId: activeStoreId > 0 ? activeStoreId : null,
+              organisasiId: activeOrgId > 0 ? activeOrgId : null,
+            ),
+          ),
+        );
+        return;
+      }
+      if (action == CloseShiftSyncBlockAction.reLogin) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const LoginScreen()),
+        );
+        return;
+      }
+      return;
+    }
+
+    // 3. Ambil rekap shift dari server (tutup shift wajib online)
     final rekap = await ShiftService.getRekapShift(
       token: _token,
       shiftID: _shiftID,
-      storeID: state.storeID,
-      organisasiID: state.organisasiID,
+      storeID: activeStoreId,
+      organisasiID: activeOrgId,
+      deviceToken: _deviceToken,
     );
 
-    if (rekap.isEmpty || !mounted) return;
+    if (!mounted) return;
+    if (rekap.isEmpty) {
+      await _showErrorAlert(
+        'Gagal mengambil rekap shift dari server.\nTutup shift membutuhkan koneksi internet yang stabil.',
+        title: 'Gagal Memuat Rekap Shift',
+      );
+      return;
+    }
 
-    final openShift = rekap['open_shift'] ?? '';
-    final modalKasir = (rekap['modal_kasir'] as num).toDouble();
-    final totalSales = (rekap['total_sales'] as num).toDouble();
-    final jumlahInv = rekap['jumlah_invoice'] as int;
+    final openShiftRaw = (rekap['open_shift'] ?? '').toString();
+    final openShiftDisplay =
+        openShiftRaw.length >= 16 ? openShiftRaw.substring(0, 16) : openShiftRaw;
+    final modalKasir = (rekap['modal_kasir'] as num?)?.toDouble() ?? 0.0;
+    final totalSales = (rekap['total_sales'] as num?)?.toDouble() ?? 0.0;
+    final jumlahInv = (rekap['jumlah_invoice'] as num?)?.toInt() ?? 0;
+    final otherDevices = (rekap['other_devices'] is List)
+        ? (rekap['other_devices'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
 
     final confirm = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('Tutup Shift'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _rekapRow('Buka Shift', openShift.toString().substring(0, 16)),
-            const Divider(),
-            _rekapRow('Modal Kasir', 'Rp ${CurrencyFormat.format(modalKasir)}'),
-            _rekapRow('Jumlah Invoice', '$jumlahInv transaksi'),
-            _rekapRow('Total Sales', 'Rp ${CurrencyFormat.format(totalSales)}'),
-            const Divider(),
-            const SizedBox(height: 8),
-            const Text(
-              'Yakin ingin menutup shift?',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _rekapRow('Buka Shift', openShiftDisplay),
+              const Divider(),
+              _rekapRow(
+                  'Modal Kasir', 'Rp ${CurrencyFormat.format(modalKasir)}'),
+              _rekapRow('Jumlah Invoice', '$jumlahInv transaksi'),
+              _rekapRow(
+                  'Total Sales', 'Rp ${CurrencyFormat.format(totalSales)}'),
+              if (otherDevices.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.blue.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.blue.shade200),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.devices_other_rounded,
+                            size: 16,
+                            color: Colors.blue.shade800,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Perangkat Lain di Outlet Ini (${otherDevices.length})',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.blue.shade900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      for (final d in otherDevices)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text(
+                            '• Dev ${(d['device_code'] ?? '?').toString().toUpperCase()}'
+                            '${(d['device_name'] ?? '').toString().trim().isNotEmpty ? ' (${d['device_name']})' : ''}'
+                            ' — terakhir aktif: ${_formatLastSeen(d['last_seen_at'])}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.blue.shade900,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Pastikan perangkat lain sudah selesai sinkronisasi sebelum menutup shift.',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.blue.shade800,
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const Divider(),
+              const SizedBox(height: 8),
+              const Center(
+                child: Text(
+                  'Yakin ingin menutup shift?',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -423,11 +590,26 @@ extension PenjualanShiftX on _PenjualanScreenState {
 
     if (confirm != true) return;
 
+    // 4. Re-verifikasi terakhir tepat sebelum submit tutupShift
+    final finalUnsynced = await LocalSyncMonitorRepository.getUnsyncedSummary(
+      storeId: activeStoreId,
+    );
+    if (!mounted) return;
+    if (finalUnsynced.hasUnsyncedInvoices) {
+      await showCloseShiftSyncRequiredDialog(
+        context: context,
+        summary: finalUnsynced,
+        isOnline: ConnectivityService.instance.isOnline,
+        authRequired: SyncEngine.instance.state.authRequired,
+      );
+      return;
+    }
+
     final berhasil = await ShiftService.tutupShift(
       token: _token,
       shiftID: _shiftID,
-      storeID: state.storeID,
-      organisasiID: state.organisasiID,
+      storeID: activeStoreId,
+      organisasiID: activeOrgId,
       totalSales: totalSales,
       jumlahInvoice: jumlahInv,
     );
@@ -479,6 +661,12 @@ extension PenjualanShiftX on _PenjualanScreenState {
         title: 'Gagal Tutup Shift',
       );
     }
+  }
+
+  String _formatLastSeen(dynamic raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.isEmpty || s.toLowerCase() == 'null') return 'belum tercatat';
+    return s.length >= 16 ? s.substring(0, 16) : s;
   }
 
   Widget _rekapRow(String label, String value) => Padding(

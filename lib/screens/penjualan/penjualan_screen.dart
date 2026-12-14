@@ -20,6 +20,7 @@ import '../../utils/currency_input_formatter.dart';
 import '../login_screen.dart';
 import '../home_screen.dart';
 import '../printer_screen.dart';
+import '../sync_queue_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../utils/printer_helper.dart';
 import '../invoice_list_screen.dart';
@@ -28,10 +29,23 @@ import '../../widgets/package_dialog.dart';
 import '../../widgets/add_member_sheet.dart';
 import '../../widgets/send_invoice_email_dialog.dart';
 import '../../widgets/pos_alert_dialog.dart';
+import '../../widgets/sync_status_chip.dart';
+import '../../widgets/unsynced_guard_dialog.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../services/api_service.dart';
+import '../../services/connectivity_service.dart';
+import '../../services/sync_engine.dart';
+import '../../local/clock_service.dart';
 import '../../local/device_config_service.dart';
+import '../../local/engines/local_discount_engine.dart';
+import '../../local/local_cart_repository.dart';
+import '../../local/local_checkout_repository.dart';
+import '../../local/local_database.dart';
+import '../../local/local_invoice_history_repository.dart';
+import '../../local/local_invoice_number_generator.dart';
+import '../../local/local_pending_order_repository.dart';
+import '../../local/local_sync_monitor_repository.dart';
 import '../../local/master_sync_service.dart';
 import '../../utils/product_image_cache.dart';
 
@@ -87,7 +101,10 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   bool _kemasanLoading = false;
 
   // Track pending order yang sedang di-retrieve (null = transaksi baru)
+  // _activePendingOrderID = pending order cloud (tr_sales_order)
+  // _activeLocalPendingOrderID = pending order lokal (Phase 5b SQLite)
   int? _activePendingOrderID;
+  int? _activeLocalPendingOrderID;
   String _activePendingLabel = '';
 
   // Untuk inline notes per item: key = item index, value = controller
@@ -112,6 +129,7 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // dsb) tanpa ada tanda apa pun ke kasir. Sekarang dibedakan tegas:
   // gagal → tampilkan layar retry, BUKAN Scaffold kosong yang menipu.
   bool _loadError = false;
+  bool _loadErrorIsShiftOffline = false;
 
   // ── Guard: cegah simpan Pending / Bayar saat ada operasi yang
   // sedang mengubah harga/temp_invoice (insert produk, update qty,
@@ -136,6 +154,14 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // 1 = WA diaktifkan tapi server WA tidak terdaftar/kosong
   int _waDisconnected = 0;
   bool _waBannerDismissed = false;
+  bool _authBannerDismissed = false;
+
+  // ── Clock skew & snapshot fallback banners (Phase 5) ──────────
+  ClockStatus? _clockStatus;
+  bool _clockBannerDismissed = false;
+  String? _snapshotFallbackBannerMessage;
+  bool _snapshotBannerDismissed = false;
+  bool _isRefreshingSnapshotBanner = false;
 
   // ── Product image grid — dikelompokkan per kategori (jenis produk) ──
   // Struktur: [ { 'id': int, 'nama': String, 'produk': [ {kode,nama,hpj,image} ] } ]
@@ -152,10 +178,42 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // Kode yang sedang diproses tidak bisa di-tap lagi sampai selesai.
   final Set<String> _processingKodes = {};
 
+  // ── Offline-First Phase 3 dual-mode state ─────────────────────
+  bool _hasLocalSnapshot = false;
+  bool _onlineCartSessionLocked = false;
+  bool _isOnline = true;
+  StreamSubscription<bool>? _connectivitySub;
+  Map<String, dynamic>? _liveLoyaltyConfigOverride;
+
+  /// Mode Offline-First aktif hanya apabila:
+  /// 1. Server mengaktifkan `offline_first_enabled = 1` pada `m_pos_device`
+  /// 2. `device_code` permanen (`A`–`Z`) sudah terdaftar
+  /// 3. SQLite lokal siap dan snapshot master outlet sudah tersimpan
+  /// 4. Transaksi aktif bukan mode Retur / Pending Order cloud dan tidak
+  ///    sedang terkunci di sesi keranjang `temp_invoice` online.
+  bool get _isOfflineFirstMode {
+    final state = ref.read(penjualanProvider);
+    return state.offlineFirstEnabled &&
+        state.deviceCode.trim().isNotEmpty &&
+        _hasLocalSnapshot &&
+        LocalDatabase.instance.isAvailable &&
+        !_onlineCartSessionLocked &&
+        state.returSource.isEmpty &&
+        _activePendingOrderID == null;
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _isOnline = ConnectivityService.instance.isOnline;
+    _connectivitySub = ConnectivityService.instance.onStatusChanged.listen(
+      (online) {
+        if (mounted && _isOnline != online) {
+          _setState(() => _isOnline = online);
+        }
+      },
+    );
     _loadMinimalData().then((_) => _focusSku());
     _startShiftPolling();
   }
@@ -163,6 +221,7 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _connectivitySub?.cancel();
     _shiftPollingTimer?.cancel();
     _skuController.dispose();
     _skuFocusNode.dispose();
@@ -179,6 +238,8 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkShiftStillActive();
+      _refreshClockStatus(resetDismissIfSevere: true);
+      SyncEngine.instance.triggerSync();
     }
   }
 
@@ -377,41 +438,138 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
     // render Scaffold transaksi dengan data yang setengah-setengah,
     // tampilkan layar retry yang jelas.
     if (_loadError) {
+      final isShiftOffline = _loadErrorIsShiftOffline;
       return Scaffold(
         backgroundColor: const Color(0xFFF5F5F5),
+        appBar: AppBar(
+          backgroundColor: const Color(0xFF1D273B),
+          foregroundColor: Colors.white,
+          title: const Text(
+            'POS Aibipi',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: _goToHome,
+          ),
+        ),
         body: Center(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.wifi_off_rounded, size: 56, color: Colors.grey.shade400),
-                const SizedBox(height: 16),
-                const Text(
-                  'Gagal memuat data transaksi.\nPeriksa koneksi internet Anda.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 15, color: Colors.black87),
-                ),
-                const SizedBox(height: 20),
-                ElevatedButton.icon(
-                  onPressed: _retryLoadMinimalData,
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Coba Lagi'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1D273B),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 24,
-                      vertical: 12,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: isShiftOffline
+                          ? Colors.orange.shade50
+                          : Colors.grey.shade200,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      isShiftOffline
+                          ? Icons.wifi_off_rounded
+                          : Icons.cloud_off_rounded,
+                      size: 48,
+                      color: isShiftOffline
+                          ? Colors.orange.shade800
+                          : Colors.grey.shade600,
                     ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                TextButton(
-                  onPressed: _goToHome,
-                  child: const Text('Kembali ke Home'),
-                ),
-              ],
+                  const SizedBox(height: 16),
+                  Text(
+                    isShiftOffline
+                        ? 'Verifikasi shift membutuhkan koneksi internet'
+                        : 'Gagal memuat data transaksi',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF1D273B),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    isShiftOffline
+                        ? 'Untuk menjaga aturan shift aktif 1 kasir per outlet, verifikasi awal saat masuk POS wajib terhubung ke internet.\n\n'
+                            'Transaksi lokal yang sudah tersimpan tetap aman dan dapat dipantau melalui Antrean Sync atau Invoice Lokal.'
+                        : 'Periksa koneksi internet Anda lalu coba lagi. Anda tetap dapat membuka Antrean Sync atau Invoice Lokal di perangkat ini.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: Colors.grey.shade700,
+                      height: 1.45,
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: _retryLoadMinimalData,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Coba Lagi'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF1D273B),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 24,
+                          vertical: 12,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const SyncQueueScreen(),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.sync_rounded, size: 18),
+                          label: const Text('Antrean Sync'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF1D273B),
+                            padding: const EdgeInsets.symmetric(vertical: 11),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => const InvoiceListScreen(),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                          label: const Text('Invoice Lokal'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF1D273B),
+                            padding: const EdgeInsets.symmetric(vertical: 11),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: _goToHome,
+                    child: const Text('Kembali ke Home'),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -419,21 +577,63 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
     }
 
     final state = ref.watch(penjualanProvider);
+    final syncState =
+        ref.watch(syncEngineStateProvider).valueOrNull ?? SyncEngine.instance.state;
+    if (!syncState.authRequired && _authBannerDismissed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _setState(() => _authBannerDismissed = false);
+      });
+    }
+
+    final isNarrowAppBar = _screenWidth < 600;
+    final syncChip = SyncStatusChip(
+      deviceCode: state.deviceCode,
+      storeId: state.storeID > 0 ? state.storeID : null,
+      organisasiId: state.organisasiID > 0 ? state.organisasiID : null,
+      compact: isNarrowAppBar,
+      onReturned: _onReturnedFromSyncQueue,
+    );
 
     return Scaffold(
       resizeToAvoidBottomInset: true,
       backgroundColor: const Color(0xFFF5F5F5),
       appBar: AppBar(
         backgroundColor: const Color(0xFF1D273B),
-        title: const Text(
-          'POS Aibipi',
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-        ),
-        centerTitle: true,
+        title: isNarrowAppBar
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Flexible(
+                    child: Text(
+                      'POS Aibipi',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  syncChip,
+                ],
+              )
+            : const Text(
+                'POS Aibipi',
+                style:
+                    TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+              ),
+        centerTitle: !isNarrowAppBar,
         actions: [
+          if (!isNarrowAppBar) ...[
+            Center(child: syncChip),
+            const SizedBox(width: 4),
+          ],
           IconButton(
             icon: const Icon(Icons.home_outlined, color: Colors.white),
             tooltip: 'Home',
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: () => Navigator.pushReplacement(
               context,
               MaterialPageRoute(builder: (_) => const HomeScreen()),
@@ -442,6 +642,8 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
           IconButton(
             icon: const Icon(Icons.receipt, color: Colors.white),
             tooltip: 'Invoice List',
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: () => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const InvoiceListScreen()),
@@ -450,10 +652,14 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
           IconButton(
             icon: const Icon(Icons.folder_open, color: Colors.white),
             tooltip: 'Retrieve Order',
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: _showRetrieveDialog,
           ),
           IconButton(
             icon: const Icon(Icons.print, color: Colors.white),
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: () => Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const PrinterScreen()),
@@ -462,10 +668,14 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
           IconButton(
             icon: const Icon(Icons.lock_clock, color: Colors.orange),
             tooltip: 'Tutup Shift',
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: _tutupShift,
           ),
           IconButton(
             icon: const Icon(Icons.logout, color: Colors.white),
+            visualDensity:
+                isNarrowAppBar ? VisualDensity.compact : VisualDensity.standard,
             onPressed: _logout,
           ),
         ],
@@ -475,6 +685,125 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
         // di semua orientasi dan semua jenis navigation (3-button maupun gesture)
         child: Column(
           children: [
+            // ── Banner re-login halus saat token SyncEngine expired ──
+            // Tidak memaksa logout / menghapus SQLite — kasir bisa lanjut
+            // transaksi lokal dan login ulang kapan siap agar sync berlanjut.
+            if (syncState.authRequired && !_authBannerDismissed)
+              MaterialBanner(
+                backgroundColor: const Color(0xFFFDECEA),
+                leading: Icon(
+                  Icons.lock_clock_outlined,
+                  color: Colors.red.shade800,
+                ),
+                content: Text(
+                  'Sesi login berakhir — transaksi lokal tetap tersimpan aman'
+                  '${syncState.totalPendingOutbox > 0 ? ' (${syncState.totalPendingOutbox} antrean)' : ''}. '
+                  'Login ulang untuk melanjutkan sinkronisasi.',
+                  style: TextStyle(color: Colors.red.shade900, fontSize: 13),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _authBannerDismissed = true),
+                    child: Text(
+                      'Nanti',
+                      style: TextStyle(color: Colors.red.shade800),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const LoginScreen()),
+                      );
+                    },
+                    child: Text(
+                      'Login Ulang',
+                      style: TextStyle(
+                        color: Colors.red.shade900,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            // ── Banner Clock Skew (Phase 5) ──
+            if (_clockStatus != null &&
+                _clockStatus!.hasWarning &&
+                !_clockBannerDismissed)
+              MaterialBanner(
+                backgroundColor: _clockStatus!.isSevere
+                    ? const Color(0xFFFDECEA)
+                    : const Color(0xFFFFF8E1),
+                leading: Icon(
+                  Icons.schedule_rounded,
+                  color: _clockStatus!.isSevere
+                      ? Colors.red.shade800
+                      : Colors.amber.shade900,
+                ),
+                content: Text(
+                  _clockStatus!.message,
+                  style: TextStyle(
+                    color: _clockStatus!.isSevere
+                        ? Colors.red.shade900
+                        : Colors.amber.shade900,
+                    fontSize: 12.5,
+                    fontWeight: _clockStatus!.isSevere
+                        ? FontWeight.w600
+                        : FontWeight.normal,
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _clockBannerDismissed = true),
+                    child: Text(
+                      'Tutup',
+                      style: TextStyle(
+                        color: _clockStatus!.isSevere
+                            ? Colors.red.shade800
+                            : Colors.amber.shade900,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            // ── Banner Snapshot Lokal Fallback saat sinyal lemah (Phase 5) ──
+            if (_snapshotFallbackBannerMessage != null &&
+                !_snapshotBannerDismissed)
+              MaterialBanner(
+                backgroundColor: const Color(0xFFE8F4FD),
+                leading: Icon(
+                  Icons.cloud_off_outlined,
+                  color: Colors.blue.shade800,
+                ),
+                content: Text(
+                  _snapshotFallbackBannerMessage!,
+                  style: TextStyle(color: Colors.blue.shade900, fontSize: 12.5),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: _isRefreshingSnapshotBanner
+                        ? null
+                        : _retryRefreshMasterBanner,
+                    child: Text(
+                      _isRefreshingSnapshotBanner ? 'Menyegarkan...' : 'Refresh',
+                      style: TextStyle(
+                        color: Colors.blue.shade900,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _snapshotBannerDismissed = true),
+                    child: Text(
+                      'Tutup',
+                      style: TextStyle(color: Colors.blue.shade800),
+                    ),
+                  ),
+                ],
+              ),
             // ── Banner WA disconnect — hanya muncul kalau WA aktif
             // tapi server WA belum dikonfigurasi, dan belum di-dismiss
             if (_waDisconnected == 1 && !_waBannerDismissed)

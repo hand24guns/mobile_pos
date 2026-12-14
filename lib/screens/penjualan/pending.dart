@@ -16,20 +16,36 @@ extension PenjualanPendingX on _PenjualanScreenState {
     }
 
     // Tampilkan dialog — untuk update, field label sudah terisi nama sebelumnya
+    final isEditingPending =
+        _activePendingOrderID != null || _activeLocalPendingOrderID != null;
     final labelController = TextEditingController(
-      text: _activePendingOrderID != null ? _activePendingLabel : '',
+      text: isEditingPending ? _activePendingLabel : '',
     );
+    final isLocalMode = _isOfflineFirstMode;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Hold Order'),
-        content: TextField(
-          controller: labelController,
-          decoration: const InputDecoration(
-            labelText: 'Label / No. Meja (opsional)',
-            border: OutlineInputBorder(),
-          ),
-          autofocus: true,
+        title: Text(isLocalMode ? 'Hold Order (Lokal)' : 'Hold Order'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: labelController,
+              decoration: const InputDecoration(
+                labelText: 'Label / No. Meja (opsional)',
+                border: OutlineInputBorder(),
+              ),
+              autofocus: true,
+            ),
+            if (isLocalMode) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Pending order ini disimpan lokal di perangkat ini sehingga tetap dapat di-retrieve dan dicetak tanpa internet.',
+                style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+              ),
+            ],
+          ],
         ),
         actions: [
           TextButton(
@@ -51,6 +67,7 @@ extension PenjualanPendingX on _PenjualanScreenState {
       state: state,
       label: labelController.text.trim(),
       pendingOrderID: _activePendingOrderID,
+      localPendingOrderID: _activeLocalPendingOrderID,
     );
   }
 
@@ -58,7 +75,55 @@ extension PenjualanPendingX on _PenjualanScreenState {
     required PenjualanState state,
     required String? label,
     required int? pendingOrderID,
+    int? localPendingOrderID,
   }) async {
+    // Phase 5b: Di mode Offline-First (bukan edit pending cloud), simpan
+    // pending order secara lokal di SQLite (100% offline-capable).
+    if (_isOfflineFirstMode && pendingOrderID == null) {
+      final salesTipeNama = _channels
+              .firstWhere(
+                (c) =>
+                    int.tryParse(c['dim_salestipe_id'].toString()) ==
+                    state.salesTipeID,
+                orElse: () => {'nama': ''},
+              )['nama']
+              ?.toString() ??
+          '';
+      final res = await LocalPendingOrderRepository.savePendingFromLocalCart(
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        userId: _userID,
+        salesTipeId: state.salesTipeID,
+        salesTipeNama: salesTipeNama,
+        label: label ?? '',
+        keterangan: _keteranganController.text.trim(),
+        ongkir: _ongkir,
+        deviceCode: state.deviceCode,
+        localPendingOrderId: localPendingOrderID,
+      );
+
+      if (res['success'] == true) {
+        _showInfoToast(
+          localPendingOrderID != null
+              ? 'Pending order lokal diperbarui'
+              : 'Order disimpan sebagai pending lokal',
+          backgroundColor: Colors.orange.shade800,
+          icon: Icons.pause_circle_outline_rounded,
+        );
+        _setState(() {
+          _activePendingOrderID = null;
+          _activeLocalPendingOrderID = null;
+        });
+        await _resetTransaksi();
+      } else {
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal simpan pending lokal',
+          title: 'Gagal Simpan Pending',
+        );
+      }
+      return;
+    }
+
     final session = await SessionService.getSession();
     final res = await PendingOrderService.savePending(
       number: state.number,
@@ -81,7 +146,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
         backgroundColor: Colors.orange.shade800,
         icon: Icons.pause_circle_outline_rounded,
       );
-      _setState(() => _activePendingOrderID = null);
+      _setState(() {
+        _activePendingOrderID = null;
+        _activeLocalPendingOrderID = null;
+      });
       await _resetTransaksi();
     } else {
       await _showErrorAlert(
@@ -92,17 +160,35 @@ extension PenjualanPendingX on _PenjualanScreenState {
   }
 
   // ============================================================
-  // RETRIEVE ORDER
+  // RETRIEVE ORDER — Gabungan Pending Lokal (Phase 5b) + Cloud
   // ============================================================
   Future<void> _showRetrieveDialog() async {
     final state = ref.read(penjualanProvider);
-    final orders = await PendingOrderService.getPendingOrders(
-      storeId: state.storeID,
+
+    final localOrders = LocalDatabase.instance.isAvailable
+        ? await LocalPendingOrderRepository.listPendingOrders(
+            storeId: state.storeID,
+          )
+        : <Map<String, dynamic>>[];
+
+    List<Map<String, dynamic>> cloudOrders = [];
+    final onlineNow = await ConnectivityService.instance.checkOnlineNow();
+    if (onlineNow) {
+      cloudOrders = await PendingOrderService.getPendingOrders(
+        storeId: state.storeID,
+      );
+    }
+
+    final orders = LocalPendingOrderRepository.mergePendingOrders(
+      localOrders: localOrders,
+      cloudOrders: cloudOrders,
     );
 
     if (orders.isEmpty) {
       await _showWarningAlert(
-        'Saat ini tidak ada pending order untuk outlet ini.',
+        onlineNow
+            ? 'Saat ini tidak ada pending order untuk outlet ini.'
+            : 'Perangkat sedang offline dan tidak ada pending order lokal di tablet ini.',
         title: 'Tidak Ada Pending Order',
       );
       return;
@@ -113,20 +199,45 @@ extension PenjualanPendingX on _PenjualanScreenState {
       context: context,
       isScrollControlled: true,
       builder: (_) => SizedBox(
-        height: MediaQuery.of(context).size.height * 0.6,
+        height: MediaQuery.of(context).size.height * 0.65,
         child: Column(
           children: [
             Container(
               padding: const EdgeInsets.all(16),
               color: const Color(0xFF1D273B),
               width: double.infinity,
-              child: const Text(
-                'Pending Orders',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16,
-                ),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Pending Orders',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  if (!onlineNow)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.orange.shade700,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        'Mode Offline (Lokal)',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
             Expanded(
@@ -134,33 +245,76 @@ extension PenjualanPendingX on _PenjualanScreenState {
                 itemCount: orders.length,
                 itemBuilder: (_, i) {
                   final order = orders[i];
+                  final isLocal = (order['source'] ?? 'cloud') == 'local';
                   // Status 'REQ VO' = void sudah diajukan, menunggu approval
                   final isReqVoid =
-                      (order['status']?.toString() ?? '') == 'REQ VO';
+                      !isLocal && (order['status']?.toString() ?? '') == 'REQ VO';
+                  final createdRaw = (order['created_date'] ?? '').toString();
+                  final createdDisplay = createdRaw.length >= 16
+                      ? createdRaw.substring(0, 16)
+                      : createdRaw;
+                  final displayTitle =
+                      (order['label']?.toString().isNotEmpty == true)
+                          ? order['label'].toString()
+                          : (order['kode'] ?? '').toString();
+                  final memberText =
+                      (order['member'] as String?)?.isNotEmpty == true
+                          ? order['member'] as String
+                          : 'Tanpa Member';
+
                   return Card(
                     margin: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 6,
                     ),
                     child: ListTile(
-                      leading: const Icon(
-                        Icons.receipt_long,
-                        color: Color(0xFF1D273B),
+                      leading: Icon(
+                        isLocal
+                            ? Icons.tablet_android_outlined
+                            : Icons.receipt_long,
+                        color: isLocal
+                            ? Colors.teal.shade700
+                            : const Color(0xFF1D273B),
                       ),
-                      title: Row(
+                      title: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Flexible(
+                          Text(
+                            displayTitle,
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          // Label sumber: Lokal (perangkat ini) vs Cloud (tr_sales_order)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isLocal
+                                  ? Colors.teal.shade50
+                                  : Colors.indigo.shade50,
+                              border: Border.all(
+                                color: isLocal
+                                    ? Colors.teal.shade300
+                                    : Colors.indigo.shade300,
+                              ),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
                             child: Text(
-                              order['label']?.isNotEmpty == true
-                                  ? order['label']
-                                  : order['kode'],
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.bold),
-                              overflow: TextOverflow.ellipsis,
+                              isLocal ? 'LOKAL' : 'CLOUD',
+                              style: TextStyle(
+                                color: isLocal
+                                    ? Colors.teal.shade800
+                                    : Colors.indigo.shade800,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ),
-                          if (isReqVoid) ...[
-                            const SizedBox(width: 8),
+                          if (isReqVoid)
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -180,16 +334,16 @@ extension PenjualanPendingX on _PenjualanScreenState {
                                 ),
                               ),
                             ),
-                          ],
                         ],
                       ),
                       subtitle: Text(
-                        '${(order['member'] as String?)?.isNotEmpty == true ? order['member'] : 'Tanpa Member'} • ${order['created_date'].toString().substring(0, 16)}',
+                        '$memberText • $createdDisplay'
+                        '${isLocal && (order['total'] as num? ?? 0) > 0 ? ' • Rp ${CurrencyFormat.format(order['total'])}' : ''}',
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          // Print pending
+                          // Print pending (lokal offline & cloud online)
                           IconButton(
                             icon: const Icon(
                               Icons.print_outlined,
@@ -205,15 +359,21 @@ extension PenjualanPendingX on _PenjualanScreenState {
                               Icons.play_circle,
                               color: isReqVoid ? Colors.grey : Colors.green,
                             ),
-                            // Order yang sudah REQ VO tidak bisa di-retrieve
+                            tooltip: isLocal
+                                ? 'Muat Pending Lokal'
+                                : 'Retrieve Pending Cloud',
                             onPressed: isReqVoid
                                 ? null
                                 : () async {
                                     Navigator.pop(context);
-                                    await _retrievePending(
-                                      int.parse(order['id'].toString()),
-                                      order['member'] as String? ?? '',
-                                    );
+                                    if (isLocal) {
+                                      await _retrieveLocalPending(order);
+                                    } else {
+                                      await _retrievePending(
+                                        int.parse(order['id'].toString()),
+                                        order['member'] as String? ?? '',
+                                      );
+                                    }
                                   },
                           ),
                           IconButton(
@@ -221,60 +381,90 @@ extension PenjualanPendingX on _PenjualanScreenState {
                               Icons.delete,
                               color: isReqVoid ? Colors.grey : Colors.red,
                             ),
-                            tooltip: 'Ajukan Void',
-                            // Sudah diajukan void → tidak perlu diajukan lagi
+                            tooltip: isLocal
+                                ? 'Hapus Pending Lokal'
+                                : 'Ajukan Void',
                             onPressed: isReqVoid
                                 ? null
                                 : () async {
-                              final del = await showDialog<bool>(
-                                context: context,
-                                builder: (_) => AlertDialog(
-                                  title: const Text('Ajukan Void Order?'),
-                                  content: Text(
-                                    'Request void untuk order ${order['label']?.toString().isNotEmpty == true ? order['label'] : order['kode']} akan diajukan.',
-                                  ),
-                                  actions: [
-                                    TextButton(
-                                      onPressed: () =>
-                                          Navigator.pop(context, false),
-                                      child: const Text('Batal'),
-                                    ),
-                                    ElevatedButton(
-                                      onPressed: () =>
-                                          Navigator.pop(context, true),
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: Colors.red,
+                                    final del = await showDialog<bool>(
+                                      context: context,
+                                      builder: (_) => AlertDialog(
+                                        title: Text(
+                                          isLocal
+                                              ? 'Hapus Pending Lokal?'
+                                              : 'Ajukan Void Order?',
+                                        ),
+                                        content: Text(
+                                          isLocal
+                                              ? 'Pending order lokal "$displayTitle" akan dihapus dari perangkat ini.'
+                                              : 'Request void untuk order $displayTitle akan diajukan.',
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(context, false),
+                                            child: const Text('Batal'),
+                                          ),
+                                          ElevatedButton(
+                                            onPressed: () =>
+                                                Navigator.pop(context, true),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: Colors.red,
+                                            ),
+                                            child: Text(
+                                              isLocal ? 'Hapus' : 'Ajukan',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                      child: const Text(
-                                        'Ajukan',
-                                        style: TextStyle(color: Colors.white),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                              if (del == true) {
-                                if (mounted)
-                                  Navigator.pop(
-                                      context); // Tutup bottom sheet aktif
-                                final ok = await _deletePending(
-                                    int.parse(order['id'].toString()));
-                                if (ok) {
-                                  _showInfoToast(
-                                    'Request void pending order diajukan',
-                                    backgroundColor: Colors.orange.shade800,
-                                  );
-                                } else {
-                                  await _showErrorAlert(
-                                    'Gagal mengajukan void pending order.',
-                                    title: 'Gagal Ajukan Void',
-                                  );
-                                }
-                                if (mounted) {
-                                  _showRetrieveDialog(); // Panggil dialog segar dari konteks utama
-                                }
-                              }
-                            },
+                                    );
+                                    if (del == true) {
+                                      if (mounted) Navigator.pop(context);
+                                      if (isLocal) {
+                                        final localId =
+                                            int.parse(order['id'].toString());
+                                        final ok =
+                                            await LocalPendingOrderRepository
+                                                .deletePendingOrder(localId);
+                                        if (ok) {
+                                          if (_activeLocalPendingOrderID ==
+                                              localId) {
+                                            _setState(() =>
+                                                _activeLocalPendingOrderID =
+                                                    null);
+                                          }
+                                          _showInfoToast(
+                                            'Pending order lokal dihapus',
+                                            backgroundColor:
+                                                Colors.orange.shade800,
+                                          );
+                                        }
+                                      } else {
+                                        final ok = await _deletePending(
+                                          int.parse(order['id'].toString()),
+                                        );
+                                        if (ok) {
+                                          _showInfoToast(
+                                            'Request void pending order diajukan',
+                                            backgroundColor:
+                                                Colors.orange.shade800,
+                                          );
+                                        } else {
+                                          await _showErrorAlert(
+                                            'Gagal mengajukan void pending order.',
+                                            title: 'Gagal Ajukan Void',
+                                          );
+                                        }
+                                      }
+                                      if (mounted) {
+                                        _showRetrieveDialog();
+                                      }
+                                    }
+                                  },
                           ),
                         ],
                       ),
@@ -287,6 +477,78 @@ extension PenjualanPendingX on _PenjualanScreenState {
         ),
       ),
     );
+  }
+
+  /// Phase 5b: Retrieve pending order lokal ke keranjang SQLite aktif (100% offline).
+  Future<void> _retrieveLocalPending(Map<String, dynamic> order) async {
+    final state = ref.read(penjualanProvider);
+    final localId = int.tryParse(order['id']?.toString() ?? '') ?? 0;
+    if (localId <= 0) return;
+
+    final res = await LocalPendingOrderRepository.retrievePendingToLocalCart(
+      localPendingOrderId: localId,
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
+    );
+
+    if (res['success'] != true) {
+      await _showErrorAlert(
+        res['message']?.toString() ?? 'Gagal memuat pending order lokal.',
+        title: 'Gagal Retrieve Order',
+      );
+      return;
+    }
+
+    final resolvedSalesTipeID =
+        int.tryParse(res['salestipe_id']?.toString() ?? '') ?? 0;
+    final effectiveSalesTipeID =
+        resolvedSalesTipeID > 0 ? resolvedSalesTipeID : state.salesTipeID;
+
+    final localPreview = await LocalInvoiceNumberGenerator.previewNextNumber(
+          storeId: state.storeID,
+        ) ??
+        state.number;
+
+    ref.read(penjualanProvider.notifier).setInitialData(
+          number: localPreview,
+          storeID: state.storeID,
+          storeName: state.storeName,
+          organisasiID: state.organisasiID,
+          salesTipeID: effectiveSalesTipeID,
+        );
+
+    final memberID = int.tryParse(res['member_id']?.toString() ?? '') ?? 0;
+    if (memberID > 0) {
+      _memberController.text = (res['member'] ?? '').toString();
+      ref.read(penjualanProvider.notifier).setMember(
+            memberID,
+            (res['member_nama'] ?? '').toString(),
+            memberEmail: (res['member_email'] ?? '').toString(),
+            initialPoints: (res['member_active_point'] as num?)?.toInt() ?? 0,
+          );
+    } else {
+      _memberController.clear();
+      ref.read(penjualanProvider.notifier).setMember(null, '');
+    }
+
+    _keteranganController.text = (res['keterangan'] ?? '').toString();
+
+    ref.read(penjualanProvider.notifier).setReturSource('');
+    ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+    _setState(() {
+      _onlineCartSessionLocked = false;
+      _activeVoucher = '';
+      _ongkir = (res['ongkir'] as num?)?.toDouble() ?? 0.0;
+      _activePendingOrderID = null;
+      _activeLocalPendingOrderID = localId;
+      _activePendingLabel = (res['order_nama'] ?? '').toString();
+    });
+    _clearKemasanState();
+
+    await _refreshLocalCart();
+    _loadImageProducts();
+    _focusSku();
+    _showSuccessToast('Pending order lokal berhasil dimuat');
   }
 
   Future<void> _retrievePending(int salesOrderID, String member) async {
@@ -350,12 +612,16 @@ extension PenjualanPendingX on _PenjualanScreenState {
 
       // Bersihkan voucher, ongkir, & redeem poin dari keranjang sebelumnya
       // agar tidak terbawa ke order pending
+      if (LocalDatabase.instance.isAvailable) {
+        await LocalCartRepository.clearCart(state.storeID);
+      }
       ref.read(penjualanProvider.notifier).setReturSource('');
       ref.read(penjualanProvider.notifier).setRedeemPoints(0);
       _setState(() {
         _activeVoucher = '';
         _ongkir = 0;
         _activePendingOrderID = salesOrderID;
+        _activeLocalPendingOrderID = null;
         _activePendingLabel = res['order_nama'] as String? ?? '';
       });
       // Override box dari keranjang sebelumnya tidak boleh terbawa
@@ -549,10 +815,15 @@ extension PenjualanPendingX on _PenjualanScreenState {
 
     final salesOrderID = int.parse(order['id'].toString());
     final state = ref.read(penjualanProvider);
+    final isLocal = (order['source'] ?? 'cloud') == 'local';
 
-    final itemsRes = await PendingOrderService.getPendingOrderItems(
-      salesOrderId: salesOrderID,
-    );
+    final itemsRes = isLocal
+        ? await LocalPendingOrderRepository.getLocalPendingOrderItems(
+            localPendingOrderId: salesOrderID,
+          )
+        : await PendingOrderService.getPendingOrderItems(
+            salesOrderId: salesOrderID,
+          );
 
     if (itemsRes['success'] != true) {
       await _showErrorAlert(
@@ -562,7 +833,15 @@ extension PenjualanPendingX on _PenjualanScreenState {
       return null;
     }
 
-    final storeRes = await StoreService.getStoreData(state.storeID);
+    Map<String, dynamic> storeRes;
+    if (isLocal) {
+      storeRes = (await MasterSyncService.getLocalStoreConfig(state.storeID)) ??
+          (_isOnline
+              ? await StoreService.getStoreData(state.storeID)
+              : {'nama': state.storeName});
+    } else {
+      storeRes = await StoreService.getStoreData(state.storeID);
+    }
 
     // Gunakan salestipe_nama & keterangan dari header order (bukan dari state aktif)
     final salesTipeNama = (itemsRes['salestipe_nama'] as String? ?? '')
