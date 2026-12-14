@@ -9,6 +9,11 @@ class AuthService {
   static Future<Map<String, dynamic>> login(
       String username, String password) async {
     try {
+      String deviceToken = '';
+      try {
+        deviceToken = (await SessionService.getDeviceToken()).trim();
+      } catch (_) {}
+
       final dio = ApiService.getDio();
       final response = await dio.post(
         '/auth.php',
@@ -16,6 +21,7 @@ class AuthService {
           'action': 'login',
           'username': username,
           'password': password,
+          if (deviceToken.isNotEmpty) 'device_token': deviceToken,
         }),
       );
 

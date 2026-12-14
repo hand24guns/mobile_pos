@@ -9,6 +9,8 @@ class PenjualanState {
   final int? dimZonaId;
   final String zonaKode;
   final String zonaNama;
+  final String deviceCode;
+  final bool offlineFirstEnabled;
   final int salesTipeID;
   final int? memberID;
   final String memberNama;
@@ -49,6 +51,8 @@ class PenjualanState {
     this.dimZonaId,
     this.zonaKode = '',
     this.zonaNama = '',
+    this.deviceCode = '',
+    this.offlineFirstEnabled = false,
     this.salesTipeID = 1,
     this.memberID,
     this.memberNama = '',
@@ -87,6 +91,8 @@ class PenjualanState {
     bool clearDimZonaId = false,
     String? zonaKode,
     String? zonaNama,
+    String? deviceCode,
+    bool? offlineFirstEnabled,
     int? salesTipeID,
     int? memberID,
     String? memberNama,
@@ -123,6 +129,8 @@ class PenjualanState {
       dimZonaId: clearDimZonaId ? null : (dimZonaId ?? this.dimZonaId),
       zonaKode: zonaKode ?? this.zonaKode,
       zonaNama: zonaNama ?? this.zonaNama,
+      deviceCode: deviceCode ?? this.deviceCode,
+      offlineFirstEnabled: offlineFirstEnabled ?? this.offlineFirstEnabled,
       salesTipeID: salesTipeID ?? this.salesTipeID,
       memberID: memberID ?? this.memberID,
       memberNama: memberNama ?? this.memberNama,
@@ -206,6 +214,16 @@ class PenjualanNotifier extends StateNotifier<PenjualanState> {
       clearDimZonaId: normalizedZonaId == null,
       zonaKode: zonaKode.trim(),
       zonaNama: zonaNama.trim(),
+    );
+  }
+
+  void setDeviceConfig({
+    required String deviceCode,
+    required bool offlineFirstEnabled,
+  }) {
+    state = state.copyWith(
+      deviceCode: deviceCode.trim().toUpperCase(),
+      offlineFirstEnabled: offlineFirstEnabled,
     );
   }
 
@@ -364,6 +382,8 @@ class PenjualanNotifier extends StateNotifier<PenjualanState> {
       dimZonaId: state.dimZonaId,
       zonaKode: state.zonaKode,
       zonaNama: state.zonaNama,
+      deviceCode: state.deviceCode,
+      offlineFirstEnabled: state.offlineFirstEnabled,
       salesTipeID: state.salesTipeID,
       memberID: memberID,
       memberNama: memberNama,
@@ -450,6 +470,8 @@ class PenjualanNotifier extends StateNotifier<PenjualanState> {
         dimZonaId: state.dimZonaId,
         zonaKode: state.zonaKode,
         zonaNama: state.zonaNama,
+        deviceCode: state.deviceCode,
+        offlineFirstEnabled: state.offlineFirstEnabled,
         loyaltyActive: state.loyaltyActive,
         loyaltyCanEarn: state.loyaltyCanEarn,
         loyaltyCanRedeem: state.loyaltyCanRedeem,

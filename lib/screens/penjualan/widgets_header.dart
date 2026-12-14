@@ -444,6 +444,49 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     );
   }
 
+  // ============================================================
+  // BADGE KODE PERANGKAT (Phase 2 — read-only, non-intrusif)
+  // Hanya tampil jika registrasi device (`registerDevice`) berhasil.
+  // ============================================================
+  Widget _buildDeviceBadge(PenjualanState state, {bool compact = false}) {
+    final code = state.deviceCode.trim();
+    if (code.isEmpty) return const SizedBox.shrink();
+
+    final fontSize = compact ? 9.5 : 10.5;
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 5 : 6,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1D273B).withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: const Color(0xFF1D273B).withValues(alpha: 0.25),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.tablet_android_outlined,
+            size: fontSize + 1,
+            color: const Color(0xFF1D273B),
+          ),
+          const SizedBox(width: 2),
+          Text(
+            'Dev $code',
+            style: TextStyle(
+              fontSize: fontSize,
+              fontWeight: FontWeight.w700,
+              color: const Color(0xFF1D273B),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // Header SELALU menggunakan input box (bukan ikon) untuk Member,
   // Voucher, Retur, dan Keterangan — termasuk pada tablet 7" dengan
   // 3-button navigation (body ~390-530dp landscape). Untuk ruang yang
@@ -499,6 +542,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                 ),
               ),
               const SizedBox(width: 8),
+              if (state.deviceCode.trim().isNotEmpty) ...[
+                _buildDeviceBadge(state),
+                const SizedBox(width: 6),
+              ],
               Text(
                 state.number,
                 style: TextStyle(
@@ -683,12 +730,23 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                         ],
                       ],
                     ),
-                    Text(
-                      state.number,
-                      style: TextStyle(
-                        fontSize: smallFont,
-                        color: Colors.grey,
-                      ),
+                    Row(
+                      children: [
+                        if (state.deviceCode.trim().isNotEmpty) ...[
+                          _buildDeviceBadge(state, compact: true),
+                          const SizedBox(width: 4),
+                        ],
+                        Flexible(
+                          child: Text(
+                            state.number,
+                            style: TextStyle(
+                              fontSize: smallFont,
+                              color: Colors.grey,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),

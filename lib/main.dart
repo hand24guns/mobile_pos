@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'local/clock_service.dart';
+import 'local/local_database.dart';
 import 'services/api_service.dart';
+import 'services/connectivity_service.dart';
 import 'screens/splash_screen.dart';
 
 void main() async {
@@ -9,6 +12,17 @@ void main() async {
   // Load custom base URL (kalau user pernah setting) sebelum widget lain
   // sempat memakai ApiService.baseUrl / ApiService.getDio().
   await ApiService.init();
+
+  // Inisialisasi defensif layer Offline-First (Phase 2):
+  // Kegagalan membuka SQLite / clock / connectivity tidak boleh menghalangi
+  // startup aplikasi — app tetap berjalan normal di mode Online Eksisting.
+  try {
+    await LocalDatabase.instance.ensureInitialized();
+    await ClockService.instance.init();
+    await ConnectivityService.instance.init();
+  } catch (e) {
+    debugPrint('[main] Offline foundation init skipped: $e');
+  }
 
   runApp(
     const ProviderScope(

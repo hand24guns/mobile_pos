@@ -2,28 +2,9 @@
 // Berisi method/widget yang dipindah ke extension agar file utama lebih ringkas.
 // Behavior identik dengan versi monolitik sebelumnya.
 //
-// CATATAN: butuh package flutter_cache_manager di pubspec.yaml
-// (sudah ditambahkan) dan import di penjualan_screen.dart (file utama):
-//   import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+// `productImageCacheManager` di-import lewat penjualan_screen.dart dari
+// `lib/utils/product_image_cache.dart` agar dapat dipakai bersama MasterSyncService.
 part of 'penjualan_screen.dart';
-
-// ============================================================
-// CACHE MANAGER KHUSUS GAMBAR PRODUK
-// Dipisah dari default cache manager cached_network_image supaya:
-// - Gambar produk tidak ikut ke-evict bareng cache lain di app
-// - stalePeriod jelas: gambar dianggap "boleh dipakai apa adanya"
-//   selama 7 hari sebelum dicoba re-fetch di background (tetap tampil
-//   dari cache dulu selama re-fetch, tidak blocking UI)
-// - maxNrOfCacheObjects dibatasi supaya tidak membengkak tanpa batas
-//   di tablet dengan storage terbatas
-// ============================================================
-final CacheManager productImageCacheManager = CacheManager(
-  Config(
-    'productImageCache',
-    stalePeriod: const Duration(days: 7),
-    maxNrOfCacheObjects: 300,
-  ),
-);
 
 extension PenjualanProductsX on _PenjualanScreenState {
   Future<void> _searchProduk(String sku) async {
