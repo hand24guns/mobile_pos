@@ -1,0 +1,221 @@
+import 'dart:math' as math;
+import 'package:sqflite/sqflite.dart';
+import '../services/api_service.dart';
+import 'clock_service.dart';
+import 'local_database.dart';
+
+class AllocatedInvoiceNumber {
+  final String number;
+  final String storeKode;
+  final String dateYmd;
+  final String deviceCode;
+  final int series;
+
+  const AllocatedInvoiceNumber({
+    required this.number,
+    required this.storeKode,
+    required this.dateYmd,
+    required this.deviceCode,
+    required this.series,
+  });
+}
+
+/// Generator nomor invoice lokal format permanen per device:
+/// `{storeKode}{yyMMdd}.{deviceCode}{5 digit}` — contoh: `TBT261207.A00076`.
+///
+/// - [previewNextNumber] bersifat read-only (tidak menaikkan counter).
+/// - [allocateNextNumberInTx] dipanggil di dalam ACID transaction SQLite saat
+///   checkout commit agar counter ikut rollback bila transaksi gagal.
+/// - [syncCounterAtLeast] menjamin counter tidak pernah mundur:
+///   `last_series = max(local_counter, server_last_series_today)`.
+class LocalInvoiceNumberGenerator {
+  LocalInvoiceNumberGenerator._();
+
+  /// Format nomor invoice standar offline-first.
+  static String formatInvoiceNumber({
+    required String storeKode,
+    required String dateYmd,
+    required String deviceCode,
+    required int series,
+  }) {
+    final safeStoreKode = storeKode.trim();
+    final safeDateYmd = dateYmd.trim();
+    final safeDeviceCode = deviceCode.trim().toUpperCase();
+    final safeSeries = series < 1 ? 1 : series;
+    final paddedSeries = safeSeries.toString().padLeft(5, '0');
+    return '$safeStoreKode$safeDateYmd.$safeDeviceCode$paddedSeries';
+  }
+
+  /// Sinkronkan counter lokal agar minimal sama dengan `serverLastSeries`.
+  /// Mengembalikan nilai counter final yang tersimpan.
+  static Future<int> syncCounterAtLeast({
+    required DatabaseExecutor db,
+    required int storeId,
+    required String dateYmd,
+    required String deviceCode,
+    required int serverLastSeries,
+    String? baseUrl,
+  }) async {
+    final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+    final normalizedCode = deviceCode.trim().toUpperCase();
+    final safeServer = serverLastSeries < 0 ? 0 : serverLastSeries;
+
+    final existingRows = await db.query(
+      'local_device_counters',
+      columns: ['last_series'],
+      where:
+          'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+      whereArgs: [scopedUrl, storeId, dateYmd, normalizedCode],
+      limit: 1,
+    );
+
+    final localSeries = existingRows.isNotEmpty
+        ? ((existingRows.first['last_series'] as num?)?.toInt() ?? 0)
+        : 0;
+    final mergedSeries = math.max(localSeries, safeServer);
+
+    if (existingRows.isEmpty || mergedSeries != localSeries) {
+      await db.insert(
+        'local_device_counters',
+        {
+          'base_url': scopedUrl,
+          'store_id': storeId,
+          'date_ymd': dateYmd,
+          'device_code': normalizedCode,
+          'last_series': mergedSeries,
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    return mergedSeries;
+  }
+
+  /// Preview nomor invoice berikutnya secara read-only (tanpa increment counter).
+  /// Mengembalikan `null` bila SQLite belum tersedia atau device belum terdaftar.
+  static Future<String?> previewNextNumber({
+    required int storeId,
+    DateTime? effectiveNow,
+    String? baseUrl,
+    DatabaseExecutor? dbOverride,
+  }) async {
+    final db = dbOverride ?? await LocalDatabase.instance.ensureInitialized();
+    if (db == null) return null;
+
+    final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+    final cfgRows = await db.query(
+      'local_device_config',
+      columns: ['store_kode', 'device_code'],
+      where: 'base_url = ? AND store_id = ?',
+      whereArgs: [scopedUrl, storeId],
+      limit: 1,
+    );
+    if (cfgRows.isEmpty) return null;
+
+    final storeKode = (cfgRows.first['store_kode'] ?? '').toString().trim();
+    final deviceCode =
+        (cfgRows.first['device_code'] ?? '').toString().trim().toUpperCase();
+    if (storeKode.isEmpty || deviceCode.isEmpty) return null;
+
+    final instant = effectiveNow ?? ClockService.instance.effectiveNow();
+    final dateYmd = ClockService.formatWibDateYmd(instant);
+
+    final counterRows = await db.query(
+      'local_device_counters',
+      columns: ['last_series'],
+      where:
+          'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+      whereArgs: [scopedUrl, storeId, dateYmd, deviceCode],
+      limit: 1,
+    );
+
+    final lastSeries = counterRows.isNotEmpty
+        ? ((counterRows.first['last_series'] as num?)?.toInt() ?? 0)
+        : 0;
+
+    return formatInvoiceNumber(
+      storeKode: storeKode,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      series: lastSeries + 1,
+    );
+  }
+
+  /// Alokasikan nomor invoice berikutnya secara atomik di dalam [Transaction].
+  /// Wajib dipanggil di dalam `db.transaction((txn) async { ... })` saat checkout.
+  static Future<AllocatedInvoiceNumber> allocateNextNumberInTx(
+    Transaction txn, {
+    required int storeId,
+    DateTime? effectiveNow,
+    String? baseUrl,
+  }) async {
+    final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+    final cfgRows = await txn.query(
+      'local_device_config',
+      columns: ['store_kode', 'device_code'],
+      where: 'base_url = ? AND store_id = ?',
+      whereArgs: [scopedUrl, storeId],
+      limit: 1,
+    );
+    if (cfgRows.isEmpty) {
+      throw StateError(
+        'Device belum terdaftar di local_device_config untuk store_id=$storeId',
+      );
+    }
+
+    final storeKode = (cfgRows.first['store_kode'] ?? '').toString().trim();
+    final deviceCode =
+        (cfgRows.first['device_code'] ?? '').toString().trim().toUpperCase();
+    if (storeKode.isEmpty || deviceCode.isEmpty) {
+      throw StateError(
+        'Konfigurasi store_kode/device_code tidak valid untuk store_id=$storeId',
+      );
+    }
+
+    final instant = effectiveNow ?? ClockService.instance.effectiveNow();
+    final dateYmd = ClockService.formatWibDateYmd(instant);
+
+    final counterRows = await txn.query(
+      'local_device_counters',
+      columns: ['last_series'],
+      where:
+          'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+      whereArgs: [scopedUrl, storeId, dateYmd, deviceCode],
+      limit: 1,
+    );
+
+    final currentLast = counterRows.isNotEmpty
+        ? ((counterRows.first['last_series'] as num?)?.toInt() ?? 0)
+        : 0;
+    final nextSeries = currentLast + 1;
+
+    await txn.insert(
+      'local_device_counters',
+      {
+        'base_url': scopedUrl,
+        'store_id': storeId,
+        'date_ymd': dateYmd,
+        'device_code': deviceCode,
+        'last_series': nextSeries,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+
+    final number = formatInvoiceNumber(
+      storeKode: storeKode,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      series: nextSeries,
+    );
+
+    return AllocatedInvoiceNumber(
+      number: number,
+      storeKode: storeKode,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      series: nextSeries,
+    );
+  }
+}

@@ -418,6 +418,66 @@ extension PenjualanDataX on _PenjualanScreenState {
 
     if (mounted) _setState(() => _isLoading = false);
     _loadImageProducts(clearExisting: true);
+    unawaited(
+      _initOfflineFoundation(
+        storeID: storeID,
+        organisasiID: organisasiID,
+      ),
+    );
+  }
+
+  /// Phase 2 Foundation (non-blocking, zero impact ke flow online eksisting):
+  /// - Registrasi / auto-reclaim kode device (`A`–`Z`) agar badge `Dev A` tampil.
+  /// - Bila outlet diaktifkan `offline_first_enabled = 1` di server, hangat-kan
+  ///   snapshot master SQLite + logo + gambar di background.
+  Future<void> _initOfflineFoundation({
+    required int storeID,
+    required int organisasiID,
+  }) async {
+    try {
+      // 1. Tampilkan segera dari cache lokal jika perangkat sudah pernah terdaftar
+      final cached = await DeviceConfigService.getCachedConfig(storeID);
+      if (mounted &&
+          _activeStoreID == storeID &&
+          cached != null &&
+          cached.isActive &&
+          cached.deviceCode.isNotEmpty) {
+        ref.read(penjualanProvider.notifier).setDeviceConfig(
+              deviceCode: cached.deviceCode,
+              offlineFirstEnabled: cached.offlineFirstEnabled,
+            );
+      }
+
+      // 2. Registrasi / sinkronisasi status terbaru dari server
+      final reg = await DeviceConfigService.registerDevice(
+        storeId: storeID,
+        organisasiId: organisasiID,
+      );
+      if (!mounted || _activeStoreID != storeID) return;
+
+      if (reg.registered && reg.deviceCode.isNotEmpty) {
+        ref.read(penjualanProvider.notifier).setDeviceConfig(
+              deviceCode: reg.deviceCode,
+              offlineFirstEnabled: reg.offlineFirstEnabled,
+            );
+
+        // 3. Hangatkan snapshot master di background khusus bila outlet diaktifkan
+        if (reg.offlineFirstEnabled && !reg.unsupportedByServer) {
+          await MasterSyncService.syncSnapshot(
+            storeId: storeID,
+            organisasiId: organisasiID,
+            minInterval: const Duration(minutes: 5),
+          );
+        }
+      } else if (reg.unsupportedByServer || reg.errorCode == 'DEVICE_INACTIVE') {
+        ref.read(penjualanProvider.notifier).setDeviceConfig(
+              deviceCode: '',
+              offlineFirstEnabled: false,
+            );
+      }
+    } catch (e) {
+      debugPrint('[_initOfflineFoundation] dilewati secara aman: $e');
+    }
   }
 
   Future<void> _logout() async {

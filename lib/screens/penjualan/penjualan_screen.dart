@@ -29,9 +29,11 @@ import '../../widgets/add_member_sheet.dart';
 import '../../widgets/send_invoice_email_dialog.dart';
 import '../../widgets/pos_alert_dialog.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../services/api_service.dart';
+import '../../local/device_config_service.dart';
+import '../../local/master_sync_service.dart';
+import '../../utils/product_image_cache.dart';
 
 // ── File ini dipecah ke beberapa part untuk maintenance ──
 part 'shift.dart';
