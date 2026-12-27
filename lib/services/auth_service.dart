@@ -228,8 +228,7 @@ class AuthService {
       case DioExceptionType.connectionError:
         return {
           'success': false,
-          'message':
-              'Gagal terhubung ke server. Periksa koneksi internet atau pengaturan URL server.',
+          'message': 'Gagal terhubung ke server. Periksa koneksi internet Anda.',
         };
       case DioExceptionType.cancel:
         return {

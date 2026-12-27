@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../services/api_service.dart';
 import '../services/session_service.dart';
 import 'login_screen.dart';
 import 'home_screen.dart';
@@ -24,7 +25,8 @@ class _SplashScreenState extends State<SplashScreen> {
   }
 
   Future<void> _checkSession() async {
-    final isLoggedIn = await SessionService.isLoggedIn();
+    final forceRelogin = ApiService.hasPendingReloginNotice;
+    final isLoggedIn = !forceRelogin && await SessionService.isLoggedIn();
     if (!mounted) return;
 
     Navigator.pushReplacement(

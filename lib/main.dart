@@ -9,8 +9,8 @@ import 'screens/splash_screen.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Load custom base URL (kalau user pernah setting) sebelum widget lain
-  // sempat memakai ApiService.baseUrl / ApiService.getDio().
+  // Validasi base URL resmi (HTTPS) & bersihkan override custom URL lama (jika ada)
+  // sebelum widget lain sempat memakai ApiService.baseUrl / ApiService.getDio().
   await ApiService.init();
 
   // Inisialisasi defensif layer Offline-First (Phase 2):

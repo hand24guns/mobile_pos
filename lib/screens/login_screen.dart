@@ -10,9 +10,6 @@ class _LoginColors {
   static const Color bgMain = Color(0xFF151F2C);
   static const Color bgLight = Color(0xFF1F2E42);
 
-  // Surface dialog
-  static const Color surface = Color(0xFF1A2636);
-
   // Aksen (fokus input, tombol, dekorasi)
   static const Color accent = Color(0xFF38BDF8);
   static const Color buttonStart = Color(0xFF2563EB);
@@ -20,7 +17,9 @@ class _LoginColors {
 }
 
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+  final String? initialNotice;
+
+  const LoginScreen({super.key, this.initialNotice});
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -32,6 +31,20 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool _isLoading = false;
   bool _obscurePassword = true;
+  String? _reloginNotice;
+
+  @override
+  void initState() {
+    super.initState();
+    _reloginNotice = widget.initialNotice ?? ApiService.consumeReloginNotice();
+  }
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
 
   Future<void> _login() async {
     if (_usernameController.text.isEmpty || _passwordController.text.isEmpty) {
@@ -72,116 +85,6 @@ class _LoginScreenState extends State<LoginScreen> {
         );
       }
     }
-  }
-
-  // ---------------------------------------------------------------------
-  // Pengaturan Base URL (multi-domain)
-  // ---------------------------------------------------------------------
-
-  Future<void> _showBaseUrlDialog() async {
-    final controller = TextEditingController(
-      text: ApiService.isCustomBaseUrl ? ApiService.baseUrl : '',
-    );
-
-    await showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return StatefulBuilder(
-          builder: (dialogContext, setDialogState) {
-            return AlertDialog(
-              backgroundColor: _LoginColors.surface,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-              title: const Text(
-                'Pengaturan Server',
-                style: TextStyle(color: Colors.white),
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Default: ${ApiService.defaultBaseUrl}',
-                    style: TextStyle(
-                      color: Colors.white54,
-                      fontSize: 12,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: controller,
-                    autofocus: true,
-                    style: const TextStyle(color: Colors.black87),
-                    keyboardType: TextInputType.url,
-                    decoration: InputDecoration(
-                      hintText: 'https://domain-anda.com/api',
-                      hintStyle: const TextStyle(color: Colors.grey),
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'Kosongkan lalu tekan Simpan untuk kembali ke default.',
-                    style: TextStyle(color: Colors.white38, fontSize: 11),
-                  ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(dialogContext),
-                  child: const Text('Batal'),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    final oldUrl = ApiService.baseUrl;
-                    await ApiService.setBaseUrl(null);
-                    if (mounted) {
-                      Navigator.pop(dialogContext);
-                      _showSnack(
-                        ApiService.baseUrl != oldUrl
-                            ? 'URL server direset ke default. Sesi lama direset.'
-                            : 'URL server direset ke default',
-                      );
-                    }
-                  },
-                  child: const Text('Reset'),
-                ),
-                ElevatedButton(
-                  onPressed: () async {
-                    final oldUrl = ApiService.baseUrl;
-                    final value = controller.text.trim();
-                    await ApiService.setBaseUrl(
-                      value.isEmpty ? null : value,
-                    );
-                    if (mounted) {
-                      Navigator.pop(dialogContext);
-                      _showSnack(
-                        ApiService.baseUrl != oldUrl
-                            ? 'URL server disimpan: ${ApiService.baseUrl}. Sesi lama direset.'
-                            : 'URL server disimpan: ${ApiService.baseUrl}',
-                      );
-                    }
-                  },
-                  child: const Text('Simpan'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  void _showSnack(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
   }
 
   @override
@@ -254,18 +157,6 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 );
               },
-            ),
-          ),
-          // Ikon setting base URL — pojok kanan atas, di atas SafeArea
-          SafeArea(
-            child: Align(
-              alignment: Alignment.topRight,
-              child: IconButton(
-                icon:
-                    const Icon(Icons.settings_ethernet, color: Colors.white54),
-                tooltip: 'Pengaturan Server',
-                onPressed: _showBaseUrlDialog,
-              ),
             ),
           ),
         ],
@@ -436,6 +327,44 @@ class _LoginScreenState extends State<LoginScreen> {
                 fontSize: 15,
               ),
             ),
+            if (_reloginNotice != null && _reloginNotice!.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.amber.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: Colors.amber.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.info_outline_rounded,
+                      color: Colors.amber,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _reloginNotice!,
+                        style: const TextStyle(
+                          color: Colors.amberAccent,
+                          fontSize: 12.5,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 32),
             TextField(
               controller: _usernameController,
