@@ -700,8 +700,10 @@ class CartService {
   // ============================================================
   // GET CART ITEMS AS IS (Raw temp_invoice rows untuk pending order)
   // RPC: POST /penjualan.php (action: getCartItemsAsIs)
+  // F2-4: Bedakan kegagalan jaringan/API vs keranjang kosong lewat Result helper.
   // ============================================================
-  static Future<List<Map<String, dynamic>>> getCartItemsAsIs({
+  static Future<({bool success, List<Map<String, dynamic>> items, String? message})>
+      getCartItemsAsIsResult({
     required String number,
     required String deviceToken,
   }) async {
@@ -719,18 +721,52 @@ class CartService {
       );
       responseData = res.data;
     } catch (_) {
-      return [];
+      return (
+        success: false,
+        items: <Map<String, dynamic>>[],
+        message: 'Gagal terhubung ke server saat memuat item order.',
+      );
     }
 
     final data = _parseData(responseData);
-    final raw = data['data'] ?? data['items'] ?? [];
+    if (data.isEmpty) {
+      return (
+        success: false,
+        items: <Map<String, dynamic>>[],
+        message: 'Respons server tidak valid saat memuat item order.',
+      );
+    }
+    if (data['success'] == false) {
+      return (
+        success: false,
+        items: <Map<String, dynamic>>[],
+        message: data['message']?.toString() ?? 'Gagal memuat item order.',
+      );
+    }
+    final raw = data['data'] ?? data['items'];
     if (raw is List) {
-      return raw
+      final list = raw
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
+      return (success: true, items: list, message: null);
     }
-    return [];
+    return (
+      success: false,
+      items: <Map<String, dynamic>>[],
+      message: 'Format daftar item order tidak valid.',
+    );
+  }
+
+  static Future<List<Map<String, dynamic>>> getCartItemsAsIs({
+    required String number,
+    required String deviceToken,
+  }) async {
+    final res = await getCartItemsAsIsResult(
+      number: number,
+      deviceToken: deviceToken,
+    );
+    return res.items;
   }
 
   // ============================================================

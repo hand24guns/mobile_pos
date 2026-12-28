@@ -79,6 +79,9 @@ extension PenjualanPendingX on _PenjualanScreenState {
         deviceToken: _deviceToken,
         salesTipeId: state.salesTipeID,
         keterangan: _keteranganController.text.trim(),
+        voucher: _activeVoucher,
+        ongkir: _ongkir,
+        redeemPoints: state.redeemPoints,
         pendingOrderId: pendingOrderID,
       );
 
@@ -114,6 +117,7 @@ extension PenjualanPendingX on _PenjualanScreenState {
     final state = ref.read(penjualanProvider);
     final orders = await PendingOrderService.getPendingOrders(
       storeId: state.storeID,
+      deviceToken: _deviceToken,
     );
 
     if (orders.isEmpty) {
@@ -151,8 +155,11 @@ extension PenjualanPendingX on _PenjualanScreenState {
                 itemBuilder: (_, i) {
                   final order = orders[i];
                   // Status 'REQ VO' = void sudah diajukan, menunggu approval
-                  final isReqVoid =
-                      (order['status']?.toString() ?? '') == 'REQ VO';
+                  final orderStatus = order['status']?.toString() ?? '';
+                  final isReqVoid = orderStatus == 'REQ VO';
+                  final isLockedOther = orderStatus == 'IN_PROGRESS' &&
+                      order['claimed_by_me'] != true;
+                  final isRetrieveBlocked = isReqVoid || isLockedOther;
                   return Card(
                     margin: const EdgeInsets.symmetric(
                       horizontal: 12,
@@ -196,6 +203,29 @@ extension PenjualanPendingX on _PenjualanScreenState {
                                 ),
                               ),
                             ),
+                          ] else if (orderStatus == 'IN_PROGRESS') ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.orange.shade50,
+                                border: Border.all(color: Colors.orange.shade700),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                order['claimed_by_me'] == true
+                                    ? 'AKTIF'
+                                    : 'DIPROSES',
+                                style: TextStyle(
+                                  color: Colors.orange.shade800,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
                           ],
                         ],
                       ),
@@ -219,10 +249,14 @@ extension PenjualanPendingX on _PenjualanScreenState {
                           IconButton(
                             icon: Icon(
                               Icons.play_circle,
-                              color: isReqVoid ? Colors.grey : Colors.green,
+                              color: isRetrieveBlocked
+                                  ? Colors.grey
+                                  : Colors.green,
                             ),
-                            // Order yang sudah REQ VO tidak bisa di-retrieve
-                            onPressed: isReqVoid
+                            tooltip: isLockedOther
+                                ? 'Sedang diproses perangkat lain'
+                                : 'Retrieve Order',
+                            onPressed: isRetrieveBlocked
                                 ? null
                                 : () async {
                                     Navigator.pop(context);
@@ -310,7 +344,45 @@ extension PenjualanPendingX on _PenjualanScreenState {
       _showUnverifiedLockReminder();
       return;
     }
+    if (_isCheckoutBusy) return;
     final state = ref.read(penjualanProvider);
+
+    // F2-4: Konfirmasi eksplisit bila keranjang aktif tidak kosong agar
+    // item kasir saat ini tidak tertimpa tanpa disadari.
+    if (state.items.isNotEmpty) {
+      final confirmOverwrite = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: Colors.orange),
+              SizedBox(width: 8),
+              Expanded(child: Text('Ganti Isi Keranjang?')),
+            ],
+          ),
+          content: Text(
+            'Keranjang aktif saat ini berisi ${state.items.length} item. '
+            'Me-retrieve pending order akan mengganti isi keranjang aktif. Lanjutkan?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange.shade800,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Ganti Keranjang'),
+            ),
+          ],
+        ),
+      );
+      if (confirmOverwrite != true) return;
+      if (!mounted) return;
+    }
 
     Map<String, dynamic> res;
     try {
@@ -327,95 +399,136 @@ extension PenjualanPendingX on _PenjualanScreenState {
       return;
     }
 
-    if (res['success'] == true) {
-      final restoredNumber = res['number'] as String? ?? state.number;
-
-      // Resolve salestipe dulu sebelum setInitialData
-      final salestipeID = res['salestipe_id'];
-      final resolvedSalesTipeID =
-          (salestipeID != null && int.parse(salestipeID.toString()) > 0)
-              ? int.parse(salestipeID.toString())
-              : state.salesTipeID;
-
-      // Set semua data awal sekaligus — number, store, DAN salestipe dalam satu call
-      // agar tidak ada state yang ter-reset atau ter-timpa oleh call berikutnya
-      ref.read(penjualanProvider.notifier).setInitialData(
-            number: restoredNumber,
-            storeID: state.storeID,
-            storeName: state.storeName,
-            organisasiID: state.organisasiID,
-            salesTipeID: resolvedSalesTipeID,
-          );
-
-      // Set member
-      final memberID = res['member_id'];
-      if (memberID != null && int.parse(memberID.toString()) > 0) {
-        _memberController.text = res['member'] ?? '';
-        ref.read(penjualanProvider.notifier).setMember(
-              int.parse(memberID.toString()),
-              member,
-              memberEmail: (res['member_email'] ?? '').toString().trim(),
-            );
-      } else {
-        _memberController.clear();
-        ref.read(penjualanProvider.notifier).setMember(null, '');
-      }
-
-      // Restore keterangan
-      final keterangan = res['keterangan'] as String? ?? '';
-      _keteranganController.text = keterangan;
-
-      // Reload grid image jika salestipe berubah
-      _loadImageProducts();
-
-      // Bersihkan voucher, ongkir, & redeem poin dari keranjang sebelumnya
-      // agar tidak terbawa ke order pending
-      ref.read(penjualanProvider.notifier).setReturSource('');
-      ref.read(penjualanProvider.notifier).setRedeemPoints(0);
-      _setState(() {
-        _activeVoucher = '';
-        _ongkir = 0;
-        _activePendingOrderID = salesOrderID;
-        _activePendingLabel = res['order_nama'] as String? ?? '';
-      });
-      // Override box dari keranjang sebelumnya tidak boleh terbawa
-      _clearKemasanState();
-
-      // FIX: Load items langsung dari temp_invoice tanpa recalculate harga.
-      // _refreshFromApi() yang lama menyebabkan hpj di-overwrite dengan harga
-      // default dari dim_produk, mengabaikan harga salestipe (ShopeeFood, GrabFood, dll).
-      await _loadItemsFromTemp(restoredNumber);
-
-      // Sinkronkan status loyalty member (saldo aktif, estimasi earn, batas redeem)
-      // tanpa menimpa harga salestipe di temp_invoice.
-      final latestState = ref.read(penjualanProvider);
-      if (latestState.loyaltyActive && latestState.memberID != null) {
-        final loyaltyRes = await CartService.getMemberLoyaltyStatus(
-          number: restoredNumber,
-          storeId: latestState.storeID,
-          organisasiId: latestState.organisasiID,
-          memberId: latestState.memberID!,
-          voucher: '',
-          returSource: '',
-          redeemPoints: 0,
-          deviceToken: _deviceToken,
-        );
-        if (loyaltyRes['success'] == true && loyaltyRes['loyalty'] is Map) {
-          ref.read(penjualanProvider.notifier).updateLoyaltyStatus(
-                Map<String, dynamic>.from(loyaltyRes['loyalty'] as Map),
-              );
-        }
-      }
-
-      // Fokus ke SKU setelah retrieve agar scanner langsung bisa scan item berikutnya
-      _focusSku();
-
-      _showSuccessToast('Order berhasil di-retrieve');
-    } else {
+    if (res['success'] != true) {
       await _showErrorAlert(
         res['message']?.toString() ?? 'Gagal retrieve order',
         title: 'Gagal Retrieve Order',
       );
+      return;
+    }
+
+    final restoredNumber = res['number'] as String? ?? state.number;
+    final expectedCount =
+        int.tryParse(res['items_expected']?.toString() ?? '') ?? 0;
+
+    // F2-4: Muat item dari temp_invoice TERLEBIH DAHULU sebelum mengubah
+    // state lokal apa pun (atomik: bila gagal load item, cart lama tetap utuh).
+    final itemsRes = await CartService.getCartItemsAsIsResult(
+      number: restoredNumber,
+      deviceToken: _deviceToken,
+    );
+    if (!mounted) return;
+
+    if (!itemsRes.success || (expectedCount > 0 && itemsRes.items.isEmpty)) {
+      await _showErrorAlert(
+        itemsRes.message ??
+            'Item pending order gagal dimuat dari server. State keranjang tidak diubah.',
+        title: 'Gagal Memuat Item Pending',
+      );
+      return;
+    }
+
+    final loadedItems = itemsRes.items.map((j) => CartItem.fromJson(j)).toList();
+
+    // Resolve semua komponen state terlebih dahulu, lalu terapkan secara atomik
+    final salestipeID = res['salestipe_id'];
+    final parsedSalesTipe = int.tryParse(salestipeID?.toString() ?? '') ?? 0;
+    final resolvedSalesTipeID =
+        parsedSalesTipe > 0 ? parsedSalesTipe : state.salesTipeID;
+
+    final parsedMemberId = int.tryParse(res['member_id']?.toString() ?? '') ?? 0;
+    final restoredMemberEmail =
+        (res['member_email_masked'] ?? res['member_email'] ?? '')
+            .toString()
+            .trim();
+    final restoredKeterangan = (res['keterangan'] ?? '').toString();
+    final restoredVoucher = (res['voucher_kode'] ?? '').toString().trim();
+    final restoredOngkir =
+        double.tryParse(res['ongkir']?.toString() ?? '') ?? 0.0;
+    final restoredRedeemPoints =
+        int.tryParse(res['redeem_points']?.toString() ?? '') ?? 0;
+
+    // 1. Apply provider state secara berurutan & atomik setelah item pasti siap
+    ref.read(penjualanProvider.notifier).setInitialData(
+          number: restoredNumber,
+          storeID: state.storeID,
+          storeName: state.storeName,
+          organisasiID: state.organisasiID,
+          salesTipeID: resolvedSalesTipeID,
+        );
+
+    if (parsedMemberId > 0) {
+      _memberController.text = (res['member'] ?? '').toString();
+      ref.read(penjualanProvider.notifier).setMember(
+            parsedMemberId,
+            member,
+            memberEmail: restoredMemberEmail,
+          );
+    } else {
+      _memberController.clear();
+      ref.read(penjualanProvider.notifier).setMember(null, '');
+    }
+
+    _keteranganController.text = restoredKeterangan;
+    ref.read(penjualanProvider.notifier).setReturSource('');
+    ref.read(penjualanProvider.notifier).setRedeemPoints(restoredRedeemPoints);
+    ref.read(penjualanProvider.notifier).updateItems(loadedItems);
+
+    _setState(() {
+      _activeVoucher = restoredVoucher;
+      _ongkir = restoredOngkir > 0 ? restoredOngkir : 0.0;
+      _activePendingOrderID = salesOrderID;
+      _activePendingLabel = (res['order_nama'] ?? '').toString();
+    });
+
+    // Override box dari keranjang sebelumnya tidak boleh terbawa
+    _clearKemasanState();
+    _loadImageProducts();
+
+    // Sinkronkan status loyalty member (saldo aktif, estimasi earn, batas redeem)
+    final latestState = ref.read(penjualanProvider);
+    if (latestState.loyaltyActive && latestState.memberID != null) {
+      final loyaltyRes = await CartService.getMemberLoyaltyStatus(
+        number: restoredNumber,
+        storeId: latestState.storeID,
+        organisasiId: latestState.organisasiID,
+        memberId: latestState.memberID!,
+        voucher: restoredVoucher,
+        returSource: '',
+        redeemPoints: restoredRedeemPoints,
+        deviceToken: _deviceToken,
+      );
+      if (loyaltyRes['success'] == true && loyaltyRes['loyalty'] is Map) {
+        ref.read(penjualanProvider.notifier).updateLoyaltyStatus(
+              Map<String, dynamic>.from(loyaltyRes['loyalty'] as Map),
+            );
+      }
+    }
+
+    // F2-4: Peringatkan kasir bila total setelah retrieve berbeda dari snapshot saat hold
+    final afterState = ref.read(penjualanProvider);
+    final currentTotalWithOngkir =
+        ((afterState.total - afterState.redeemDiscount)
+                    .clamp(0.0, double.infinity) +
+                _ongkir)
+            .toDouble();
+    final discrepancy = PendingOrderService.computePendingTotalDiscrepancy(
+      retrieveResponse: res,
+      currentComputedTotal: currentTotalWithOngkir,
+    );
+
+    _focusSku();
+
+    if (discrepancy != null && mounted) {
+      await _showWarningAlert(
+        'Total order berubah sejak disimpan sebagai pending.\n\n'
+        'Total sebelumnya: Rp ${CurrencyFormat.format(discrepancy.snapshotTotal)}\n'
+        'Total saat ini: Rp ${CurrencyFormat.format(discrepancy.currentTotal)}\n\n'
+        'Harap periksa ulang rincian item, voucher, atau poin sebelum pembayaran.',
+        title: 'Perubahan Total Pending Order',
+      );
+    } else {
+      _showSuccessToast('Order berhasil di-retrieve');
     }
   }
 

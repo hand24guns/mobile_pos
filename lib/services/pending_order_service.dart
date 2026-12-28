@@ -6,6 +6,7 @@ class PendingOrderService {
   // ============================================================
   // SIMPAN / UPDATE PENDING ORDER
   // RPC: POST /penjualan.php (action: simpanPending)
+  // F2-4: Ikut kirim komponen voucher, ongkir, & redeem_points untuk snapshot.
   // ============================================================
   static Future<Map<String, dynamic>> savePending({
     required String number,
@@ -17,6 +18,9 @@ class PendingOrderService {
     required String deviceToken,
     required int salesTipeId,
     String keterangan = '',
+    String voucher = '',
+    double ongkir = 0,
+    int redeemPoints = 0,
     int? pendingOrderId,
   }) async {
     final dio = ApiService.getDio();
@@ -32,6 +36,9 @@ class PendingOrderService {
       'device_token': deviceToken,
       'salestipe_id': salesTipeId,
       'keterangan': keterangan,
+      if (voucher.trim().isNotEmpty) 'voucher': voucher.trim(),
+      if (ongkir > 0) 'ongkir': ongkir,
+      if (redeemPoints > 0) 'redeem_points': redeemPoints,
       if (pendingOrderId != null) 'pending_order_id': pendingOrderId,
     };
 
@@ -57,6 +64,7 @@ class PendingOrderService {
   // ============================================================
   static Future<List<Map<String, dynamic>>> getPendingOrders({
     required int storeId,
+    String deviceToken = '',
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -67,6 +75,7 @@ class PendingOrderService {
         data: FormData.fromMap({
           'action': 'getPendingOrders',
           'store_id': storeId,
+          if (deviceToken.isNotEmpty) 'device_token': deviceToken,
         }),
       );
       responseData = res.data;
@@ -112,11 +121,42 @@ class PendingOrderService {
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      final body = _parseData(e.response?.data);
+      if (body.isNotEmpty) {
+        return {
+          ...body,
+          'success': false,
+          'status_code': e.response?.statusCode,
+        };
+      }
+      return {'success': false, 'message': 'Gagal terhubung ke server'};
     } catch (e) {
       return {'success': false, 'message': 'Gagal retrieve order: $e'};
     }
 
     return _parseData(responseData);
+  }
+
+  /// F2-4: Hitung selisih total antara snapshot saat hold dan total saat ini.
+  /// Mengembalikan null bila tidak ada snapshot atau selisih < Rp 1.
+  static ({double snapshotTotal, double currentTotal, double diff})?
+      computePendingTotalDiscrepancy({
+    required Map<String, dynamic> retrieveResponse,
+    required double currentComputedTotal,
+  }) {
+    final rawSnap = retrieveResponse['snapshot_total'];
+    if (rawSnap == null) return null;
+    final snapVal = double.tryParse(rawSnap.toString());
+    if (snapVal == null) return null;
+
+    final diff = currentComputedTotal - snapVal;
+    if (diff.abs() < 1.0) return null;
+    return (
+      snapshotTotal: snapVal,
+      currentTotal: currentComputedTotal,
+      diff: diff,
+    );
   }
 
   // ============================================================
