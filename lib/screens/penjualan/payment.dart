@@ -263,6 +263,23 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       }
       final txUuid = _clientTxUuid;
 
+      // F1: Persist UUID transaksi SEBELUM request checkout dikirim ke server
+      // dengan status `sending`, agar tetap bertahan jika app di-kill / crash.
+      final sendingRecord = PendingCheckoutRecord(
+        clientTxUuid: txUuid,
+        number: state.number,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        status: PendingCheckoutStatus.sending,
+        total: grandTotal,
+        ongkir: ongkir,
+        caraBayarId: state.caraBayarID,
+        voucher: activeVoucherSnapshot,
+        updatedAt: DateTime.now().toIso8601String(),
+      );
+      await PendingCheckoutStore.save(sendingRecord);
+      if (mounted) _setState(() => _pendingCheckoutRecord = sendingRecord);
+
       showDialog(
         context: context,
         barrierDismissible: false,
@@ -306,6 +323,14 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           activeVoucherSnapshot: activeVoucherSnapshot,
         );
       } else if (res['ambiguous_network_error'] == true) {
+        // F1: Tandai record persisten sebagai `ambiguous` (jangan dihapus sebelum diverifikasi).
+        final ambiguousRecord = sendingRecord.copyWith(
+          status: PendingCheckoutStatus.ambiguous,
+          updatedAt: DateTime.now().toIso8601String(),
+        );
+        await PendingCheckoutStore.save(ambiguousRecord);
+        if (mounted) _setState(() => _pendingCheckoutRecord = ambiguousRecord);
+
         // F1-2: Timeout/error jaringan pasca-kirim — JANGAN tampilkan "Transaksi Gagal"!
         // Tampilkan dialog verifikasi status by client_tx_uuid.
         await _showCheckoutVerificationDialog(
@@ -317,6 +342,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
               'Status transaksi belum dapat dipastikan karena gangguan jaringan.',
         );
       } else {
+        // Penolakan definitif dari server -> transaksi tidak tercatat, bersihkan UUID tersimpan.
+        await PendingCheckoutStore.clear();
+        if (mounted) _setState(() => _pendingCheckoutRecord = null);
+
         // Jika gagal karena race condition / saldo poin berubah, reset redeem & refresh
         if (res['redeem_invalid'] == true) {
           ref.read(penjualanProvider.notifier).setRedeemPoints(0);
@@ -372,10 +401,18 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       memberID: committedState.memberID,
     );
 
-    // Segera tandai cart committed & reset transaksi (sebelum dialog & print),
-    // agar gagal print tidak pernah menyisakan cart lunas di layar.
+    // Segera bersihkan UUID tersimpan, tandai cart committed & reset transaksi
+    // (sebelum dialog & print) agar checkout normal tidak meninggalkan UUID
+    // tersimpan dan gagal print tidak pernah menyisakan cart lunas di layar.
+    await PendingCheckoutStore.clear();
     if (mounted) {
-      _setState(() => _activePendingOrderID = null);
+      _setState(() {
+        _pendingCheckoutRecord = null;
+        _activePendingOrderID = null;
+      });
+    } else {
+      _pendingCheckoutRecord = null;
+      _activePendingOrderID = null;
     }
     await _resetTransaksi();
 
@@ -562,7 +599,8 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     );
   }
 
-  /// F1-2: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim checkout.
+  /// F1-2 / F1: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim
+  /// checkout atau saat pemulihan startup setelah app di-kill.
   /// Memungkinkan kasir cek status transaksi by client_tx_uuid tanpa mengganti UUID.
   Future<void> _showCheckoutVerificationDialog({
     required String txUuid,
@@ -570,10 +608,12 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required double ongkir,
     required String activeVoucherSnapshot,
     required String initialMessage,
+    bool isStartupRecovery = false,
   }) async {
     if (!mounted) return;
 
     Map<String, dynamic>? committedResult;
+    bool confirmedNotFoundFinal = false;
 
     await showDialog<void>(
       context: context,
@@ -657,6 +697,13 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                           }
                           if (statusRes['success'] == true &&
                               statusRes['found'] == false) {
+                            confirmedNotFoundFinal = true;
+                            // F1: Terkonfirmasi belum ada di server -> bersihkan UUID tersimpan
+                            await PendingCheckoutStore.clear();
+                            if (mounted) {
+                              _setState(() => _pendingCheckoutRecord = null);
+                            }
+                            if (!dialogCtx.mounted) return;
                             setDialogState(() {
                               isChecking = false;
                               confirmedNotFound = true;
@@ -701,12 +748,94 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     );
 
     if (committedResult != null && mounted) {
-      await _handleCommittedCheckoutSuccess(
-        res: committedResult!,
-        state: state,
-        ongkir: ongkir,
-        activeVoucherSnapshot: activeVoucherSnapshot,
-      );
+      if (isStartupRecovery && state.items.isEmpty) {
+        // Pemulihan cold-restart: snapshot item memori sudah tidak ada;
+        // pastikan UUID dibersihkan, cart di-reset, dan tampilkan info invoice.
+        await PendingCheckoutStore.clear();
+        if (mounted) {
+          _setState(() {
+            _pendingCheckoutRecord = null;
+            _activePendingOrderID = null;
+          });
+        }
+        await _resetTransaksi();
+        if (!mounted) return;
+        final invNum = (committedResult!['nomor_invoice'] ??
+                committedResult!['number'] ??
+                '')
+            .toString()
+            .trim();
+        final kembalian = _parseDoubleSafe(committedResult!['kembalian']);
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dCtx) => PopScope(
+            canPop: false,
+            child: AlertDialog(
+              title: const Text('Transaksi Sudah Tercatat!'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.check_circle, color: Colors.green, size: 56),
+                  const SizedBox(height: 8),
+                  Text(
+                    invNum.isNotEmpty ? invNum : txUuid,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Kembalian: Rp ${CurrencyFormat.format(kembalian)}',
+                    style: const TextStyle(fontSize: 16),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Transaksi sebelumnya sudah tersimpan di server. Gunakan menu Invoice List jika perlu cetak ulang struk.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    Navigator.pop(dCtx);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const InvoiceListScreen(),
+                      ),
+                    );
+                  },
+                  child: const Text('Buka Invoice List'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(dCtx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1D273B),
+                  ),
+                  child: const Text(
+                    'Selesai',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      } else {
+        await _handleCommittedCheckoutSuccess(
+          res: committedResult!,
+          state: state,
+          ongkir: ongkir,
+          activeVoucherSnapshot: activeVoucherSnapshot,
+        );
+      }
+    } else if (confirmedNotFoundFinal && mounted) {
+      // Server memastikan transaksi belum ada -> rotasi UUID baru agar aman dipakai ulang
+      _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
     }
   }
 

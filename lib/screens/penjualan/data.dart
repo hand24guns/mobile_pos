@@ -424,6 +424,62 @@ extension PenjualanDataX on _PenjualanScreenState {
         organisasiID: organisasiID,
       ),
     );
+    // F1: Cek apakah ada UUID checkout belum terverifikasi dari sesi sebelum
+    // app di-kill / crash, lalu wajibkan verifikasi sebelum transaksi baru.
+    await _recoverUnverifiedCheckoutOnStartup(
+      storeID: storeID,
+      organisasiID: organisasiID,
+    );
+  }
+
+  Future<void> _recoverUnverifiedCheckoutOnStartup({
+    required int storeID,
+    required int organisasiID,
+  }) async {
+    final saved = await PendingCheckoutStore.loadUnverified(
+      storeId: storeID,
+      organisasiId: organisasiID,
+    );
+    if (saved == null || !mounted) return;
+
+    _clientTxUuid = saved.clientTxUuid;
+    _setState(() => _pendingCheckoutRecord = saved);
+
+    // Muat ulang sisa item keranjang di server bila masih ada (kasus belum commit)
+    if (saved.number.isNotEmpty) {
+      try {
+        final cur = ref.read(penjualanProvider);
+        ref.read(penjualanProvider.notifier).setInitialData(
+              number: saved.number,
+              storeID: cur.storeID > 0 ? cur.storeID : storeID,
+              storeName: cur.storeName,
+              organisasiID:
+                  cur.organisasiID > 0 ? cur.organisasiID : organisasiID,
+              salesTipeID: cur.salesTipeID,
+            );
+        await _loadItemsFromTemp(saved.number);
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+    final restoredState = ref.read(penjualanProvider);
+    await _showCheckoutVerificationDialog(
+      txUuid: saved.clientTxUuid,
+      state: restoredState.copyWith(
+        number: saved.number.isNotEmpty ? saved.number : restoredState.number,
+        storeID: saved.storeId > 0 ? saved.storeId : storeID,
+        organisasiID:
+            saved.organisasiId > 0 ? saved.organisasiId : organisasiID,
+        caraBayarID: saved.caraBayarId > 0
+            ? saved.caraBayarId
+            : restoredState.caraBayarID,
+      ),
+      ongkir: saved.ongkir,
+      activeVoucherSnapshot: saved.voucher,
+      initialMessage:
+          'Ditemukan transaksi sebelumnya (ID: ${saved.shortId}) yang terputus sebelum statusnya terkonfirmasi di server. Periksa status terlebih dahulu sebelum memulai transaksi baru.',
+      isStartupRecovery: true,
+    );
   }
 
   /// Phase 2 Foundation (non-blocking, zero impact ke flow online eksisting):

@@ -14,6 +14,7 @@ import '../../services/pos_data_service.dart';
 import '../../services/product_service.dart';
 import '../../services/cart_service.dart';
 import '../../services/pending_order_service.dart';
+import '../../services/pending_checkout_store.dart';
 import '../../models/cart_item.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/currency_input_formatter.dart';
@@ -123,9 +124,12 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   bool _isPaying = false;
   bool get _isCheckoutBusy => _isPaying || _isCartSyncing;
 
-  // F1-2: Idempotency key per transaksi online — hanya di-reset di _resetTransaksi().
+  // F1-2 / F1: Idempotency key per transaksi online — dipersist ke
+  // PendingCheckoutStore sebelum checkout dikirim agar bertahan melintasi
+  // app kill / crash, dan dibersihkan hanya setelah status terkonfirmasi.
   static const Uuid _txUuidGenerator = Uuid();
   String _clientTxUuid = const Uuid().v4();
+  PendingCheckoutRecord? _pendingCheckoutRecord;
 
   // ── Shift polling ─────────────────────────────────────────────
   Timer? _shiftPollingTimer;
