@@ -5,6 +5,10 @@ part of 'penjualan_screen.dart';
 
 extension PenjualanPendingX on _PenjualanScreenState {
   Future<void> _showPendingDialog() async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     if (_isCheckoutBusy) return;
     final state = ref.read(penjualanProvider);
 
@@ -103,6 +107,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
   // RETRIEVE ORDER
   // ============================================================
   Future<void> _showRetrieveDialog() async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     final state = ref.read(penjualanProvider);
     final orders = await PendingOrderService.getPendingOrders(
       storeId: state.storeID,
@@ -298,6 +306,10 @@ extension PenjualanPendingX on _PenjualanScreenState {
   }
 
   Future<void> _retrievePending(int salesOrderID, String member) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     final state = ref.read(penjualanProvider);
 
     Map<String, dynamic> res;

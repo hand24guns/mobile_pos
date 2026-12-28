@@ -8,6 +8,10 @@ part of 'penjualan_screen.dart';
 
 extension PenjualanProductsX on _PenjualanScreenState {
   Future<void> _searchProduk(String sku) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     if (sku.isEmpty) return;
     final state = ref.read(penjualanProvider);
 
@@ -38,6 +42,10 @@ extension PenjualanProductsX on _PenjualanScreenState {
   // INSERT PRODUK — wrap: cek package dulu
   // ============================================================
   Future<void> _insertProduk(String sku) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     if (_isCartSyncing) {
       _showInfoToast(
         'Tunggu proses sebelumnya selesai...',

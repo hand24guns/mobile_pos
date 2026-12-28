@@ -29,6 +29,7 @@ import '../../widgets/package_dialog.dart';
 import '../../widgets/add_member_sheet.dart';
 import '../../widgets/send_invoice_email_dialog.dart';
 import '../../widgets/pos_alert_dialog.dart';
+import '../../widgets/unverified_checkout_lock_banner.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
@@ -122,14 +123,22 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // condition antara tombol Bayar dan Pending (F1-2).
   bool _isCartSyncing = false;
   bool _isPaying = false;
-  bool get _isCheckoutBusy => _isPaying || _isCartSyncing;
+  bool get _isCartLockedByUnverifiedCheckout =>
+      _pendingCheckoutRecord != null &&
+      _pendingCheckoutRecord!.requiresVerification;
+  bool get _isCheckoutBusy =>
+      _isPaying || _isCartSyncing || _isCartLockedByUnverifiedCheckout;
 
-  // F1-2 / F1: Idempotency key per transaksi online — dipersist ke
+  // F1-2 / F1 / F2: Idempotency key per transaksi online — dipersist ke
   // PendingCheckoutStore sebelum checkout dikirim agar bertahan melintasi
-  // app kill / crash, dan dibersihkan hanya setelah status terkonfirmasi.
+  // app kill / crash, dan mengunci keranjang saat status belum terverifikasi.
   static const Uuid _txUuidGenerator = Uuid();
   String _clientTxUuid = const Uuid().v4();
   PendingCheckoutRecord? _pendingCheckoutRecord;
+  PenjualanState? _unverifiedCheckoutState;
+  double _unverifiedCheckoutOngkir = 0;
+  String _unverifiedCheckoutVoucher = '';
+  bool _unverifiedIsStartupRecovery = false;
 
   // ── Shift polling ─────────────────────────────────────────────
   Timer? _shiftPollingTimer;
@@ -266,7 +275,20 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // walau network mati total — worst case ±10 detik lalu ter-unlock
   // otomatis via finally, walau request-nya gagal.
   // ============================================================
+  void _showUnverifiedLockReminder() {
+    _showInfoToast(
+      'Keranjang dikunci — cek status transaksi sebelumnya terlebih dahulu.',
+      backgroundColor: Colors.deepOrange.shade800,
+      icon: Icons.lock_clock_rounded,
+      duration: const Duration(seconds: 3),
+    );
+  }
+
   Future<void> _runCartMutation(Future<void> Function() action) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     if (_isCartSyncing || _isPaying) return; // sudah ada operasi lain/pembayaran berjalan
     if (mounted) _setState(() => _isCartSyncing = true);
     try {
@@ -458,9 +480,17 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.folder_open, color: Colors.white),
-            tooltip: 'Retrieve Order',
-            onPressed: _showRetrieveDialog,
+            icon: Icon(
+              Icons.folder_open,
+              color: _isCartLockedByUnverifiedCheckout
+                  ? Colors.white38
+                  : Colors.white,
+            ),
+            tooltip: _isCartLockedByUnverifiedCheckout
+                ? 'Terkunci: verifikasi transaksi sebelumnya dulu'
+                : 'Retrieve Order',
+            onPressed:
+                _isCartLockedByUnverifiedCheckout ? null : _showRetrieveDialog,
           ),
           IconButton(
             icon: const Icon(Icons.print, color: Colors.white),
@@ -508,13 +538,25 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
                   ),
                 ],
               ),
-            // ── Layout utama ─────────────────────────────────────
+            // ── F2: Banner kunci keranjang pasca-ambigu (non-dismissible) ──
+            if (_isCartLockedByUnverifiedCheckout)
+              UnverifiedCheckoutLockBanner(
+                record: _pendingCheckoutRecord!,
+                onVerifyPressed: _reopenUnverifiedCheckoutDialog,
+              ),
+            // ── Layout utama (terkunci & tidak bisa disentuh saat ada transaksi belum terverifikasi) ──
             Expanded(
-              child: _isLandscape
-                  // ── LAYOUT SIDE-BY-SIDE (landscape) ─────────────────
-                  ? _buildSideBySideLayout(state)
-                  // ── LAYOUT STACKED (portrait) ────────────────────────
-                  : _buildStackedLayout(state),
+              child: AbsorbPointer(
+                absorbing: _isCartLockedByUnverifiedCheckout,
+                child: Opacity(
+                  opacity: _isCartLockedByUnverifiedCheckout ? 0.55 : 1.0,
+                  child: _isLandscape
+                      // ── LAYOUT SIDE-BY-SIDE (landscape) ─────────────────
+                      ? _buildSideBySideLayout(state)
+                      // ── LAYOUT STACKED (portrait) ────────────────────────
+                      : _buildStackedLayout(state),
+                ),
+              ),
             ),
           ],
         ),

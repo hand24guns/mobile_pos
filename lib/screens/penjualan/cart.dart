@@ -79,6 +79,10 @@ extension PenjualanCartX on _PenjualanScreenState {
   }
 
   Future<void> _updateItemKeterangan(int index, String keterangan) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     final state = ref.read(penjualanProvider);
     final item = state.items[index];
 
@@ -146,6 +150,10 @@ extension PenjualanCartX on _PenjualanScreenState {
   // VOUCHER
   // ============================================================
   void _showVoucherDialog() {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     final voucherController = TextEditingController();
     showDialog(
       context: context,

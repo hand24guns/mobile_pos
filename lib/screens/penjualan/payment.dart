@@ -42,6 +42,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
   }
 
   Future<void> _prosesBayar() async {
+    // F2: Jika ada transaksi sebelumnya yang belum terverifikasi, buka dialog verifikasi
+    if (_isCartLockedByUnverifiedCheckout) {
+      await _reopenUnverifiedCheckoutDialog();
+      return;
+    }
     // F1-2: Lock bersama mencegah double-submit Bayar atau race dengan Pending/CartSync
     if (_isCheckoutBusy) return;
 
@@ -278,6 +283,12 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         updatedAt: DateTime.now().toIso8601String(),
       );
       await PendingCheckoutStore.save(sendingRecord);
+      _unverifiedCheckoutState = state.copyWith(
+        items: List<CartItem>.unmodifiable(state.items),
+      );
+      _unverifiedCheckoutOngkir = ongkir;
+      _unverifiedCheckoutVoucher = activeVoucherSnapshot;
+      _unverifiedIsStartupRecovery = false;
       if (mounted) _setState(() => _pendingCheckoutRecord = sendingRecord);
 
       showDialog(
@@ -343,8 +354,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         );
       } else {
         // Penolakan definitif dari server -> transaksi tidak tercatat, bersihkan UUID tersimpan.
-        await PendingCheckoutStore.clear();
-        if (mounted) _setState(() => _pendingCheckoutRecord = null);
+        await _clearUnverifiedCheckoutLock();
 
         // Jika gagal karena race condition / saldo poin berubah, reset redeem & refresh
         if (res['redeem_invalid'] == true) {
@@ -404,14 +414,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     // Segera bersihkan UUID tersimpan, tandai cart committed & reset transaksi
     // (sebelum dialog & print) agar checkout normal tidak meninggalkan UUID
     // tersimpan dan gagal print tidak pernah menyisakan cart lunas di layar.
-    await PendingCheckoutStore.clear();
+    await _clearUnverifiedCheckoutLock();
     if (mounted) {
-      _setState(() {
-        _pendingCheckoutRecord = null;
-        _activePendingOrderID = null;
-      });
+      _setState(() => _activePendingOrderID = null);
     } else {
-      _pendingCheckoutRecord = null;
       _activePendingOrderID = null;
     }
     await _resetTransaksi();
@@ -599,9 +605,59 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     );
   }
 
-  /// F1-2 / F1: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim
+  Future<void> _clearUnverifiedCheckoutLock() async {
+    await PendingCheckoutStore.clear();
+    _unverifiedCheckoutState = null;
+    _unverifiedCheckoutOngkir = 0;
+    _unverifiedCheckoutVoucher = '';
+    _unverifiedIsStartupRecovery = false;
+    if (mounted) {
+      _setState(() => _pendingCheckoutRecord = null);
+    } else {
+      _pendingCheckoutRecord = null;
+    }
+  }
+
+  /// F2: Buka ulang dialog verifikasi dari banner kunci keranjang pasca-ambigu.
+  Future<void> _reopenUnverifiedCheckoutDialog() async {
+    final rec = _pendingCheckoutRecord;
+    if (rec == null || !mounted) return;
+    final snapState = _unverifiedCheckoutState ??
+        ref.read(penjualanProvider).copyWith(
+              number: rec.number.isNotEmpty
+                  ? rec.number
+                  : ref.read(penjualanProvider).number,
+              storeID: rec.storeId > 0
+                  ? rec.storeId
+                  : ref.read(penjualanProvider).storeID,
+              organisasiID: rec.organisasiId > 0
+                  ? rec.organisasiId
+                  : ref.read(penjualanProvider).organisasiID,
+              caraBayarID: rec.caraBayarId > 0
+                  ? rec.caraBayarId
+                  : ref.read(penjualanProvider).caraBayarID,
+            );
+    await _showCheckoutVerificationDialog(
+      txUuid: rec.clientTxUuid,
+      state: snapState,
+      ongkir: _unverifiedCheckoutOngkir != 0
+          ? _unverifiedCheckoutOngkir
+          : rec.ongkir,
+      activeVoucherSnapshot: _unverifiedCheckoutVoucher.isNotEmpty
+          ? _unverifiedCheckoutVoucher
+          : rec.voucher,
+      initialMessage:
+          'Keranjang masih dikunci karena transaksi ID ${rec.shortId} belum terverifikasi di server. Tekan Cek Status untuk memastikan status transaksi.',
+      isStartupRecovery: _unverifiedIsStartupRecovery,
+    );
+  }
+
+  /// F1-2 / F1 / F2: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim
   /// checkout atau saat pemulihan startup setelah app di-kill.
   /// Memungkinkan kasir cek status transaksi by client_tx_uuid tanpa mengganti UUID.
+  /// Menutup sementara TIDAK membuka kunci keranjang; kunci hanya dibuka jika
+  /// server mengonfirmasi `found:true`, `found:false`, atau supervisor
+  /// menjalankan override eksplisit yang tercatat audit.
   Future<void> _showCheckoutVerificationDialog({
     required String txUuid,
     required PenjualanState state,
@@ -614,6 +670,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
     Map<String, dynamic>? committedResult;
     bool confirmedNotFoundFinal = false;
+    bool supervisorOverridden = false;
 
     await showDialog<void>(
       context: context,
@@ -649,29 +706,82 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: Colors.orange.shade50,
+                      color: confirmedNotFound
+                          ? Colors.green.shade50
+                          : Colors.orange.shade50,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.orange.shade200),
+                      border: Border.all(
+                        color: confirmedNotFound
+                            ? Colors.green.shade300
+                            : Colors.orange.shade200,
+                      ),
                     ),
                     child: Text(
                       confirmedNotFound
-                          ? 'Server mengonfirmasi transaksi ini belum tersimpan. Aman untuk kembali ke keranjang dan mencoba Bayar ulang.'
-                          : 'Jangan langsung menagih ulang sebelum memeriksa status di server. ID Transaksi: ${txUuid.length >= 8 ? txUuid.substring(0, 8).toUpperCase() : txUuid}',
+                          ? 'Server mengonfirmasi transaksi ini belum tersimpan. Kunci keranjang dibuka dan aman untuk mencoba Bayar ulang.'
+                          : 'Keranjang dikunci (edit, Bayar, dan Pending dinonaktifkan) sampai status dipastikan di server. ID Transaksi: ${txUuid.length >= 8 ? txUuid.substring(0, 8).toUpperCase() : txUuid}',
                       style: TextStyle(
                         fontSize: 12,
-                        color: Colors.orange.shade900,
+                        color: confirmedNotFound
+                            ? Colors.green.shade900
+                            : Colors.orange.shade900,
                       ),
                     ),
                   ),
                 ],
               ),
               actions: [
+                if (!confirmedNotFound)
+                  TextButton(
+                    onPressed: isChecking
+                        ? null
+                        : () async {
+                            final rec = _pendingCheckoutRecord ??
+                                PendingCheckoutRecord(
+                                  clientTxUuid: txUuid,
+                                  number: state.number,
+                                  storeId: state.storeID,
+                                  organisasiId: state.organisasiID,
+                                  status: PendingCheckoutStatus.ambiguous,
+                                  total: state.total + ongkir,
+                                  ongkir: ongkir,
+                                  caraBayarId: state.caraBayarID,
+                                  voucher: activeVoucherSnapshot,
+                                  updatedAt: DateTime.now().toIso8601String(),
+                                );
+                            final reason =
+                                await showSupervisorCheckoutOverrideDialog(
+                              dialogCtx,
+                              record: rec,
+                            );
+                            if (reason == null || reason.trim().isEmpty) {
+                              return;
+                            }
+                            await PendingCheckoutStore.recordSupervisorOverride(
+                              record: rec,
+                              userId: _userID,
+                              reason: reason,
+                            );
+                            await _clearUnverifiedCheckoutLock();
+                            supervisorOverridden = true;
+                            if (dialogCtx.mounted) {
+                              Navigator.pop(dialogCtx);
+                            }
+                          },
+                    child: Text(
+                      'Opsi Supervisor',
+                      style: TextStyle(
+                        color: Colors.red.shade700,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
                 TextButton(
                   onPressed: isChecking ? null : () => Navigator.pop(dialogCtx),
                   child: Text(
                     confirmedNotFound
-                        ? 'Kembali & Coba Bayar Ulang'
-                        : 'Tutup Sementara',
+                        ? 'Buka Kunci & Lanjutkan'
+                        : 'Tutup (Tetap Dikunci)',
                   ),
                 ),
                 ElevatedButton.icon(
@@ -698,11 +808,8 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                           if (statusRes['success'] == true &&
                               statusRes['found'] == false) {
                             confirmedNotFoundFinal = true;
-                            // F1: Terkonfirmasi belum ada di server -> bersihkan UUID tersimpan
-                            await PendingCheckoutStore.clear();
-                            if (mounted) {
-                              _setState(() => _pendingCheckoutRecord = null);
-                            }
+                            // F1/F2: Terkonfirmasi belum ada di server -> bersihkan UUID & buka kunci
+                            await _clearUnverifiedCheckoutLock();
                             if (!dialogCtx.mounted) return;
                             setDialogState(() {
                               isChecking = false;
@@ -751,12 +858,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       if (isStartupRecovery && state.items.isEmpty) {
         // Pemulihan cold-restart: snapshot item memori sudah tidak ada;
         // pastikan UUID dibersihkan, cart di-reset, dan tampilkan info invoice.
-        await PendingCheckoutStore.clear();
+        await _clearUnverifiedCheckoutLock();
         if (mounted) {
-          _setState(() {
-            _pendingCheckoutRecord = null;
-            _activePendingOrderID = null;
-          });
+          _setState(() => _activePendingOrderID = null);
         }
         await _resetTransaksi();
         if (!mounted) return;
@@ -836,6 +940,15 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     } else if (confirmedNotFoundFinal && mounted) {
       // Server memastikan transaksi belum ada -> rotasi UUID baru agar aman dipakai ulang
       _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+    } else if (supervisorOverridden && mounted) {
+      // Override supervisor sudah diaudit -> rotasi UUID baru & beri notifikasi jelas
+      _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+      _showInfoToast(
+        'Kunci keranjang dibuka atas konfirmasi supervisor (tercatat di audit log).',
+        backgroundColor: Colors.red.shade800,
+        icon: Icons.admin_panel_settings_outlined,
+        duration: const Duration(seconds: 4),
+      );
     }
   }
 

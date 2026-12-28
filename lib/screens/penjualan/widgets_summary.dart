@@ -549,7 +549,28 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
   // dan mencegah double-submit Bayar/Pending (F1-2).
   // ============================================================
   Widget _actionButtonChild(String label, double fontSize) {
-    if (_isCheckoutBusy) {
+    if (_isCartLockedByUnverifiedCheckout) {
+      return Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.lock_outline_rounded, size: fontSize, color: Colors.white70),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              label,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Colors.white70,
+                fontWeight: FontWeight.bold,
+                fontSize: fontSize,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    if (_isPaying || _isCartSyncing) {
       return const SizedBox(
         height: 16,
         width: 16,
@@ -558,7 +579,11 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
     }
     return Text(
       label,
-      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: fontSize),
+      style: TextStyle(
+        color: Colors.white,
+        fontWeight: FontWeight.bold,
+        fontSize: fontSize,
+      ),
     );
   }
 

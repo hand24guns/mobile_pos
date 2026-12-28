@@ -13,6 +13,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
   // di server.
   // ============================================================
   Future<void> _onChannelChanged(int? val) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     if (val == null) return;
     ref.read(penjualanProvider.notifier).setSalesTipe(val);
 
@@ -59,6 +63,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
   // langsung tersinkronisasi dari server.
   // ============================================================
   Future<void> _onMemberCleared() async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     _memberController.clear();
     ref.read(penjualanProvider.notifier).setMember(null, '');
 
@@ -89,6 +97,10 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
   }
 
   Future<void> _onMemberSelected(Map<String, dynamic> m) async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     final id = int.parse(m['dim_bp_id'].toString());
     final nama = (m['nama'] ?? '').toString();
     final telp = (m['telp'] ?? '').toString();

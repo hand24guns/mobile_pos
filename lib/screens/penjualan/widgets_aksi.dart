@@ -40,6 +40,10 @@ extension PenjualanAksiX on _PenjualanScreenState {
 
   // ── Bottom sheet grid aksi ────────────────────────────────
   Future<void> _showAksiSheet() async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,

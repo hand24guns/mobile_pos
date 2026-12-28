@@ -443,7 +443,12 @@ extension PenjualanDataX on _PenjualanScreenState {
     if (saved == null || !mounted) return;
 
     _clientTxUuid = saved.clientTxUuid;
-    _setState(() => _pendingCheckoutRecord = saved);
+    _setState(() {
+      _pendingCheckoutRecord = saved;
+      _unverifiedCheckoutOngkir = saved.ongkir;
+      _unverifiedCheckoutVoucher = saved.voucher;
+      _unverifiedIsStartupRecovery = true;
+    });
 
     // Muat ulang sisa item keranjang di server bila masih ada (kasus belum commit)
     if (saved.number.isNotEmpty) {
@@ -463,17 +468,18 @@ extension PenjualanDataX on _PenjualanScreenState {
 
     if (!mounted) return;
     final restoredState = ref.read(penjualanProvider);
+    final verificationState = restoredState.copyWith(
+      number: saved.number.isNotEmpty ? saved.number : restoredState.number,
+      storeID: saved.storeId > 0 ? saved.storeId : storeID,
+      organisasiID: saved.organisasiId > 0 ? saved.organisasiId : organisasiID,
+      caraBayarID: saved.caraBayarId > 0
+          ? saved.caraBayarId
+          : restoredState.caraBayarID,
+    );
+    _unverifiedCheckoutState = verificationState;
     await _showCheckoutVerificationDialog(
       txUuid: saved.clientTxUuid,
-      state: restoredState.copyWith(
-        number: saved.number.isNotEmpty ? saved.number : restoredState.number,
-        storeID: saved.storeId > 0 ? saved.storeId : storeID,
-        organisasiID:
-            saved.organisasiId > 0 ? saved.organisasiId : organisasiID,
-        caraBayarID: saved.caraBayarId > 0
-            ? saved.caraBayarId
-            : restoredState.caraBayarID,
-      ),
+      state: verificationState,
       ongkir: saved.ongkir,
       activeVoucherSnapshot: saved.voucher,
       initialMessage:
