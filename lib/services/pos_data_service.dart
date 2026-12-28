@@ -105,8 +105,55 @@ class PosDataService {
   }
 
   // ============================================================
+  // F2-3: Helper Masking PII Member (Nama & Email)
+  // ============================================================
+  static String maskName(String raw) {
+    final clean = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (clean.isEmpty) return '';
+    if (clean.contains('*')) return clean;
+    final parts = clean.split(' ');
+    return parts.map((part) {
+      if (part.length <= 1) return '*';
+      if (part.length == 2) return '${part[0]}*';
+      final stars = '*' * (part.length - 2 > 4 ? 4 : part.length - 2);
+      return '${part[0]}$stars${part[part.length - 1]}';
+    }).join(' ');
+  }
+
+  static String maskEmail(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty || !clean.contains('@')) return '';
+    if (clean.contains('*')) return clean;
+    final idx = clean.indexOf('@');
+    final local = clean.substring(0, idx).trim();
+    final domain = clean.substring(idx + 1).trim();
+    if (local.isEmpty || domain.isEmpty) return '';
+
+    final String maskedLocal;
+    if (local.length <= 1) {
+      maskedLocal = '*';
+    } else if (local.length == 2) {
+      maskedLocal = '${local[0]}*';
+    } else {
+      maskedLocal = '${local[0]}***${local[local.length - 1]}';
+    }
+
+    final dotIdx = domain.lastIndexOf('.');
+    final String maskedDom;
+    if (dotIdx > 0) {
+      final domName = domain.substring(0, dotIdx);
+      final domTld = domain.substring(dotIdx);
+      maskedDom = '${domName.length <= 1 ? '*' : '${domName[0]}***'}$domTld';
+    } else {
+      maskedDom = domain.length <= 1 ? '*' : '${domain[0]}***';
+    }
+    return '$maskedLocal@$maskedDom';
+  }
+
+  // ============================================================
   // SEARCH MEMBER / CUSTOMER
   // RPC: POST /penjualan.php (action: searchMember)
+  // F2-3: Tidak menarik email mentah massal; gunakan email_masked/has_email.
   // ============================================================
   static Future<List<Map<String, dynamic>>> searchMember({
     required String keyword,
@@ -124,6 +171,7 @@ class PosDataService {
           'keyword': keyword,
           'term': keyword,
           'organisasi_id': organisasiId,
+          'include_email': '0',
           if (storeId > 0) 'store_id': storeId,
         }),
       );
@@ -135,10 +183,21 @@ class PosDataService {
     final data = _parseData(responseData);
     final raw = data['data'] ?? data['members'] ?? [];
     if (raw is List) {
-      return raw
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
+      return raw.whereType<Map>().map((e) {
+        final m = Map<String, dynamic>.from(e);
+        final rawEmail = (m['email'] ?? '').toString().trim();
+        final serverMasked = (m['email_masked'] ?? '').toString().trim();
+        final maskedEmail =
+            serverMasked.isNotEmpty ? serverMasked : maskEmail(rawEmail);
+        final hasEmail = m['has_email'] == true ||
+            m['has_email'] == 1 ||
+            maskedEmail.isNotEmpty;
+        // Jangan ekspos email mentah ke UI/state daftar pencarian member
+        m['email'] = '';
+        m['email_masked'] = maskedEmail;
+        m['has_email'] = hasEmail;
+        return m;
+      }).toList();
     }
     return [];
   }
@@ -146,6 +205,7 @@ class PosDataService {
   // ============================================================
   // CEK HP MEMBER
   // RPC: POST /penjualan.php (action: cekHPMember)
+  // F2-3: Normalisasi nama termasking agar PII tidak pernah tampil penuh.
   // ============================================================
   static Future<Map<String, dynamic>> checkMemberHp({
     required String hp,
@@ -165,10 +225,26 @@ class PosDataService {
       );
       responseData = res.data;
     } catch (_) {
-      return {'success': false, 'message': 'Gagal terhubung ke server'};
+      return {
+        'success': false,
+        'exists': false,
+        'network_error': true,
+        'message': 'Gagal terhubung ke server',
+      };
     }
 
-    return _parseData(responseData);
+    final parsed = _parseData(responseData);
+    final exists = parsed['exists'] == true || parsed['success'] == true;
+    final rawNama =
+        (parsed['nama_masked'] ?? parsed['nama'] ?? '').toString().trim();
+    final maskedNama = rawNama.isNotEmpty ? maskName(rawNama) : '';
+    return {
+      ...parsed,
+      'success': exists,
+      'exists': exists,
+      'nama': maskedNama,
+      'nama_masked': maskedNama,
+    };
   }
 
   // ============================================================

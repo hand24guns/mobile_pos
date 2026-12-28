@@ -104,14 +104,15 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     final id = int.parse(m['dim_bp_id'].toString());
     final nama = (m['nama'] ?? '').toString();
     final telp = (m['telp'] ?? '').toString();
-    final email = (m['email'] ?? '').toString().trim();
+    final emailMasked =
+        (m['email_masked'] ?? m['email'] ?? '').toString().trim();
     final pts = (m['point'] as num?)?.toInt() ?? 0;
 
     _memberController.text = '$nama - $telp';
     ref.read(penjualanProvider.notifier).setMember(
           id,
           nama,
-          memberEmail: email,
+          memberEmail: emailMasked,
           initialPoints: pts,
         );
 

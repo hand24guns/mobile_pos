@@ -416,7 +416,8 @@ class OrderService {
   }
 
   // ============================================================
-  // SEND INVOICE EMAIL (manual ke alamat email tujuan + PDF)
+  // SEND INVOICE EMAIL (manual ke alamat email tujuan + PDF,
+  // atau server-side resolve email terdaftar member bila useMemberEmail=true)
   // RPC: POST /penjualan.php (action: kirimEmail)
   // ============================================================
   static Future<Map<String, dynamic>> sendInvoiceEmail({
@@ -426,6 +427,7 @@ class OrderService {
     required String email,
     int memberId = 0,
     String nama = '',
+    bool useMemberEmail = false,
   }) async {
     final dio = ApiService.getDio();
     dynamic responseData;
@@ -439,7 +441,8 @@ class OrderService {
           'store_id': storeId,
           'organisasi_id': organisasiId,
           'member_id': memberId,
-          'email': email.trim(),
+          'email': useMemberEmail ? '' : email.trim(),
+          if (useMemberEmail) 'use_member_email': '1',
           if (nama.trim().isNotEmpty) 'nama': nama.trim(),
         }),
         options: Options(
@@ -449,6 +452,17 @@ class OrderService {
       );
       responseData = res.data;
     } on DioException catch (e) {
+      final statusCode = e.response?.statusCode;
+      if (statusCode == 429) {
+        final body = _parseResponse(e.response?.data);
+        return {
+          'success': false,
+          'error_code': 'RATE_LIMITED',
+          'message': body['message']?.toString().isNotEmpty == true
+              ? body['message'].toString()
+              : 'Terlalu banyak pengiriman email. Silakan coba beberapa menit lagi.',
+        };
+      }
       final msg = e.type == DioExceptionType.receiveTimeout ||
               e.type == DioExceptionType.connectionTimeout
           ? 'Koneksi ke server timeout saat mengirim email'
@@ -465,6 +479,8 @@ class OrderService {
 
     return {
       'success': isSuccess,
+      'error_code': data['error_code']?.toString() ?? '',
+      'sent_to_masked': data['sent_to_masked']?.toString() ?? '',
       'message': data['message']?.toString() ??
           (isSuccess
               ? 'Email invoice berhasil dikirim'

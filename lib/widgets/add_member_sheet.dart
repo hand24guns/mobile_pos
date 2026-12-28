@@ -88,10 +88,28 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
         organisasiId: widget.organisasiID,
       );
 
-      if (cekRes['success'] == true) {
-        final namaExist = cekRes['nama'] ?? '';
+      if (cekRes['network_error'] == true) {
         if (mounted) {
-          _showError('No HP sudah terdaftar atas nama $namaExist');
+          _showError(
+            cekRes['message']?.toString() ??
+                'Gagal memverifikasi nomor HP ke server. Coba lagi.',
+          );
+        }
+        setState(() => _isSaving = false);
+        return;
+      }
+
+      if (cekRes['exists'] == true || cekRes['success'] == true) {
+        final rawMasked =
+            (cekRes['nama_masked'] ?? cekRes['nama'] ?? '').toString().trim();
+        final namaMasked =
+            rawMasked.isNotEmpty ? PosDataService.maskName(rawMasked) : '';
+        if (mounted) {
+          _showError(
+            namaMasked.isNotEmpty
+                ? 'No HP sudah terdaftar atas nama $namaMasked'
+                : 'No HP sudah terdaftar sebagai member',
+          );
         }
         setState(() => _isSaving = false);
         return;

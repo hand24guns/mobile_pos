@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../services/order_service.dart';
+import '../services/pos_data_service.dart';
 
 /// Menampilkan popup input alamat email untuk mengirim invoice beserta lampiran PDF.
-/// Mengembalikan alamat email tujuan jika berhasil terkirim, atau `null` jika dibatalkan.
+/// Mengembalikan alamat email tujuan (termasking bila menggunakan email terdaftar member)
+/// jika berhasil terkirim, atau `null` jika dibatalkan.
 Future<String?> showSendInvoiceEmailDialog({
   required BuildContext context,
   required String invoiceNumber,
@@ -11,6 +13,8 @@ Future<String?> showSendInvoiceEmailDialog({
   int memberId = 0,
   String memberNama = '',
   String initialEmail = '',
+  String memberEmailMasked = '',
+  bool hasMemberEmail = false,
 }) {
   return showDialog<String>(
     context: context,
@@ -22,6 +26,8 @@ Future<String?> showSendInvoiceEmailDialog({
       memberId: memberId,
       memberNama: memberNama,
       initialEmail: initialEmail,
+      memberEmailMasked: memberEmailMasked,
+      hasMemberEmail: hasMemberEmail,
     ),
   );
 }
@@ -33,6 +39,8 @@ class _SendInvoiceEmailDialog extends StatefulWidget {
   final int memberId;
   final String memberNama;
   final String initialEmail;
+  final String memberEmailMasked;
+  final bool hasMemberEmail;
 
   const _SendInvoiceEmailDialog({
     required this.invoiceNumber,
@@ -41,6 +49,8 @@ class _SendInvoiceEmailDialog extends StatefulWidget {
     required this.memberId,
     required this.memberNama,
     required this.initialEmail,
+    required this.memberEmailMasked,
+    required this.hasMemberEmail,
   });
 
   @override
@@ -52,13 +62,38 @@ class _SendInvoiceEmailDialogState extends State<_SendInvoiceEmailDialog> {
   static final RegExp _emailRegex = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$');
 
   late final TextEditingController _emailCtrl;
+  late final String _effectiveMaskedMemberEmail;
+  late final bool _canUseRegisteredMemberEmail;
+  bool _useRegisteredMemberEmail = false;
   bool _isSending = false;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
-    _emailCtrl = TextEditingController(text: widget.initialEmail.trim());
+    final rawInit = widget.initialEmail.trim();
+    final initIsMasked = rawInit.contains('*');
+    final maskedProp = widget.memberEmailMasked.trim();
+
+    if (maskedProp.isNotEmpty) {
+      _effectiveMaskedMemberEmail = maskedProp;
+    } else if (initIsMasked) {
+      _effectiveMaskedMemberEmail = rawInit;
+    } else if (widget.memberId > 0 && rawInit.isNotEmpty) {
+      _effectiveMaskedMemberEmail = PosDataService.maskEmail(rawInit);
+    } else {
+      _effectiveMaskedMemberEmail = '';
+    }
+
+    _canUseRegisteredMemberEmail = widget.memberId > 0 &&
+        (widget.hasMemberEmail || _effectiveMaskedMemberEmail.isNotEmpty);
+
+    // F2-3: Jika member punya email terdaftar, default kirim via server-side resolve
+    // tanpa mengisi/mengekspos alamat email mentah di TextField.
+    _useRegisteredMemberEmail = _canUseRegisteredMemberEmail;
+    _emailCtrl = TextEditingController(
+      text: (_useRegisteredMemberEmail || initIsMasked) ? '' : rawInit,
+    );
   }
 
   @override
@@ -71,17 +106,19 @@ class _SendInvoiceEmailDialogState extends State<_SendInvoiceEmailDialog> {
     if (_isSending) return;
 
     final targetEmail = _emailCtrl.text.trim();
-    if (targetEmail.isEmpty) {
-      setState(() {
-        _errorMessage = 'Alamat email tujuan tidak boleh kosong!';
-      });
-      return;
-    }
-    if (!_emailRegex.hasMatch(targetEmail)) {
-      setState(() {
-        _errorMessage = 'Format email tidak valid!';
-      });
-      return;
+    if (!_useRegisteredMemberEmail) {
+      if (targetEmail.isEmpty) {
+        setState(() {
+          _errorMessage = 'Alamat email tujuan tidak boleh kosong!';
+        });
+        return;
+      }
+      if (!_emailRegex.hasMatch(targetEmail) || targetEmail.contains('*')) {
+        setState(() {
+          _errorMessage = 'Format email tidak valid!';
+        });
+        return;
+      }
     }
 
     setState(() {
@@ -94,14 +131,23 @@ class _SendInvoiceEmailDialogState extends State<_SendInvoiceEmailDialog> {
       storeId: widget.storeId,
       organisasiId: widget.organisasiId,
       memberId: widget.memberId,
-      email: targetEmail,
+      email: _useRegisteredMemberEmail ? '' : targetEmail,
       nama: widget.memberNama,
+      useMemberEmail: _useRegisteredMemberEmail,
     );
 
     if (!mounted) return;
 
     if (res['success'] == true) {
-      Navigator.pop(context, targetEmail);
+      final serverMasked = (res['sent_to_masked'] ?? '').toString().trim();
+      final displayTarget = serverMasked.isNotEmpty
+          ? serverMasked
+          : (_useRegisteredMemberEmail
+              ? (_effectiveMaskedMemberEmail.isNotEmpty
+                  ? _effectiveMaskedMemberEmail
+                  : 'email terdaftar member')
+              : PosDataService.maskEmail(targetEmail));
+      Navigator.pop(context, displayTarget);
     } else {
       setState(() {
         _isSending = false;
@@ -160,38 +206,140 @@ class _SendInvoiceEmailDialogState extends State<_SendInvoiceEmailDialog> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                TextField(
-                  controller: _emailCtrl,
-                  enabled: !_isSending,
-                  autofocus: true,
-                  keyboardType: TextInputType.emailAddress,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _handleSend(),
-                  onChanged: (_) {
-                    if (_errorMessage != null) {
-                      setState(() => _errorMessage = null);
-                    } else {
-                      setState(() {});
-                    }
-                  },
-                  decoration: InputDecoration(
-                    labelText: 'Alamat Email Tujuan',
-                    hintText: 'nama@domain.com',
-                    prefixIcon: const Icon(Icons.mail_outline),
-                    suffixIcon: !_isSending && _emailCtrl.text.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.close, size: 18),
-                            tooltip: 'Hapus',
-                            onPressed: () {
-                              _emailCtrl.clear();
-                              setState(() => _errorMessage = null);
-                            },
-                          )
-                        : null,
-                    border: const OutlineInputBorder(),
-                    isDense: true,
+                if (_canUseRegisteredMemberEmail) ...[
+                  InkWell(
+                    onTap: _isSending
+                        ? null
+                        : () => setState(() {
+                              _useRegisteredMemberEmail = true;
+                              _errorMessage = null;
+                            }),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _useRegisteredMemberEmail
+                            ? const Color(0xFF1D273B).withValues(alpha: 0.06)
+                            : Colors.grey.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: _useRegisteredMemberEmail
+                              ? const Color(0xFF1D273B)
+                              : Colors.grey.shade300,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _useRegisteredMemberEmail
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            size: 18,
+                            color: const Color(0xFF1D273B),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Email terdaftar member',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFF1D273B),
+                                  ),
+                                ),
+                                if (_effectiveMaskedMemberEmail.isNotEmpty)
+                                  Text(
+                                    _effectiveMaskedMemberEmail,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: Colors.grey.shade700,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
+                  const SizedBox(height: 8),
+                  InkWell(
+                    onTap: _isSending
+                        ? null
+                        : () => setState(() {
+                              _useRegisteredMemberEmail = false;
+                              _errorMessage = null;
+                            }),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            !_useRegisteredMemberEmail
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            size: 18,
+                            color: const Color(0xFF1D273B),
+                          ),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'Kirim ke alamat email lain',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (!_useRegisteredMemberEmail)
+                  TextField(
+                    controller: _emailCtrl,
+                    enabled: !_isSending,
+                    autofocus: !_canUseRegisteredMemberEmail,
+                    keyboardType: TextInputType.emailAddress,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _handleSend(),
+                    onChanged: (_) {
+                      if (_errorMessage != null) {
+                        setState(() => _errorMessage = null);
+                      } else {
+                        setState(() {});
+                      }
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Alamat Email Tujuan',
+                      hintText: 'nama@domain.com',
+                      prefixIcon: const Icon(Icons.mail_outline),
+                      suffixIcon: !_isSending && _emailCtrl.text.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.close, size: 18),
+                              tooltip: 'Hapus',
+                              onPressed: () {
+                                _emailCtrl.clear();
+                                setState(() => _errorMessage = null);
+                              },
+                            )
+                          : null,
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
                 if (_errorMessage != null) ...[
                   const SizedBox(height: 8),
                   Row(

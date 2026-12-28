@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../services/session_service.dart';
 import '../services/order_service.dart';
+import '../services/pos_data_service.dart';
 import '../services/store_service.dart';
 import '../services/shift_service.dart';
 import '../utils/access_control.dart';
@@ -670,7 +671,15 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
         int.tryParse(invoice['store_id']?.toString() ?? '') ?? _activeStoreID;
     final memberId = int.tryParse(invoice['dim_bp_id']?.toString() ?? '') ?? 0;
     final memberNama = (invoice['member'] ?? '').toString().trim();
-    final memberEmail = (invoice['member_email'] ?? '').toString().trim();
+    final rawMemberEmail = (invoice['member_email'] ?? '').toString().trim();
+    final maskedFromApi =
+        (invoice['member_email_masked'] ?? '').toString().trim();
+    final memberEmailMasked = maskedFromApi.isNotEmpty
+        ? maskedFromApi
+        : PosDataService.maskEmail(rawMemberEmail);
+    final hasMemberEmail = invoice['has_member_email'] == true ||
+        invoice['has_member_email'] == 1 ||
+        memberEmailMasked.isNotEmpty;
 
     final sentTo = await showSendInvoiceEmailDialog(
       context: context,
@@ -679,7 +688,9 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       organisasiId: _organisasiID,
       memberId: memberId,
       memberNama: memberNama,
-      initialEmail: memberEmail,
+      initialEmail: memberId > 0 ? '' : rawMemberEmail,
+      memberEmailMasked: memberEmailMasked,
+      hasMemberEmail: hasMemberEmail,
     );
 
     if (sentTo != null && mounted) {
