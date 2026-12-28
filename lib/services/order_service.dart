@@ -188,6 +188,29 @@ class OrderService {
   }
 
   // ============================================================
+  // HELPER F1-2: Deteksi error jaringan/timeout pasca-kirim
+  // (server mungkin sudah commit walau response tidak diterima client)
+  // ============================================================
+  static bool isAmbiguousCheckoutError(DioException e) {
+    switch (e.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.connectionError:
+      case DioExceptionType.unknown:
+        return true;
+      case DioExceptionType.badResponse:
+        final code = e.response?.statusCode ?? 0;
+        return code >= 500 || code == 0;
+      case DioExceptionType.badCertificate:
+      case DioExceptionType.cancel:
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  // ============================================================
   // CHECKOUT ORDER (Proses Bayar / Simpan Penjualan)
   // RPC: POST /penjualan.php (action: prosesBayar)
   // ============================================================
@@ -207,10 +230,13 @@ class OrderService {
     int pendingOrderId = 0,
     double ongkir = 0, // ongkos kirim (0 = tanpa ongkir)
     int redeemPoints = 0, // jumlah poin loyalty yang diredeem
+    String? clientTxUuid, // F1-2: idempotency key per transaksi
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
+    final normalizedUuid = (clientTxUuid ?? '').trim();
     final payload = {
       'number': number,
       'cara_bayar_id': caraBayarId,
@@ -228,6 +254,7 @@ class OrderService {
       'pending_order_id': pendingOrderId,
       'ongkir': ongkir,
       'redeem_points': redeemPoints,
+      if (normalizedUuid.isNotEmpty) 'client_tx_uuid': normalizedUuid,
     };
 
     try {
@@ -239,11 +266,82 @@ class OrderService {
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      if (isAmbiguousCheckoutError(e)) {
+        return {
+          'success': false,
+          'ambiguous_network_error': true,
+          'client_tx_uuid': normalizedUuid,
+          'message':
+              'Koneksi terputus atau timeout setelah mengirim pembayaran. Status transaksi di server belum dapat dipastikan.',
+        };
+      }
+      final parsed = _parseResponse(e.response?.data);
+      return {
+        ...parsed,
+        'success': false,
+        'ambiguous_network_error': false,
+        'message': parsed['message']?.toString().isNotEmpty == true
+            ? parsed['message']
+            : 'Gagal memproses pembayaran (${e.response?.statusCode ?? e.type.name}).',
+      };
     } catch (e) {
-      return {'success': false, 'message': 'Gagal memproses pembayaran: $e'};
+      return {
+        'success': false,
+        'ambiguous_network_error': true,
+        'client_tx_uuid': normalizedUuid,
+        'message': 'Koneksi terputus saat memproses pembayaran: $e',
+      };
     }
 
     return _parseResponse(responseData);
+  }
+
+  // ============================================================
+  // CEK STATUS CHECKOUT BY client_tx_uuid (F1-2)
+  // RPC: POST /penjualan.php (action: cekStatusCheckout)
+  // ============================================================
+  static Future<Map<String, dynamic>> checkCheckoutStatus({
+    required String clientTxUuid,
+    required int organisasiId,
+    int? storeId,
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio();
+    final normalizedUuid = clientTxUuid.trim();
+    if (normalizedUuid.isEmpty) {
+      return {
+        'success': false,
+        'found': false,
+        'message': 'ID transaksi tidak tersedia.',
+      };
+    }
+
+    try {
+      final res = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'cekStatusCheckout',
+          'client_tx_uuid': normalizedUuid,
+          'organisasi_id': organisasiId,
+          if (storeId != null && storeId > 0) 'store_id': storeId,
+        }),
+      );
+      return _parseResponse(res.data);
+    } on DioException catch (e) {
+      return {
+        'success': false,
+        'network_error': true,
+        'message':
+            'Tidak dapat terhubung ke server untuk memeriksa status transaksi (${e.type.name}).',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'network_error': true,
+        'message': 'Gagal memeriksa status transaksi: $e',
+      };
+    }
   }
 
   // ============================================================

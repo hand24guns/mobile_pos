@@ -3,6 +3,19 @@
 // Behavior identik dengan versi monolitik sebelumnya.
 part of 'penjualan_screen.dart';
 
+// Helper murni (unit-testable) untuk F1-6: memastikan voucher dibersihkan
+// saat semua item gratis SEBELUM snapshot diambil untuk checkout.
+@visibleForTesting
+String resolveCheckoutVoucherSnapshot({
+  required bool isRetur,
+  required String activeVoucher,
+  required bool hasPaidItem,
+}) {
+  if (isRetur) return '';
+  if (activeVoucher.isEmpty || !hasPaidItem) return '';
+  return activeVoucher;
+}
+
 extension PenjualanPaymentX on _PenjualanScreenState {
   // Cek apakah cara bayar yang dipilih adalah tunai (nama mengandung
   // cash/tunai). Logikanya sama dengan deteksi di PrinterHelper.
@@ -15,18 +28,24 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     return nama.contains('cash') || nama.contains('tunai');
   }
 
-  Future<void> _prosesBayar() async {
-    var state = ref.read(penjualanProvider);
+  String _resolveCaraBayarName(int id) {
+    return _caraBayarList.firstWhere(
+          (c) => int.tryParse(c['dim_carabayar_id'].toString()) == id,
+          orElse: () => {'nama': ''},
+        )['nama'] as String? ??
+        '';
+  }
 
-    // Ongkir & loyalty ditangkap di awal: _resetTransaksi() akan mengosongkannya,
-    // sedangkan dialog sukses / print / share masih butuh nilainya.
-    // Retur tidak membawa ongkir atau redeem poin (server juga mengabaikan).
-    final isRetur = state.returSource.isNotEmpty;
-    final ongkir = isRetur ? 0.0 : _ongkir;
-    final redeemPoints = isRetur ? 0 : state.redeemPoints;
-    final redeemDiscount = isRetur ? 0.0 : state.redeemDiscount;
-    final activeVoucherSnapshot = isRetur ? '' : _activeVoucher;
-    final grandTotal = state.total + ongkir; // total barang (setelah redeem) + ongkir
+  double _parseDoubleSafe(dynamic val) {
+    if (val is num) return val.toDouble();
+    return double.tryParse(val?.toString() ?? '') ?? 0.0;
+  }
+
+  Future<void> _prosesBayar() async {
+    // F1-2: Lock bersama mencegah double-submit Bayar atau race dengan Pending/CartSync
+    if (_isCheckoutBusy) return;
+
+    var state = ref.read(penjualanProvider);
 
     if (state.items.isEmpty) {
       await _showWarningAlert(
@@ -35,9 +54,28 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       );
       return;
     }
-    if (_activeVoucher.isNotEmpty && !state.items.any((it) => !it.isFree)) {
+
+    // F1-6: Bersihkan _activeVoucher ketika semua item gratis SEBELUM mengambil
+    // activeVoucherSnapshot, supaya kode voucher basi tidak ikut terkirim/dicetak.
+    final hasPaidItem = state.items.any((it) => !it.isFree);
+    if (_activeVoucher.isNotEmpty && !hasPaidItem) {
       _setState(() => _activeVoucher = '');
     }
+
+    // Ongkir & loyalty ditangkap di awal: _resetTransaksi() akan mengosongkannya,
+    // sedangkan dialog sukses / print / share masih butuh nilainya.
+    // Retur tidak membawa ongkir atau redeem poin (server juga mengabaikan).
+    final isRetur = state.returSource.isNotEmpty;
+    final ongkir = isRetur ? 0.0 : _ongkir;
+    final redeemPoints = isRetur ? 0 : state.redeemPoints;
+    final redeemDiscount = isRetur ? 0.0 : state.redeemDiscount;
+    final activeVoucherSnapshot = resolveCheckoutVoucherSnapshot(
+      isRetur: isRetur,
+      activeVoucher: _activeVoucher,
+      hasPaidItem: hasPaidItem,
+    );
+    final grandTotal = state.total + ongkir; // total barang (setelah redeem) + ongkir
+
     if (state.caraBayarID == 0) {
       await _showWarningAlert(
         'Silakan pilih cara bayar terlebih dahulu.',
@@ -63,393 +101,221 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       return;
     }
 
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Konfirmasi Pembayaran'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Total'),
-                Text(
-                  'Rp ${CurrencyFormat.format(grandTotal)}',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-              ],
-            ),
-            if (redeemPoints > 0 && redeemDiscount > 0)
+    if (mounted) _setState(() => _isPaying = true);
+
+    try {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('Konfirmasi Pembayaran'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Flexible(
-                    child: Text(
-                      'Redeem Point (-${CurrencyFormat.format(redeemPoints)} Poin)',
+                  const Text('Total'),
+                  Text(
+                    'Rp ${CurrencyFormat.format(grandTotal)}',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              if (redeemPoints > 0 && redeemDiscount > 0)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        'Redeem Point (-${CurrencyFormat.format(redeemPoints)} Poin)',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.deepPurple,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '- Rp ${CurrencyFormat.format(redeemDiscount)}',
                       style: const TextStyle(
                         fontSize: 12,
-                        color: Colors.deepPurple,
+                        color: Colors.red,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
+                  ],
+                ),
+              if (ongkir > 0)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '  (termasuk ongkir)',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                    Text(
+                      'Rp ${CurrencyFormat.format(ongkir)}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                  ],
+                ),
+              if (state.loyaltyActive &&
+                  state.loyaltyCanEarn &&
+                  state.memberID != null &&
+                  !isRetur &&
+                  state.estimatedEarnPoints > 0)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Estimasi Poin Didapat',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.green.shade700,
+                      ),
+                    ),
+                    Text(
+                      '+${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.green.shade700,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Bayar'),
+                  Text('Rp ${CurrencyFormat.format(state.nominalBayar)}'),
+                ],
+              ),
+              const Divider(),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Kembalian',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  const SizedBox(width: 8),
                   Text(
-                    '- Rp ${CurrencyFormat.format(redeemDiscount)}',
+                    'Rp ${CurrencyFormat.format(state.nominalBayar - grandTotal)}',
                     style: const TextStyle(
-                      fontSize: 12,
-                      color: Colors.red,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 18,
+                      color: Color(0xFF1D273B),
                     ),
                   ),
                 ],
               ),
-            if (ongkir > 0)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    '  (termasuk ongkir)',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.grey.shade600,
-                    ),
-                  ),
-                  Text(
-                    'Rp ${CurrencyFormat.format(ongkir)}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.grey.shade600,
-                    ),
-                  ),
-                ],
-              ),
-            if (state.loyaltyActive &&
-                state.loyaltyCanEarn &&
-                state.memberID != null &&
-                !isRetur &&
-                state.estimatedEarnPoints > 0)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Estimasi Poin Didapat',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.green.shade700,
-                    ),
-                  ),
-                  Text(
-                    '+${CurrencyFormat.format(state.estimatedEarnPoints)} Poin',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Colors.green.shade700,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Bayar'),
-                Text('Rp ${CurrencyFormat.format(state.nominalBayar)}'),
-              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Batal'),
             ),
-            const Divider(),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Kembalian',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                Text(
-                  'Rp ${CurrencyFormat.format(state.nominalBayar - grandTotal)}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 18,
-                    color: Color(0xFF1D273B),
-                  ),
-                ),
-              ],
+            Builder(
+              builder: (_) {
+                bool isSubmitting = false;
+                return StatefulBuilder(
+                  builder: (ctx, setDialogState) {
+                    return ElevatedButton(
+                      onPressed: isSubmitting
+                          ? null
+                          : () {
+                              setDialogState(() => isSubmitting = true);
+                              Navigator.pop(context, true);
+                            },
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF1D273B)),
+                      child: isSubmitting
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white),
+                            )
+                          : const Text('Proses',
+                              style: TextStyle(color: Colors.white)),
+                    );
+                  },
+                );
+              },
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
-          ),
-          StatefulBuilder(
-            builder: (ctx, setDialogState) {
-              bool isSubmitting = false;
-              return ElevatedButton(
-                onPressed: isSubmitting
-                    ? null
-                    : () {
-                        setDialogState(() => isSubmitting = true);
-                        Navigator.pop(context, true);
-                      },
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1D273B)),
-                child: isSubmitting
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white),
-                      )
-                    : const Text('Proses',
-                        style: TextStyle(color: Colors.white)),
-              );
-            },
-          ),
-        ],
-      ),
-    );
-
-    if (confirm != true) return;
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-
-    try {
-      final session = await SessionService.getSession();
-
-      final res = await OrderService.checkoutOrder(
-        number: state.number,
-        caraBayarId: state.caraBayarID,
-        storeId: state.storeID,
-        organisasiId: state.organisasiID,
-        userId: session['user_id'],
-        salesTipeId: state.salesTipeID,
-        memberId: state.memberID ?? 0,
-        voucher: activeVoucherSnapshot,
-        returSource: ref.read(penjualanProvider).returSource,
-        nominalBayar: state.nominalBayar,
-        deviceToken: _deviceToken,
-        keterangan: _keteranganController.text.trim(),
-        pendingOrderId: _activePendingOrderID ?? 0,
-        ongkir: ongkir,
-        redeemPoints: redeemPoints,
       );
 
-      if (mounted) Navigator.pop(context); // tutup loading
+      if (confirm != true || !mounted) return;
+
+      // Pastikan client_tx_uuid tersedia untuk transaksi ini (tidak diganti saat retry)
+      if (_clientTxUuid.trim().isEmpty) {
+        _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+      }
+      final txUuid = _clientTxUuid;
+
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => const PopScope(
+          canPop: false,
+          child: Center(child: CircularProgressIndicator()),
+        ),
+      );
+
+      Map<String, dynamic> res;
+      try {
+        final session = await SessionService.getSession();
+
+        res = await OrderService.checkoutOrder(
+          number: state.number,
+          caraBayarId: state.caraBayarID,
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          userId: session['user_id'],
+          salesTipeId: state.salesTipeID,
+          memberId: state.memberID ?? 0,
+          voucher: activeVoucherSnapshot,
+          returSource: ref.read(penjualanProvider).returSource,
+          nominalBayar: state.nominalBayar,
+          deviceToken: _deviceToken,
+          keterangan: _keteranganController.text.trim(),
+          pendingOrderId: _activePendingOrderID ?? 0,
+          ongkir: ongkir,
+          redeemPoints: redeemPoints,
+          clientTxUuid: txUuid,
+        );
+      } finally {
+        if (mounted) Navigator.pop(context); // pastikan loading selalu tertutup
+      }
 
       if (res['success'] == true) {
-        final kembalian = res['kembalian'];
-        final rawInvNum =
-            (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
-        final invoiceNumber = rawInvNum.isNotEmpty ? rawInvNum : state.number;
-        final Map<String, dynamic>? loyaltySnapshot = (res['loyalty'] is Map)
-            ? Map<String, dynamic>.from(res['loyalty'] as Map)
-            : null;
-
-        _kirimWADanEmail(
-          invoiceNumber: invoiceNumber,
-          storeID: state.storeID,
-          organisasiID: state.organisasiID,
-          memberID: state.memberID,
+        await _handleCommittedCheckoutSuccess(
+          res: res,
+          state: state,
+          ongkir: ongkir,
+          activeVoucherSnapshot: activeVoucherSnapshot,
         );
-
-        if (mounted) {
-          String? sentEmail;
-          await showDialog(
-            context: context,
-            builder: (dialogCtx) => StatefulBuilder(
-              builder: (dialogCtx, setDialogState) => AlertDialog(
-                title: const Text('Transaksi Berhasil!'),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(
-                      Icons.check_circle,
-                      color: Colors.green,
-                      size: 64,
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Kembalian: Rp ${CurrencyFormat.format(kembalian)}',
-                      style: const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    _buildLoyaltySuccessChips(
-                      loyaltySnapshot,
-                      memberSelected: state.memberID != null,
-                    ),
-                    if (sentEmail != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.green.shade50,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.green.shade200),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.mark_email_read_outlined,
-                              size: 16,
-                              color: Colors.green.shade700,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                'Email terkirim ke $sentEmail',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: Colors.green.shade800,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-                actions: [
-                  // -- Kirim Email Invoice --
-                  TextButton.icon(
-                    onPressed: () async {
-                      final sentTo = await showSendInvoiceEmailDialog(
-                        context: dialogCtx,
-                        invoiceNumber: invoiceNumber,
-                        storeId: state.storeID,
-                        organisasiId: state.organisasiID,
-                        memberId: state.memberID ?? 0,
-                        memberNama: state.memberNama,
-                        initialEmail: sentEmail ?? state.memberEmail,
-                      );
-                      if (sentTo != null) {
-                        if (dialogCtx.mounted) {
-                          setDialogState(() => sentEmail = sentTo);
-                        }
-                        _showSuccessToast(
-                          'Invoice $invoiceNumber berhasil dikirim ke $sentTo',
-                        );
-                      }
-                    },
-                    icon: const Icon(Icons.email_outlined, size: 18),
-                    label: const Text('Kirim Email'),
-                  ),
-                  // -- Share Invoice --
-                  TextButton.icon(
-                    onPressed: () => _shareInvoice(
-                      invoiceNumber: invoiceNumber,
-                      kembalian: (kembalian as num).toDouble(),
-                      currentState: state,
-                      ongkir: ongkir,
-                      loyaltyInfo: loyaltySnapshot,
-                    ),
-                    icon: const Icon(Icons.share, size: 18),
-                    label: const Text('Share ...'),
-                  ),
-                  // ── Tombol Print — adaptif FnB vs non-FnB ───────
-                  if (_isFnb)
-                    // FnB: satu tombol → buka bottom sheet pilih
-                    // Customer / Kitchen / Keduanya
-                    TextButton.icon(
-                      onPressed: () async {
-                        final caraBayar = _caraBayarList.firstWhere(
-                              (c) =>
-                                  int.parse(
-                                    c['dim_carabayar_id'].toString(),
-                                  ) ==
-                                  state.caraBayarID,
-                              orElse: () => {'nama': ''},
-                            )['nama'] as String? ??
-                            '';
-                        Navigator.pop(dialogCtx); // tutup dialog sukses dulu
-                        await _showPrintSheet(
-                          invoiceNumber: invoiceNumber,
-                          kembalian: (kembalian as num).toDouble(),
-                          caraBayar: caraBayar,
-                          currentState: state,
-                          ongkir: ongkir,
-                          loyaltyInfo: loyaltySnapshot,
-                          voucherKode: activeVoucherSnapshot,
-                        );
-                        // Pending order (jika ada) sudah di-void atomic di
-                        // server saat prosesBayar sukses — di sini cukup
-                        // bersihkan state lokal.
-                        if (mounted) {
-                          _setState(() => _activePendingOrderID = null);
-                          _resetTransaksi();
-                        }
-                      },
-                      icon: const Icon(Icons.print, size: 18),
-                      label: const Text('Print'),
-                    )
-                  else
-                    // Non-FnB (retail): langsung print customer copy
-                    TextButton.icon(
-                      onPressed: () async {
-                        final caraBayar = _caraBayarList.firstWhere(
-                              (c) =>
-                                  int.tryParse(
-                                    c['dim_carabayar_id'].toString(),
-                                  ) ==
-                                  state.caraBayarID,
-                              orElse: () => {'nama': ''},
-                            )['nama'] as String? ??
-                            '';
-                        await _handlePrint(
-                          invoiceNumber: invoiceNumber,
-                          kembalian: (kembalian as num).toDouble(),
-                          caraBayar: caraBayar,
-                          currentState: state,
-                          ongkir: ongkir,
-                          printCustomer: true,
-                          printKitchen: false,
-                          loyaltyInfo: loyaltySnapshot,
-                          voucherKode: activeVoucherSnapshot,
-                        );
-                        if (mounted) {
-                          if (dialogCtx.mounted) Navigator.pop(dialogCtx);
-                          // Pending order (jika ada) sudah di-void atomic di
-                          // server saat prosesBayar sukses.
-                          _setState(() => _activePendingOrderID = null);
-                          _resetTransaksi();
-                        }
-                      },
-                      icon: const Icon(Icons.receipt_long, size: 18),
-                      label: const Text('Print'),
-                    ),
-                  ElevatedButton(
-                    onPressed: () async {
-                      Navigator.pop(dialogCtx);
-                      // Pending order (jika ada) sudah di-void atomic di
-                      // server saat prosesBayar sukses.
-                      _setState(() => _activePendingOrderID = null);
-                      _resetTransaksi();
-                    },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF1D273B),
-                    ),
-                    child: const Text(
-                      'Selesai',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }
+      } else if (res['ambiguous_network_error'] == true) {
+        // F1-2: Timeout/error jaringan pasca-kirim — JANGAN tampilkan "Transaksi Gagal"!
+        // Tampilkan dialog verifikasi status by client_tx_uuid.
+        await _showCheckoutVerificationDialog(
+          txUuid: txUuid,
+          state: state,
+          ongkir: ongkir,
+          activeVoucherSnapshot: activeVoucherSnapshot,
+          initialMessage: res['message']?.toString() ??
+              'Status transaksi belum dapat dipastikan karena gangguan jaringan.',
+        );
       } else {
         // Jika gagal karena race condition / saldo poin berubah, reset redeem & refresh
         if (res['redeem_invalid'] == true) {
@@ -463,12 +329,384 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       }
     } catch (e) {
       if (mounted) {
-        Navigator.pop(context); // pastikan loading tertutup meski error
         await _showErrorAlert(
           'Gagal memproses transaksi: $e',
           title: 'Transaksi Gagal',
         );
       }
+    } finally {
+      if (mounted) _setState(() => _isPaying = false);
+    }
+  }
+
+  /// F1-2: Tangani transaksi yang sudah terkonfirmasi commit di server
+  /// (baik dari respons checkout langsung maupun hasil cekStatusCheckout).
+  ///
+  /// 1. Buat snapshot immutable untuk Print / Share / Email.
+  /// 2. Segera reset cart & buat client_tx_uuid baru SEBELUM dialog/print,
+  ///    agar meski print gagal atau app tertutup, cart lunas tidak bisa dibayar ulang.
+  /// 3. Tampilkan dialog sukses dengan barrierDismissible: false & PopScope(canPop: false).
+  Future<void> _handleCommittedCheckoutSuccess({
+    required Map<String, dynamic> res,
+    required PenjualanState state,
+    required double ongkir,
+    required String activeVoucherSnapshot,
+  }) async {
+    final committedState = state.copyWith(
+      items: List<CartItem>.unmodifiable(state.items),
+    );
+    final kembalian = _parseDoubleSafe(res['kembalian']);
+    final rawInvNum =
+        (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
+    final invoiceNumber =
+        rawInvNum.isNotEmpty ? rawInvNum : committedState.number;
+    final caraBayarNama = _resolveCaraBayarName(committedState.caraBayarID);
+    final Map<String, dynamic>? loyaltySnapshot = (res['loyalty'] is Map)
+        ? Map<String, dynamic>.from(res['loyalty'] as Map)
+        : null;
+
+    _kirimWADanEmail(
+      invoiceNumber: invoiceNumber,
+      storeID: committedState.storeID,
+      organisasiID: committedState.organisasiID,
+      memberID: committedState.memberID,
+    );
+
+    // Segera tandai cart committed & reset transaksi (sebelum dialog & print),
+    // agar gagal print tidak pernah menyisakan cart lunas di layar.
+    if (mounted) {
+      _setState(() => _activePendingOrderID = null);
+    }
+    await _resetTransaksi();
+
+    if (!mounted) return;
+
+    String? sentEmail;
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) => PopScope(
+        canPop: false,
+        child: StatefulBuilder(
+          builder: (dialogCtx, setDialogState) => AlertDialog(
+            title: const Text('Transaksi Berhasil!'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.check_circle,
+                  color: Colors.green,
+                  size: 64,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  invoiceNumber,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: Colors.grey.shade700,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Kembalian: Rp ${CurrencyFormat.format(kembalian)}',
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                _buildLoyaltySuccessChips(
+                  loyaltySnapshot,
+                  memberSelected: committedState.memberID != null,
+                ),
+                if (sentEmail != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.green.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.green.shade200),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.mark_email_read_outlined,
+                          size: 16,
+                          color: Colors.green.shade700,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            'Email terkirim ke $sentEmail',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.green.shade800,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              // -- Kirim Email Invoice (pakai snapshot immutable) --
+              TextButton.icon(
+                onPressed: () async {
+                  final sentTo = await showSendInvoiceEmailDialog(
+                    context: dialogCtx,
+                    invoiceNumber: invoiceNumber,
+                    storeId: committedState.storeID,
+                    organisasiId: committedState.organisasiID,
+                    memberId: committedState.memberID ?? 0,
+                    memberNama: committedState.memberNama,
+                    initialEmail: sentEmail ?? committedState.memberEmail,
+                  );
+                  if (sentTo != null) {
+                    if (dialogCtx.mounted) {
+                      setDialogState(() => sentEmail = sentTo);
+                    }
+                    _showSuccessToast(
+                      'Invoice $invoiceNumber berhasil dikirim ke $sentTo',
+                    );
+                  }
+                },
+                icon: const Icon(Icons.email_outlined, size: 18),
+                label: const Text('Kirim Email'),
+              ),
+              // -- Share Invoice (pakai snapshot immutable) --
+              TextButton.icon(
+                onPressed: () => _shareInvoice(
+                  invoiceNumber: invoiceNumber,
+                  kembalian: kembalian,
+                  currentState: committedState,
+                  ongkir: ongkir,
+                  loyaltyInfo: loyaltySnapshot,
+                ),
+                icon: const Icon(Icons.share, size: 18),
+                label: const Text('Share ...'),
+              ),
+              // ── Tombol Print — adaptif FnB vs non-FnB (cart sudah ter-reset aman) ──
+              if (_isFnb)
+                TextButton.icon(
+                  onPressed: () async {
+                    Navigator.pop(dialogCtx);
+                    try {
+                      await _showPrintSheet(
+                        invoiceNumber: invoiceNumber,
+                        kembalian: kembalian,
+                        caraBayar: caraBayarNama,
+                        currentState: committedState,
+                        ongkir: ongkir,
+                        loyaltyInfo: loyaltySnapshot,
+                        voucherKode: activeVoucherSnapshot,
+                      );
+                    } catch (e) {
+                      await _showErrorAlert(
+                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk: $e',
+                        title: 'Gagal Cetak Struk',
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.print, size: 18),
+                  label: const Text('Print'),
+                )
+              else
+                TextButton.icon(
+                  onPressed: () async {
+                    try {
+                      await _handlePrint(
+                        invoiceNumber: invoiceNumber,
+                        kembalian: kembalian,
+                        caraBayar: caraBayarNama,
+                        currentState: committedState,
+                        ongkir: ongkir,
+                        printCustomer: true,
+                        printKitchen: false,
+                        loyaltyInfo: loyaltySnapshot,
+                        voucherKode: activeVoucherSnapshot,
+                      );
+                    } catch (e) {
+                      await _showErrorAlert(
+                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk: $e',
+                        title: 'Gagal Cetak Struk',
+                      );
+                    } finally {
+                      if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                    }
+                  },
+                  icon: const Icon(Icons.receipt_long, size: 18),
+                  label: const Text('Print'),
+                ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(dialogCtx),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1D273B),
+                ),
+                child: const Text(
+                  'Selesai',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// F1-2: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim checkout.
+  /// Memungkinkan kasir cek status transaksi by client_tx_uuid tanpa mengganti UUID.
+  Future<void> _showCheckoutVerificationDialog({
+    required String txUuid,
+    required PenjualanState state,
+    required double ongkir,
+    required String activeVoucherSnapshot,
+    required String initialMessage,
+  }) async {
+    if (!mounted) return;
+
+    Map<String, dynamic>? committedResult;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) {
+        bool isChecking = false;
+        bool confirmedNotFound = false;
+        String statusText = initialMessage;
+
+        return PopScope(
+          canPop: false,
+          child: StatefulBuilder(
+            builder: (dialogCtx, setDialogState) => AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.wifi_off_rounded, color: Colors.orange, size: 24),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Status Transaksi Belum Diketahui',
+                      style: TextStyle(fontSize: 17),
+                    ),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(statusText, style: const TextStyle(fontSize: 13.5)),
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.orange.shade200),
+                    ),
+                    child: Text(
+                      confirmedNotFound
+                          ? 'Server mengonfirmasi transaksi ini belum tersimpan. Aman untuk kembali ke keranjang dan mencoba Bayar ulang.'
+                          : 'Jangan langsung menagih ulang sebelum memeriksa status di server. ID Transaksi: ${txUuid.length >= 8 ? txUuid.substring(0, 8).toUpperCase() : txUuid}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.orange.shade900,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isChecking ? null : () => Navigator.pop(dialogCtx),
+                  child: Text(
+                    confirmedNotFound
+                        ? 'Kembali & Coba Bayar Ulang'
+                        : 'Tutup Sementara',
+                  ),
+                ),
+                ElevatedButton.icon(
+                  onPressed: isChecking
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            isChecking = true;
+                            statusText = 'Memeriksa status transaksi di server...';
+                          });
+                          final statusRes =
+                              await OrderService.checkCheckoutStatus(
+                            clientTxUuid: txUuid,
+                            organisasiId: state.organisasiID,
+                            storeId: state.storeID,
+                          );
+                          if (!dialogCtx.mounted) return;
+                          if (statusRes['success'] == true &&
+                              statusRes['found'] == true) {
+                            committedResult = statusRes;
+                            Navigator.pop(dialogCtx);
+                            return;
+                          }
+                          if (statusRes['success'] == true &&
+                              statusRes['found'] == false) {
+                            setDialogState(() {
+                              isChecking = false;
+                              confirmedNotFound = true;
+                              statusText =
+                                  'Transaksi belum tercatat di server.';
+                            });
+                            return;
+                          }
+                          setDialogState(() {
+                            isChecking = false;
+                            statusText = statusRes['message']?.toString() ??
+                                'Masih belum dapat terhubung ke server. Periksa koneksi lalu coba Cek Status lagi.';
+                          });
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1D273B),
+                  ),
+                  icon: isChecking
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.sync_rounded,
+                          size: 18,
+                          color: Colors.white,
+                        ),
+                  label: Text(
+                    isChecking ? 'Memeriksa...' : 'Cek Status',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (committedResult != null && mounted) {
+      await _handleCommittedCheckoutSuccess(
+        res: committedResult!,
+        state: state,
+        ongkir: ongkir,
+        activeVoucherSnapshot: activeVoucherSnapshot,
+      );
     }
   }
 
@@ -717,13 +955,6 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final organisasiID = currentState.organisasiID;
     final previousSalesTipeID = currentState.salesTipeID;
 
-    final newNumber = await PosDataService.getNextOrderNumber(
-      storeId: storeID,
-      deviceToken: _deviceToken,
-    );
-
-    ref.read(penjualanProvider.notifier).reset();
-
     final defaultChannel = _channels.firstWhere(
       (c) => c['is_default'].toString() == '1',
       orElse: () =>
@@ -732,20 +963,24 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final targetSalesTipeID =
         int.tryParse(defaultChannel['dim_salestipe_id'].toString()) ?? 0;
 
-    ref.read(penjualanProvider.notifier).setInitialData(
-          number: newNumber,
-          storeID: storeID,
-          storeName: storeName,
-          organisasiID: organisasiID,
-          salesTipeID: targetSalesTipeID,
-        );
-
-    _setState(() {
+    // F1-2: Bersihkan cart lokal & buat client_tx_uuid baru SEGERA sebelum
+    // network call getNextOrderNumber, sehingga transaksi yang sudah lunas
+    // tidak pernah tersisa atau bisa dibayar ulang walau jaringan terganggu.
+    ref.read(penjualanProvider.notifier).reset();
+    _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+    if (mounted) {
+      _setState(() {
+        _activeVoucher = '';
+        _ongkir = 0;
+        _activePendingOrderID = null;
+        _activePendingLabel = '';
+      });
+    } else {
       _activeVoucher = '';
       _ongkir = 0;
       _activePendingOrderID = null;
       _activePendingLabel = '';
-    });
+    }
     _clearKemasanState();
     ref.read(penjualanProvider.notifier).setReturSource('');
     _memberController.clear();
@@ -758,6 +993,25 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     }
     _itemNotesControllers.clear();
     _expandedNotes.clear();
+
+    String newNumber = '';
+    try {
+      newNumber = await PosDataService.getNextOrderNumber(
+        storeId: storeID,
+        deviceToken: _deviceToken,
+      );
+    } catch (_) {
+      newNumber = '';
+    }
+
+    if (!mounted) return;
+    ref.read(penjualanProvider.notifier).setInitialData(
+          number: newNumber,
+          storeID: storeID,
+          storeName: storeName,
+          organisasiID: organisasiID,
+          salesTipeID: targetSalesTipeID,
+        );
     if (_imageCategories.isEmpty || previousSalesTipeID != targetSalesTipeID) {
       _loadImageProducts();
     }

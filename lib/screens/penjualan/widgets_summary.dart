@@ -544,12 +544,12 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
   }
 
   // ============================================================
-  // Label tombol — ganti jadi spinner kecil selama _isCartSyncing
-  // (mis. lagi recalculate channel / insert produk / apply voucher)
-  // supaya kasir tahu ini "lagi proses", bukan tombol yang error.
+  // Label tombol — ganti jadi spinner kecil selama _isCheckoutBusy
+  // (_isPaying || _isCartSyncing) supaya kasir tahu sedang proses
+  // dan mencegah double-submit Bayar/Pending (F1-2).
   // ============================================================
   Widget _actionButtonChild(String label, double fontSize) {
-    if (_isCartSyncing) {
+    if (_isCheckoutBusy) {
       return const SizedBox(
         height: 16,
         width: 16,
@@ -566,15 +566,14 @@ extension PenjualanSummaryWidgetsX on _PenjualanScreenState {
   // ACTION BUTTONS — PENDING + BAYAR (pinned fixed footer)
   // Compact mode: 2 tombol sejajar horizontal agar hemat tinggi.
   //
-  // Kedua tombol ikut ter-disable selama _isCartSyncing (ada
-  // operasi cart yang masih berjalan — insert produk, update qty,
-  // ganti channel, voucher, dsb) supaya tidak simpan pending/bayar
-  // dengan harga yang belum sempat ter-update di server.
+  // Kedua tombol ikut ter-disable bersamaan selama _isCheckoutBusy
+  // (_isPaying || _isCartSyncing) — mencegah race condition dan
+  // double-submit antara tombol Bayar dan Pending (F1-2).
   // ============================================================
   Widget _buildActionButtons(PenjualanState state) {
     final compact = _isCompactHeader;
     final vPad = compact ? 6.0 : 8.0;
-    final canTap = state.items.isNotEmpty && !_isCartSyncing;
+    final canTap = state.items.isNotEmpty && !_isCheckoutBusy;
 
     return Container(
       color: Colors.white,

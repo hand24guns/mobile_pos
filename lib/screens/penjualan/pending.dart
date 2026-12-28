@@ -5,6 +5,7 @@ part of 'penjualan_screen.dart';
 
 extension PenjualanPendingX on _PenjualanScreenState {
   Future<void> _showPendingDialog() async {
+    if (_isCheckoutBusy) return;
     final state = ref.read(penjualanProvider);
 
     if (state.items.isEmpty) {
@@ -46,6 +47,7 @@ extension PenjualanPendingX on _PenjualanScreenState {
     );
 
     if (confirm != true) return;
+    if (_isCheckoutBusy) return;
 
     await _doSimpanPending(
       state: state,
@@ -59,35 +61,41 @@ extension PenjualanPendingX on _PenjualanScreenState {
     required String? label,
     required int? pendingOrderID,
   }) async {
-    final session = await SessionService.getSession();
-    final res = await PendingOrderService.savePending(
-      number: state.number,
-      storeId: state.storeID,
-      organisasiId: state.organisasiID,
-      memberId: state.memberID ?? 0,
-      userId: session['user_id'],
-      label: label ?? '',
-      deviceToken: _deviceToken,
-      salesTipeId: state.salesTipeID,
-      keterangan: _keteranganController.text.trim(),
-      pendingOrderId: pendingOrderID,
-    );
+    if (_isCheckoutBusy) return;
+    if (mounted) _setState(() => _isPaying = true);
+    try {
+      final session = await SessionService.getSession();
+      final res = await PendingOrderService.savePending(
+        number: state.number,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        memberId: state.memberID ?? 0,
+        userId: session['user_id'],
+        label: label ?? '',
+        deviceToken: _deviceToken,
+        salesTipeId: state.salesTipeID,
+        keterangan: _keteranganController.text.trim(),
+        pendingOrderId: pendingOrderID,
+      );
 
-    if (res['success'] == true) {
-      _showInfoToast(
-        pendingOrderID != null
-            ? 'Pending order diperbarui'
-            : 'Order disimpan sebagai pending',
-        backgroundColor: Colors.orange.shade800,
-        icon: Icons.pause_circle_outline_rounded,
-      );
-      _setState(() => _activePendingOrderID = null);
-      await _resetTransaksi();
-    } else {
-      await _showErrorAlert(
-        res['message']?.toString() ?? 'Gagal simpan pending',
-        title: 'Gagal Simpan Pending',
-      );
+      if (res['success'] == true) {
+        _showInfoToast(
+          pendingOrderID != null
+              ? 'Pending order diperbarui'
+              : 'Order disimpan sebagai pending',
+          backgroundColor: Colors.orange.shade800,
+          icon: Icons.pause_circle_outline_rounded,
+        );
+        _setState(() => _activePendingOrderID = null);
+        await _resetTransaksi();
+      } else {
+        await _showErrorAlert(
+          res['message']?.toString() ?? 'Gagal simpan pending',
+          title: 'Gagal Simpan Pending',
+        );
+      }
+    } finally {
+      if (mounted) _setState(() => _isPaying = false);
     }
   }
 

@@ -30,6 +30,7 @@ import '../../widgets/send_invoice_email_dialog.dart';
 import '../../widgets/pos_alert_dialog.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:uuid/uuid.dart';
 import '../../services/api_service.dart';
 import '../../local/device_config_service.dart';
 import '../../local/master_sync_service.dart';
@@ -115,11 +116,16 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
 
   // ── Guard: cegah simpan Pending / Bayar saat ada operasi yang
   // sedang mengubah harga/temp_invoice (insert produk, update qty,
-  // hapus item, voucher, ganti channel). Mencegah race condition
-  // simpan pending dengan harga yang belum sempat ter-update di server
-  // (mis. ganti channel lalu langsung pencet Pending sebelum
-  // recalculateChannel selesai → harga lama yang ke-save).
+  // hapus item, voucher, ganti channel) ATAU saat pembayaran/pending
+  // sedang berlangsung (_isPaying). Mencegah double-submit & race
+  // condition antara tombol Bayar dan Pending (F1-2).
   bool _isCartSyncing = false;
+  bool _isPaying = false;
+  bool get _isCheckoutBusy => _isPaying || _isCartSyncing;
+
+  // F1-2: Idempotency key per transaksi online — hanya di-reset di _resetTransaksi().
+  static const Uuid _txUuidGenerator = Uuid();
+  String _clientTxUuid = const Uuid().v4();
 
   // ── Shift polling ─────────────────────────────────────────────
   Timer? _shiftPollingTimer;
@@ -257,7 +263,7 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // otomatis via finally, walau request-nya gagal.
   // ============================================================
   Future<void> _runCartMutation(Future<void> Function() action) async {
-    if (_isCartSyncing) return; // sudah ada operasi lain berjalan, abaikan
+    if (_isCartSyncing || _isPaying) return; // sudah ada operasi lain/pembayaran berjalan
     if (mounted) _setState(() => _isCartSyncing = true);
     try {
       await action();
