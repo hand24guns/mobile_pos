@@ -175,18 +175,25 @@ class ShiftService {
   }
 
   // ============================================================
-  // TUTUP SHIFT
+  // TUTUP SHIFT (dengan hasil rinci total server-side untuk F2-8)
   // RPC: POST /penjualan.php (action: tutupShift)
   // ============================================================
-  static Future<bool> tutupShift({
+  static Future<
+      ({
+        bool success,
+        double? totalSales,
+        int? jumlahInvoice,
+        String? message,
+      })> tutupShiftDetailed({
     String? token,
     required int shiftID,
     required int storeID,
     required int organisasiID,
     required double totalSales,
     required int jumlahInvoice,
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio(token: token);
+    final dio = dioOverride ?? ApiService.getDio(token: token);
     dynamic responseData;
 
     try {
@@ -202,20 +209,77 @@ class ShiftService {
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      final body = _parseData(e.response?.data);
+      return (
+        success: false,
+        totalSales: null,
+        jumlahInvoice: null,
+        message: body['message']?.toString() ?? 'Gagal terhubung ke server',
+      );
     } catch (_) {
-      return false;
+      return (
+        success: false,
+        totalSales: null,
+        jumlahInvoice: null,
+        message: 'Gagal menutup shift',
+      );
     }
 
     final data = _parseData(responseData);
-    return data['success'] == true || data['status'] == 'success';
+    final ok = data['success'] == true || data['status'] == 'success';
+    final serverSales = (data['total_sales'] as num?)?.toDouble();
+    final serverInv = int.tryParse(data['jumlah_invoice']?.toString() ?? '');
+    return (
+      success: ok,
+      totalSales: serverSales,
+      jumlahInvoice: serverInv,
+      message: data['message']?.toString(),
+    );
+  }
+
+  static Future<bool> tutupShift({
+    String? token,
+    required int shiftID,
+    required int storeID,
+    required int organisasiID,
+    required double totalSales,
+    required int jumlahInvoice,
+    Dio? dioOverride,
+  }) async {
+    final res = await tutupShiftDetailed(
+      token: token,
+      shiftID: shiftID,
+      storeID: storeID,
+      organisasiID: organisasiID,
+      totalSales: totalSales,
+      jumlahInvoice: jumlahInvoice,
+      dioOverride: dioOverride,
+    );
+    return res.success;
+  }
+
+  // ============================================================
+  // F2-8: Helper membedakan error jaringan/server vs "tidak ada shift"
+  // ============================================================
+  static bool isShiftUserCheckFailed(Map<String, dynamic> res) {
+    if (res.isEmpty) return true;
+    if (res['network_error'] == true) return true;
+    if (res['success'] == false) return true;
+    return false;
   }
 
   // ============================================================
   // CEK SHIFT USER — Cek apakah user memiliki shift aktif di store manapun
   // RPC: POST /penjualan.php (action: cekShiftUser)
+  // F2-8: Bedakan error jaringan/API (network_error: true, success: false)
+  //       dari kondisi "tidak ada shift" (success: true, has_shift: false).
   // ============================================================
-  static Future<Map<String, dynamic>> cekShiftUser({int? userId}) async {
-    final dio = ApiService.getDio();
+  static Future<Map<String, dynamic>> cekShiftUser({
+    int? userId,
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -228,17 +292,29 @@ class ShiftService {
       );
       responseData = res.data;
     } catch (_) {
-      return {'has_shift': false};
+      return {
+        'success': false,
+        'network_error': true,
+        'has_shift': false,
+        'message': 'Gagal terhubung ke server saat memeriksa status shift aktif.',
+      };
     }
 
-    Map<String, dynamic> data = {};
-    if (responseData is Map<String, dynamic>) {
-      data = responseData;
-    } else if (responseData is String && responseData.trim().isNotEmpty) {
-      try {
-        final decoded = jsonDecode(responseData);
-        if (decoded is Map<String, dynamic>) data = decoded;
-      } catch (_) {}
+    final data = _parseData(responseData);
+    if (data.isEmpty ||
+        data['success'] == false ||
+        (data['success'] != true &&
+            data['success'] != 1 &&
+            data['success'] != 'true' &&
+            !data.containsKey('has_shift'))) {
+      return {
+        'success': false,
+        'network_error': true,
+        'has_shift': false,
+        'message': data['message']?.toString().isNotEmpty == true
+            ? data['message'].toString()
+            : 'Respons status shift dari server tidak valid.',
+      };
     }
 
     final payload = (data['data'] is Map<String, dynamic>)
@@ -251,6 +327,8 @@ class ShiftService {
 
     final rawZonaId = int.tryParse(payload['dim_zona_id']?.toString() ?? '');
     return {
+      'success': true,
+      'network_error': false,
       'has_shift': hasShift,
       'shift_id': int.tryParse(payload['shift_id']?.toString() ?? '') ?? 0,
       'store_id': int.tryParse(payload['store_id']?.toString() ?? '') ?? 0,

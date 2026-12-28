@@ -365,9 +365,23 @@ extension PenjualanShiftX on _PenjualanScreenState {
   }
 
   // ============================================================
-  // TUTUP SHIFT
+  // TUTUP SHIFT — F2-8: Cegah tutup shift saat checkout/sync berlangsung
+  //               atau saat ada checkout belum terverifikasi, dan gunakan
+  //               total otoritatif yang dihitung server saat tutup shift.
   // ============================================================
   Future<void> _tutupShift() async {
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
+    if (_isCheckoutBusy || _isPaying || _isCartSyncing) {
+      await _showWarningAlert(
+        'Tidak dapat menutup shift saat transaksi pembayaran atau sinkronisasi keranjang sedang berlangsung. Selesaikan proses terlebih dahulu.',
+        title: 'Transaksi Sedang Berlangsung',
+      );
+      return;
+    }
+
     final state = ref.read(penjualanProvider);
 
     final rekap = await ShiftService.getRekapShift(
@@ -421,20 +435,46 @@ extension PenjualanShiftX on _PenjualanScreenState {
       ),
     );
 
-    if (confirm != true) return;
+    if (confirm != true || !mounted) return;
 
-    final berhasil = await ShiftService.tutupShift(
-      token: _token,
-      shiftID: _shiftID,
-      storeID: state.storeID,
-      organisasiID: state.organisasiID,
-      totalSales: totalSales,
-      jumlahInvoice: jumlahInv,
-    );
+    // Re-check sesaat sebelum kirim tutupShift agar tidak balapan dengan checkout
+    if (_isCartLockedByUnverifiedCheckout) {
+      _showUnverifiedLockReminder();
+      return;
+    }
+    if (_isCheckoutBusy || _isPaying || _isCartSyncing) {
+      await _showWarningAlert(
+        'Proses pembayaran baru saja dimulai. Tunggu transaksi selesai sebelum menutup shift.',
+        title: 'Transaksi Sedang Berlangsung',
+      );
+      return;
+    }
+
+    _setState(() => _isPaying = true);
+    late final ({
+      bool success,
+      double? totalSales,
+      int? jumlahInvoice,
+      String? message,
+    }) closeRes;
+    try {
+      closeRes = await ShiftService.tutupShiftDetailed(
+        token: _token,
+        shiftID: _shiftID,
+        storeID: state.storeID,
+        organisasiID: state.organisasiID,
+        totalSales: totalSales,
+        jumlahInvoice: jumlahInv,
+      );
+    } finally {
+      if (mounted) _setState(() => _isPaying = false);
+    }
 
     if (!mounted) return;
 
-    if (berhasil) {
+    if (closeRes.success) {
+      final finalSales = closeRes.totalSales ?? totalSales;
+      final finalInvCount = closeRes.jumlahInvoice ?? jumlahInv;
       ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
       await showDialog(
         context: context,
@@ -447,11 +487,11 @@ extension PenjualanShiftX on _PenjualanScreenState {
               const Icon(Icons.check_circle, color: Colors.green, size: 56),
               const SizedBox(height: 16),
               Text(
-                'Total Sales: Rp ${CurrencyFormat.format(totalSales)}',
+                'Total Sales: Rp ${CurrencyFormat.format(finalSales)}',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               Text(
-                '$jumlahInv transaksi',
+                '$finalInvCount transaksi',
                 style: const TextStyle(color: Colors.grey),
               ),
             ],
@@ -475,7 +515,9 @@ extension PenjualanShiftX on _PenjualanScreenState {
       );
     } else {
       await _showErrorAlert(
-        'Gagal menutup shift. Silakan coba lagi.',
+        closeRes.message?.isNotEmpty == true
+            ? closeRes.message!
+            : 'Gagal menutup shift. Silakan coba lagi.',
         title: 'Gagal Tutup Shift',
       );
     }

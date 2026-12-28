@@ -187,7 +187,8 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       // 2. Cek shift aktif user — override activeStoreID & organisasiID
       //    untuk keperluan FILTER INVOICE saja.
       final shiftData = await ShiftService.cekShiftUser(userId: _userID);
-      if (shiftData['has_shift'] == true) {
+      if (!ShiftService.isShiftUserCheckFailed(shiftData) &&
+          shiftData['has_shift'] == true) {
         _activeStoreID = shiftData['store_id'] ?? _activeStoreID;
         _organisasiID = shiftData['organisasi_id'] ?? _organisasiID;
         _isFnB = shiftData['is_fnb'] == true;

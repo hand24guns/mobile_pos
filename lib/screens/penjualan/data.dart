@@ -59,10 +59,23 @@ extension PenjualanDataX on _PenjualanScreenState {
       _userID = session['user_id'];
       _deviceToken = await SessionService.getDeviceToken();
 
-      // Cek apakah user sudah punya shift aktif
-      final shiftUserData = await _withRetry(
-        () => ShiftService.cekShiftUser(userId: _userID),
-      );
+      // Cek apakah user sudah punya shift aktif (F2-8: retry & bedakan error jaringan vs "tidak ada shift")
+      Map<String, dynamic> shiftUserData = const {'success': false, 'network_error': true};
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        shiftUserData = await ShiftService.cekShiftUser(userId: _userID);
+        if (!ShiftService.isShiftUserCheckFailed(shiftUserData)) {
+          break;
+        }
+        if (attempt < 3) {
+          await Future.delayed(Duration(seconds: attempt));
+        }
+      }
+      if (ShiftService.isShiftUserCheckFailed(shiftUserData)) {
+        throw Exception(
+          shiftUserData['message']?.toString() ??
+              'Gagal memeriksa status shift dari server',
+        );
+      }
 
       int storeID = 0;
       int organisasiID = 0;
