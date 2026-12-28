@@ -102,7 +102,33 @@ class DeviceRegistrationResult {
 class DeviceConfigService {
   DeviceConfigService._();
 
+  static final Map<String, Future<DeviceRegistrationResult>>
+      _inFlightRegistrations = {};
+  static final Map<String, Future<DeviceRegistrationResult>>
+      _inFlightStatusChecks = {};
+
+  /// F2-9: Validasi format & kalender date_ymd (YYMMDD).
+  static bool isValidDateYmd(String value) {
+    final trimmed = value.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(trimmed)) return false;
+    final yy = int.parse(trimmed.substring(0, 2));
+    final mm = int.parse(trimmed.substring(2, 4));
+    final dd = int.parse(trimmed.substring(4, 6));
+    if (yy < 20 || yy > 99) return false;
+    if (mm < 1 || mm > 12) return false;
+    final year = 2000 + yy;
+    final dt = DateTime.utc(year, mm, dd);
+    return dt.year == year && dt.month == mm && dt.day == dd;
+  }
+
+  /// F2-9: Validasi kode perangkat tunggal A–Z.
+  static bool isValidDeviceCode(String value) {
+    return RegExp(r'^[A-Z]$').hasMatch(value.trim().toUpperCase());
+  }
+
   /// Daftarkan atau auto-reclaim kode device (`A`–`Z`) untuk [storeId].
+  /// F2-9: Dilindungi in-flight guard konkuren agar pemanggilan paralel
+  /// untuk (baseUrl, storeId, deviceToken) yang sama tidak balapan.
   static Future<DeviceRegistrationResult> registerDevice({
     required int storeId,
     required int organisasiId,
@@ -113,6 +139,8 @@ class DeviceConfigService {
   }) async {
     if (storeId <= 0) {
       return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
         message: 'store_id tidak valid',
       );
     }
@@ -123,9 +151,44 @@ class DeviceConfigService {
         .trim();
     if (deviceToken.isEmpty) {
       return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
         message: 'device_token kosong',
       );
     }
+
+    final flightKey = '$scopedUrl|$storeId|$deviceToken';
+    final existing = _inFlightRegistrations[flightKey];
+    if (existing != null) {
+      return existing;
+    }
+
+    final future = _runRegisterDevice(
+      storeId: storeId,
+      organisasiId: organisasiId,
+      scopedUrl: scopedUrl,
+      deviceToken: deviceToken,
+      dioOverride: dioOverride,
+      identityOverride: identityOverride,
+    );
+    _inFlightRegistrations[flightKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightRegistrations[flightKey], future)) {
+        _inFlightRegistrations.remove(flightKey);
+      }
+    }
+  }
+
+  static Future<DeviceRegistrationResult> _runRegisterDevice({
+    required int storeId,
+    required int organisasiId,
+    required String scopedUrl,
+    required String deviceToken,
+    Dio? dioOverride,
+    DeviceIdentity? identityOverride,
+  }) async {
 
     final identity =
         identityOverride ?? await DeviceIdentityService.getIdentity();
@@ -174,6 +237,20 @@ class DeviceConfigService {
           unsupportedByServer: true,
           offlineFirstEnabled: false,
           message: 'Server versi lama (action registerDevice belum tersedia)',
+        );
+      }
+
+      // F2-9: Error otorisasi/konflik (403/409, mis. RECLAIM_APPROVAL_REQUIRED / STORE_ACCESS_DENIED)
+      // tidak boleh fallback diam-diam ke cache lokal.
+      if (status == 403 || status == 409) {
+        final errCode = (errMap?['error_code'] ?? '').toString().trim();
+        final msg = (errMap?['message'] ?? e.message ?? 'Registrasi device ditolak')
+            .toString();
+        return DeviceRegistrationResult(
+          registered: false,
+          offlineFirstEnabled: false,
+          errorCode: errCode.isEmpty ? null : errCode,
+          message: msg,
         );
       }
 
@@ -248,7 +325,21 @@ class DeviceConfigService {
     String? baseUrlOverride,
   }) async {
     if (storeId <= 0) {
-      return const DeviceRegistrationResult(message: 'store_id tidak valid');
+      return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        message: 'store_id tidak valid',
+      );
+    }
+    if (dateYmd != null &&
+        dateYmd.trim().isNotEmpty &&
+        !isValidDateYmd(dateYmd)) {
+      return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        errorCode: 'INVALID_DATE_YMD',
+        message: 'Format date_ymd tidak valid (wajib YYMMDD).',
+      );
     }
 
     final scopedUrl = (baseUrlOverride ?? ApiService.baseUrl).trim();
@@ -256,8 +347,43 @@ class DeviceConfigService {
             await _safeGetDeviceToken())
         .trim();
     if (deviceToken.isEmpty) {
-      return const DeviceRegistrationResult(message: 'device_token kosong');
+      return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        message: 'device_token kosong',
+      );
     }
+
+    final flightKey = '$scopedUrl|$storeId|$deviceToken|${dateYmd?.trim() ?? ''}';
+    final existingFlight = _inFlightStatusChecks[flightKey];
+    if (existingFlight != null) {
+      return existingFlight;
+    }
+
+    final future = _runRefreshDeviceSeriesStatus(
+      storeId: storeId,
+      dateYmd: dateYmd,
+      scopedUrl: scopedUrl,
+      deviceToken: deviceToken,
+      dioOverride: dioOverride,
+    );
+    _inFlightStatusChecks[flightKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightStatusChecks[flightKey], future)) {
+        _inFlightStatusChecks.remove(flightKey);
+      }
+    }
+  }
+
+  static Future<DeviceRegistrationResult> _runRefreshDeviceSeriesStatus({
+    required int storeId,
+    required String? dateYmd,
+    required String scopedUrl,
+    required String deviceToken,
+    Dio? dioOverride,
+  }) async {
 
     Map<String, dynamic> data;
     try {
@@ -365,17 +491,37 @@ class DeviceConfigService {
     required String deviceToken,
     required String? androidId,
   }) async {
+    // F2-9: Validasi ketat deviceCode (tunggal A-Z), storeId cocok, dan dateYmd valid
     final deviceCode =
         (data['device_code'] ?? '').toString().trim().toUpperCase();
     if (deviceCode.isEmpty) {
       return const DeviceRegistrationResult(
+        registered: false,
         unsupportedByServer: true,
         offlineFirstEnabled: false,
         message: 'Respons registerDevice tidak memuat device_code',
       );
     }
+    if (!isValidDeviceCode(deviceCode)) {
+      return DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        errorCode: 'INVALID_DEVICE_CODE',
+        message: 'Kode perangkat dari server tidak valid ($deviceCode).',
+      );
+    }
 
-    final storeId = _parseInt(data['store_id'], fallbackStoreId);
+    final respStoreId = _parseInt(data['store_id'], fallbackStoreId);
+    if (respStoreId <= 0 || respStoreId != fallbackStoreId) {
+      return DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        errorCode: 'STORE_ID_MISMATCH',
+        message:
+            'Store ID respons ($respStoreId) tidak cocok dengan store diminta ($fallbackStoreId).',
+      );
+    }
+    final storeId = respStoreId;
     final orgId = _parseInt(data['organisasi_id'], fallbackOrgId);
     final deviceId = _parseInt(data['device_id'], 0);
     final storeKode = (data['store_kode'] ?? '').toString().trim().isNotEmpty
@@ -391,6 +537,17 @@ class DeviceConfigService {
       0,
     );
 
+    // Validasi date_ymd bila dikirim server (tolak nilai non-kosong yang rusak)
+    final rawDateYmd = (data['date_ymd'] ?? '').toString().trim();
+    if (rawDateYmd.isNotEmpty && !isValidDateYmd(rawDateYmd)) {
+      return DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        errorCode: 'INVALID_DATE_YMD',
+        message: 'Format date_ymd dari server tidak valid ($rawDateYmd).',
+      );
+    }
+
     // Sinkronkan jam perangkat dengan waktu server
     final serverTimeMs = _parseNullableInt(data['server_time_ms']);
     final serverTimeIso = data['server_time']?.toString();
@@ -400,10 +557,17 @@ class DeviceConfigService {
     );
 
     final effectiveNow = ClockService.instance.effectiveNow();
-    final rawDateYmd = (data['date_ymd'] ?? '').toString().trim();
-    final dateYmd = RegExp(r'^\d{6}$').hasMatch(rawDateYmd)
+    final dateYmd = rawDateYmd.isNotEmpty
         ? rawDateYmd
         : ClockService.formatWibDateYmd(effectiveNow);
+    if (!isValidDateYmd(dateYmd)) {
+      return const DeviceRegistrationResult(
+        registered: false,
+        offlineFirstEnabled: false,
+        errorCode: 'INVALID_DATE_YMD',
+        message: 'Tanggal efektif perangkat tidak valid.',
+      );
+    }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     int mergedSeries = serverLastSeries;
@@ -411,62 +575,87 @@ class DeviceConfigService {
     String? preservedSnapshotHash;
 
     final db = await LocalDatabase.instance.ensureInitialized();
-    final dbReady = db != null;
+    if (db == null) {
+      // F2-9: Tanpa persist SQLite yang berhasil, wajib registered=false & offlineFirstEnabled=false
+      return const DeviceRegistrationResult(
+        config: null,
+        registered: false,
+        fromCache: false,
+        unsupportedByServer: false,
+        offlineFirstEnabled: false,
+        errorCode: 'LOCAL_PERSIST_FAILED',
+        message:
+            'Database lokal SQLite tidak tersedia untuk menyimpan konfigurasi perangkat.',
+      );
+    }
 
-    if (db != null) {
-      try {
-        await db.transaction((txn) async {
-          // Pertahankan metadata snapshot yang sudah ada (SQLite 3.8 compatible)
-          final existingRows = await txn.query(
-            'local_device_config',
-            columns: ['last_snapshot_at', 'snapshot_hash', 'android_id'],
-            where: 'base_url = ? AND store_id = ?',
-            whereArgs: [scopedUrl, storeId],
-            limit: 1,
-          );
-          String? persistedAndroidId = androidId;
-          if (existingRows.isNotEmpty) {
-            preservedSnapshotAt =
-                (existingRows.first['last_snapshot_at'] as num?)?.toInt();
-            preservedSnapshotHash =
-                existingRows.first['snapshot_hash']?.toString();
-            persistedAndroidId ??= existingRows.first['android_id']?.toString();
-          }
+    bool persisted = false;
+    try {
+      await db.transaction((txn) async {
+        // Pertahankan metadata snapshot yang sudah ada (SQLite 3.8 compatible)
+        final existingRows = await txn.query(
+          'local_device_config',
+          columns: ['last_snapshot_at', 'snapshot_hash', 'android_id'],
+          where: 'base_url = ? AND store_id = ?',
+          whereArgs: [scopedUrl, storeId],
+          limit: 1,
+        );
+        String? persistedAndroidId = androidId;
+        if (existingRows.isNotEmpty) {
+          preservedSnapshotAt =
+              (existingRows.first['last_snapshot_at'] as num?)?.toInt();
+          preservedSnapshotHash =
+              existingRows.first['snapshot_hash']?.toString();
+          persistedAndroidId ??= existingRows.first['android_id']?.toString();
+        }
 
-          await txn.insert(
-            'local_device_config',
-            {
-              'base_url': scopedUrl,
-              'store_id': storeId,
-              'organisasi_id': orgId,
-              'device_id': deviceId,
-              'device_token': deviceToken,
-              'android_id': persistedAndroidId,
-              'device_code': deviceCode,
-              'device_name': deviceName,
-              'store_kode': storeKode,
-              'offline_first_enabled': serverOfflineFlag ? 1 : 0,
-              'is_active': isActive ? 1 : 0,
-              'reclaimed': reclaimed ? 1 : 0,
-              'last_registered_at': nowMs,
-              'last_snapshot_at': preservedSnapshotAt,
-              'snapshot_hash': preservedSnapshotHash,
-            },
-            conflictAlgorithm: ConflictAlgorithm.replace,
-          );
+        await txn.insert(
+          'local_device_config',
+          {
+            'base_url': scopedUrl,
+            'store_id': storeId,
+            'organisasi_id': orgId,
+            'device_id': deviceId,
+            'device_token': deviceToken,
+            'android_id': persistedAndroidId,
+            'device_code': deviceCode,
+            'device_name': deviceName,
+            'store_kode': storeKode,
+            'offline_first_enabled': serverOfflineFlag ? 1 : 0,
+            'is_active': isActive ? 1 : 0,
+            'reclaimed': reclaimed ? 1 : 0,
+            'last_registered_at': nowMs,
+            'last_snapshot_at': preservedSnapshotAt,
+            'snapshot_hash': preservedSnapshotHash,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
 
-          mergedSeries = await LocalInvoiceNumberGenerator.syncCounterAtLeast(
-            db: txn,
-            storeId: storeId,
-            dateYmd: dateYmd,
-            deviceCode: deviceCode,
-            serverLastSeries: serverLastSeries,
-            baseUrl: scopedUrl,
-          );
-        });
-      } catch (e) {
-        debugPrint('[DeviceConfigService] Gagal simpan local_device_config: $e');
-      }
+        mergedSeries = await LocalInvoiceNumberGenerator.syncCounterAtLeast(
+          db: txn,
+          storeId: storeId,
+          dateYmd: dateYmd,
+          deviceCode: deviceCode,
+          serverLastSeries: serverLastSeries,
+          baseUrl: scopedUrl,
+        );
+      });
+      persisted = true;
+    } catch (e) {
+      debugPrint('[DeviceConfigService] Gagal simpan local_device_config: $e');
+      persisted = false;
+    }
+
+    if (!persisted) {
+      return const DeviceRegistrationResult(
+        config: null,
+        registered: false,
+        fromCache: false,
+        unsupportedByServer: false,
+        offlineFirstEnabled: false,
+        errorCode: 'LOCAL_PERSIST_FAILED',
+        message: 'Gagal menyimpan konfigurasi perangkat ke SQLite lokal.',
+      );
     }
 
     final config = LocalDeviceConfig(
@@ -492,7 +681,7 @@ class DeviceConfigService {
       registered: true,
       fromCache: false,
       unsupportedByServer: false,
-      offlineFirstEnabled: serverOfflineFlag && isActive && dbReady,
+      offlineFirstEnabled: serverOfflineFlag && isActive,
       lastSeriesToday: mergedSeries,
       dateYmd: dateYmd,
     );
