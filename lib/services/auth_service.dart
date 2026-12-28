@@ -127,18 +127,22 @@ class AuthService {
   }
 
   // ============================================================
-  // CHANGE PASSWORD — ubah password kasir / user yang sedang login via RPC
+  // CHANGE PASSWORD — ubah password kasir / user yang sedang login via RPC (F1-5)
+  // Wajib kirim current_password untuk verifikasi password_verify di server.
   // ============================================================
   static Future<Map<String, dynamic>> changePassword({
+    required String currentPassword,
     required String password,
     required String passwordConfirmation,
+    Dio? dioOverride,
   }) async {
     try {
-      final dio = ApiService.getDio();
+      final dio = dioOverride ?? ApiService.getDio();
       final response = await dio.post(
         '/penjualan.php',
         data: FormData.fromMap({
           'action': 'changePassword',
+          'current_password': currentPassword,
           'password': password,
           'password_confirmation': passwordConfirmation,
         }),

@@ -197,7 +197,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void _openChangePasswordDialog() {
     showDialog(
       context: context,
-      builder: (_) => _ChangePasswordDialog(
+      barrierDismissible: false,
+      builder: (_) => ChangePasswordDialog(
         nama: _nama.isNotEmpty ? _nama : _username,
       ),
     );
@@ -1729,42 +1730,60 @@ class _BottomNavItem extends StatelessWidget {
 }
 
 // ============================================================
-// WIDGET: _ChangePasswordDialog
+// WIDGET: ChangePasswordDialog (F1-5)
 // ============================================================
-// Popup ubah password: nama (info saja), password baru (dengan
-// toggle mata/masking), dan ulangi password. Tombol "Simpan" baru
-// aktif kalau password & ulangi password terisi, sama persis, dan
-// memenuhi panjang minimal.
-class _ChangePasswordDialog extends StatefulWidget {
+// Popup ubah password: nama (info saja), password lama (wajib),
+// password baru (minimal 8 karakter), dan ulangi password.
+// Tidak menambahkan PIN kunci aplikasi (menunggu keputusan Hendra).
+class ChangePasswordDialog extends StatefulWidget {
   final String nama;
+  final Future<Map<String, dynamic>> Function({
+    required String currentPassword,
+    required String password,
+    required String passwordConfirmation,
+  })? onSubmitOverride;
 
-  const _ChangePasswordDialog({required this.nama});
+  const ChangePasswordDialog({
+    super.key,
+    required this.nama,
+    this.onSubmitOverride,
+  });
 
   @override
-  State<_ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+  State<ChangePasswordDialog> createState() => _ChangePasswordDialogState();
 }
 
-class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
+class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
+  static const int _minPasswordLength = 8;
+
+  final _currentPasswordCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
   final _rePasswordCtrl = TextEditingController();
 
+  bool _obscureCurrentPassword = true;
   bool _obscurePassword = true;
   bool _obscureRePassword = true;
   bool _isSaving = false;
   String? _errorText;
+
+  bool get _isPasswordLongEnough =>
+      _passwordCtrl.text.isEmpty ||
+      _passwordCtrl.text.length >= _minPasswordLength;
 
   bool get _passwordsMatch =>
       _rePasswordCtrl.text.isEmpty ||
       _passwordCtrl.text == _rePasswordCtrl.text;
 
   bool get _isValid {
+    final cur = _currentPasswordCtrl.text;
     final p = _passwordCtrl.text;
     final rp = _rePasswordCtrl.text;
-    return p.isNotEmpty && p == rp;
+    return cur.isNotEmpty && p.length >= _minPasswordLength && p == rp;
   }
 
   @override
   void dispose() {
+    _currentPasswordCtrl.dispose();
     _passwordCtrl.dispose();
     _rePasswordCtrl.dispose();
     super.dispose();
@@ -1778,7 +1797,20 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
     });
 
     try {
-      final result = await AuthService.changePassword(
+      final submitFn = widget.onSubmitOverride ??
+          ({
+            required String currentPassword,
+            required String password,
+            required String passwordConfirmation,
+          }) =>
+              AuthService.changePassword(
+                currentPassword: currentPassword,
+                password: password,
+                passwordConfirmation: passwordConfirmation,
+              );
+
+      final result = await submitFn(
+        currentPassword: _currentPasswordCtrl.text,
         password: _passwordCtrl.text,
         passwordConfirmation: _rePasswordCtrl.text,
       );
@@ -1847,13 +1879,39 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
             ),
             const SizedBox(height: 14),
 
-            // Password baru
+            // Password lama (wajib — F1-5)
+            TextField(
+              controller: _currentPasswordCtrl,
+              obscureText: _obscureCurrentPassword,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Password Lama',
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureCurrentPassword
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                  ),
+                  onPressed: () => setState(
+                    () => _obscureCurrentPassword = !_obscureCurrentPassword,
+                  ),
+                ),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: 12),
+
+            // Password baru (min 8 karakter — F1-5)
             TextField(
               controller: _passwordCtrl,
               obscureText: _obscurePassword,
-              autofocus: true,
               decoration: InputDecoration(
                 labelText: 'Password Baru',
+                helperText: 'Minimal $_minPasswordLength karakter',
+                errorText: _isPasswordLongEnough
+                    ? null
+                    : 'Password baru minimal $_minPasswordLength karakter',
                 border: const OutlineInputBorder(),
                 suffixIcon: IconButton(
                   icon: Icon(
