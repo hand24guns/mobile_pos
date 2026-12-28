@@ -5,16 +5,32 @@ import 'session_service.dart';
 class AuthService {
   // ============================================================
   // LOGIN — kirim kredensial ke RPC /auth.php
+  // F2-6: Tolak login bila token kosong agar tidak pernah masuk HomeScreen tanpa sesi valid.
   // ============================================================
   static Future<Map<String, dynamic>> login(
-      String username, String password) async {
+    String username,
+    String password, {
+    Dio? dioOverride,
+    String? deviceTokenOverride,
+    Future<void> Function({
+      required String token,
+      required int userID,
+      required String nama,
+      required String username,
+      required List<int> outlets,
+      required List<String> menus,
+      required List<String> editable,
+    })? saveSessionOverride,
+  }) async {
     try {
-      String deviceToken = '';
-      try {
-        deviceToken = (await SessionService.getDeviceToken()).trim();
-      } catch (_) {}
+      String deviceToken = (deviceTokenOverride ?? '').trim();
+      if (deviceToken.isEmpty) {
+        try {
+          deviceToken = (await SessionService.getDeviceToken()).trim();
+        } catch (_) {}
+      }
 
-      final dio = ApiService.getDio();
+      final dio = dioOverride ?? ApiService.getDio();
       final response = await dio.post(
         '/auth.php',
         data: FormData.fromMap({
@@ -37,7 +53,17 @@ class AuthService {
             : responseData;
 
         final rawToken = payload['token'] ?? responseData['token'];
-        final token = rawToken?.toString() ?? '';
+        final token = (rawToken?.toString() ?? '').trim();
+
+        // F2-6: Tolak login bila token kosong — jangan simpan sesi atau navigasi ke HomeScreen
+        if (token.isEmpty) {
+          return {
+            'success': false,
+            'error_code': 'TOKEN_MISSING',
+            'message':
+                'Login gagal: token sesi tidak diterima dari server. Silakan coba lagi.',
+          };
+        }
 
         final rawUserId =
             payload['user_id'] ?? payload['id'] ?? responseData['user_id'];
@@ -94,7 +120,8 @@ class AuthService {
         final editable = List<String>.from(
             (rawEditable as List? ?? []).map((e) => e.toString()));
 
-        await SessionService.saveSession(
+        final saveFn = saveSessionOverride ?? SessionService.saveSession;
+        await saveFn(
           token: token,
           userID: userId,
           nama: nama,
@@ -120,10 +147,41 @@ class AuthService {
   }
 
   // ============================================================
-  // LOGOUT — hapus sesi lokal
+  // LOGOUT — panggil revoke token di server (best-effort) sebelum
+  // membersihkan sesi lokal agar token tidak bisa dipakai ulang (F2-6).
   // ============================================================
-  static Future<void> logout() async {
-    await SessionService.clearSession();
+  static Future<void> logout({
+    Dio? dioOverride,
+    Future<String?> Function()? getTokenOverride,
+    Future<void> Function()? clearSessionOverride,
+  }) async {
+    try {
+      final token = ((getTokenOverride != null
+                  ? await getTokenOverride()
+                  : await SessionService.getToken()) ??
+              '')
+          .trim();
+
+      if (token.isNotEmpty) {
+        final dio = dioOverride ?? ApiService.getDio(token: token);
+        await dio.post(
+          '/auth.php',
+          data: FormData.fromMap({
+            'action': 'logout',
+          }),
+          options: Options(
+            headers: {'Authorization': 'Bearer $token'},
+            sendTimeout: const Duration(seconds: 5),
+            receiveTimeout: const Duration(seconds: 5),
+          ),
+        );
+      }
+    } catch (_) {
+      // Best-effort: tetap lanjut hapus sesi lokal meski jaringan offline/timeout
+    } finally {
+      final clearFn = clearSessionOverride ?? SessionService.clearSession;
+      await clearFn();
+    }
   }
 
   // ============================================================
