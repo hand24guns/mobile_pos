@@ -6,7 +6,22 @@ class CartService {
   // ============================================================
   // GET ITEMS IN CART (temp_invoice)
   // RPC: POST /penjualan.php (action: getItems)
+  // F2-5: Bedakan error jaringan/server vs keranjang kosong secara eksplisit.
   // ============================================================
+  static bool isCartItemsSuccess(Map<String, dynamic> res) {
+    if (res.isEmpty) return false;
+    if (res['network_error'] == true) return false;
+    if (res['success'] == false) return false;
+    return res['data'] is List;
+  }
+
+  static bool isCartSummarySuccess(Map<String, dynamic> res) {
+    if (res.isEmpty) return false;
+    if (res['network_error'] == true) return false;
+    if (res['success'] == false) return false;
+    return res.containsKey('gross') || res.containsKey('total');
+  }
+
   static Future<Map<String, dynamic>> getCartItems({
     required String number,
     required String deviceToken,
@@ -25,10 +40,29 @@ class CartService {
       );
       responseData = res.data;
     } catch (_) {
-      return {'data': []};
+      return {
+        'success': false,
+        'network_error': true,
+        'data': <dynamic>[],
+        'message': 'Gagal terhubung ke server saat memuat keranjang',
+      };
     }
 
-    return _parseData(responseData);
+    final parsed = _parseData(responseData);
+    if (parsed.isEmpty || parsed['data'] is! List || parsed['success'] == false) {
+      return {
+        ...parsed,
+        'success': false,
+        'network_error': parsed.isEmpty,
+        'data': <dynamic>[],
+        'message': parsed['message']?.toString() ??
+            'Respons keranjang dari server tidak valid',
+      };
+    }
+    return {
+      ...parsed,
+      'success': true,
+    };
   }
 
   // ============================================================
@@ -105,10 +139,29 @@ class CartService {
       );
       responseData = res.data;
     } catch (_) {
-      return {};
+      return {
+        'success': false,
+        'network_error': true,
+        'message': 'Gagal terhubung ke server saat memuat ringkasan keranjang',
+      };
     }
 
-    return _parseData(responseData);
+    final parsed = _parseData(responseData);
+    if (parsed.isEmpty ||
+        parsed['success'] == false ||
+        (!parsed.containsKey('gross') && !parsed.containsKey('total'))) {
+      return {
+        ...parsed,
+        'success': false,
+        'network_error': parsed.isEmpty,
+        'message': parsed['message']?.toString() ??
+            'Respons ringkasan transaksi tidak valid',
+      };
+    }
+    return {
+      ...parsed,
+      'success': true,
+    };
   }
 
   // ============================================================

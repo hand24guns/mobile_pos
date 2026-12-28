@@ -71,6 +71,7 @@ class MasterSyncService {
     BaseCacheManager? imageCacheOverride,
     Future<String?> Function(String logoFileName, String logoUrl)?
         logoDownloaderOverride,
+    int? maxMemberPagesOverride,
   }) async {
     if (storeId <= 0) {
       return const MasterSyncResult(
@@ -95,6 +96,7 @@ class MasterSyncService {
       baseUrlOverride: baseUrlOverride,
       imageCacheOverride: imageCacheOverride,
       logoDownloaderOverride: logoDownloaderOverride,
+      maxMemberPagesOverride: maxMemberPagesOverride,
     );
 
     _inFlightByStore[storeId] = future;
@@ -118,6 +120,7 @@ class MasterSyncService {
     BaseCacheManager? imageCacheOverride,
     Future<String?> Function(String logoFileName, String logoUrl)?
         logoDownloaderOverride,
+    int? maxMemberPagesOverride,
   }) async {
     final db = await LocalDatabase.instance.ensureInitialized();
     if (db == null) {
@@ -214,6 +217,21 @@ class MasterSyncService {
       );
     }
 
+    // F2-5: Validasi skema & snapshot_hash halaman 1 SEBELUM lanjut/replace SQLite
+    final schemaError = validateSnapshotPage1(
+      page1: page1,
+      expectedStoreId: storeId,
+      expectedOrganisasiId: organisasiId,
+    );
+    if (schemaError != null) {
+      return MasterSyncResult(
+        success: false,
+        message: schemaError,
+      );
+    }
+
+    final snapshotHash = (page1['snapshot_hash'] ?? '').toString().trim();
+
     // Sinkronkan waktu server dari snapshot
     await ClockService.instance.syncFromServer(
       serverTimeMs: _parseNullableInt(page1['server_time_ms']),
@@ -238,13 +256,17 @@ class MasterSyncService {
     ];
 
     // ── 2. Fetch halaman member ke-2 dst jika has_more == true ──
+    final effectiveMaxPages =
+        (maxMemberPagesOverride != null && maxMemberPagesOverride > 0)
+            ? maxMemberPagesOverride
+            : maxMemberPages;
     var pagination = page1['member_pagination'] is Map
         ? Map<String, dynamic>.from(page1['member_pagination'] as Map)
         : <String, dynamic>{};
     var hasMore = _parseBool(pagination['has_more']);
     var currentPage = _parseInt(pagination['page'], 1);
 
-    while (hasMore && currentPage < maxMemberPages) {
+    while (hasMore && currentPage < effectiveMaxPages) {
       final nextPage = currentPage + 1;
       try {
         final nextResp = await dio.post(
@@ -268,6 +290,22 @@ class MasterSyncService {
                 'Gagal memuat halaman member ke-$nextPage saat sync snapshot',
           );
         }
+        if (nextData['members'] is! List) {
+          return MasterSyncResult(
+            success: false,
+            message:
+                'Skema halaman member ke-$nextPage tidak valid; replace SQLite dibatalkan',
+          );
+        }
+        // Cek konsistensi snapshot_hash bila server mengirimnya pada halaman lanjutan
+        final nextHash = (nextData['snapshot_hash'] ?? '').toString().trim();
+        if (nextHash.isNotEmpty && nextHash != snapshotHash) {
+          return const MasterSyncResult(
+            success: false,
+            message:
+                'Hash snapshot berubah di tengah pagination member; replace SQLite dibatalkan',
+          );
+        }
         allMembers.addAll(_asMapList(nextData['members']));
         pagination = nextData['member_pagination'] is Map
             ? Map<String, dynamic>.from(nextData['member_pagination'] as Map)
@@ -280,6 +318,27 @@ class MasterSyncService {
           message: 'Gagal memuat halaman member ke-$nextPage: $e',
         );
       }
+    }
+
+    // F2-5: Gagalkan replace SQLite jika pagination member terpotong maxMemberPages
+    // atau jumlah member / expected_counts tidak cocok.
+    final completenessError = validateSnapshotCompleteness(
+      page1: page1,
+      finalPagination: pagination,
+      hasMoreAfterLoop: hasMore,
+      currentPage: currentPage,
+      maxPagesLimit: effectiveMaxPages,
+      channels: channels,
+      caraBayar: caraBayar,
+      products: products,
+      productPrices: productPrices,
+      allMembers: allMembers,
+    );
+    if (completenessError != null) {
+      return MasterSyncResult(
+        success: false,
+        message: completenessError,
+      );
     }
 
     // ── 3. Pre-download logo toko ke <appDocs>/logos/<logo_file_name> ──
@@ -303,7 +362,6 @@ class MasterSyncService {
 
     // ── 4. Replace atomik seluruh data master dalam 1 SQLite transaction ──
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final snapshotHash = (page1['snapshot_hash'] ?? '').toString().trim();
     final loyaltyConfigJson = storeMap['loyalty_config'] is Map
         ? jsonEncode(storeMap['loyalty_config'])
         : null;
@@ -865,5 +923,155 @@ class MasterSyncService {
   static double _parseDouble(dynamic v) {
     if (v is num) return v.toDouble();
     return double.tryParse((v?.toString() ?? '').replaceAll(',', '')) ?? 0.0;
+  }
+
+  /// F2-5: Validasi skema dasar & snapshot_hash pada halaman pertama snapshot
+  /// sebelum memproses pagination atau mengganti data lokal SQLite.
+  static String? validateSnapshotPage1({
+    required Map<String, dynamic> page1,
+    required int expectedStoreId,
+    required int expectedOrganisasiId,
+  }) {
+    final storeRaw = page1['store'];
+    if (storeRaw is! Map) {
+      return 'Skema snapshot tidak valid: objek store hilang.';
+    }
+    final storeMap = Map<String, dynamic>.from(storeRaw);
+    final respStoreId = _parseInt(storeMap['store_id'], 0);
+    if (respStoreId > 0 && respStoreId != expectedStoreId) {
+      return 'Store ID snapshot ($respStoreId) tidak cocok dengan store diminta ($expectedStoreId).';
+    }
+    final respOrgId = _parseInt(storeMap['organisasi_id'], 0);
+    if (respOrgId <= 0) {
+      return 'Skema snapshot tidak valid: organisasi_id store kosong.';
+    }
+    if (expectedOrganisasiId > 0 && respOrgId != expectedOrganisasiId) {
+      return 'Organisasi snapshot ($respOrgId) tidak cocok dengan organisasi diminta ($expectedOrganisasiId).';
+    }
+    if ((storeMap['nama'] ?? '').toString().trim().isEmpty) {
+      return 'Skema snapshot tidak valid: nama store kosong.';
+    }
+
+    // Validasi hash snapshot wajib ada & tidak malformed
+    final snapshotHash = (page1['snapshot_hash'] ?? '').toString().trim();
+    if (snapshotHash.isEmpty ||
+        !RegExp(r'^[a-zA-Z0-9._:-]{6,128}$').hasMatch(snapshotHash)) {
+      return 'Snapshot ditolak: snapshot_hash kosong atau tidak valid.';
+    }
+
+    // Field koleksi wajib bertipe List
+    const requiredLists = ['channels', 'cara_bayar', 'products'];
+    for (final key in requiredLists) {
+      if (page1[key] is! List) {
+        return 'Skema snapshot tidak valid: field "$key" bukan daftar.';
+      }
+    }
+    const optionalLists = [
+      'categories',
+      'product_prices',
+      'package_isian',
+      'package_addons',
+      'promos',
+      'promo_items',
+      'kemasan_mapping',
+      'kemasan_options',
+      'members',
+    ];
+    for (final key in optionalLists) {
+      if (page1.containsKey(key) && page1[key] != null && page1[key] is! List) {
+        return 'Skema snapshot tidak valid: field "$key" rusak (bukan daftar).';
+      }
+    }
+
+    final channels = _asMapList(page1['channels']);
+    final caraBayar = _asMapList(page1['cara_bayar']);
+    if (channels.isEmpty || caraBayar.isEmpty) {
+      return 'Snapshot tidak lengkap: daftar channel atau cara bayar kosong.';
+    }
+
+    // Tolak nilai harga/qty negatif pada master
+    for (final prod in _asMapList(page1['products'])) {
+      final hpj = _parseDouble(prod['hpj']);
+      if (hpj.isNaN || hpj.isInfinite || hpj < 0) {
+        return 'Skema snapshot tidak valid: harga produk negatif/NaN.';
+      }
+    }
+    for (final pr in _asMapList(page1['product_prices'])) {
+      final harga = _parseDouble(pr['harga']);
+      if (harga.isNaN || harga.isInfinite || harga < 0) {
+        return 'Skema snapshot tidak valid: harga channel/zona negatif/NaN.';
+      }
+    }
+    for (final ad in _asMapList(page1['package_addons'])) {
+      final addHarga = _parseDouble(ad['harga_tambah']);
+      if (addHarga.isNaN || addHarga.isInfinite || addHarga < 0) {
+        return 'Skema snapshot tidak valid: harga addon negatif/NaN.';
+      }
+    }
+
+    return null;
+  }
+
+  /// F2-5: Validasi kelengkapan pagination member & expected counts sebelum
+  /// melakukan atomic replace di SQLite.
+  static String? validateSnapshotCompleteness({
+    required Map<String, dynamic> page1,
+    required Map<String, dynamic> finalPagination,
+    required bool hasMoreAfterLoop,
+    required int currentPage,
+    required int maxPagesLimit,
+    required List<Map<String, dynamic>> channels,
+    required List<Map<String, dynamic>> caraBayar,
+    required List<Map<String, dynamic>> products,
+    required List<Map<String, dynamic>> productPrices,
+    required List<Map<String, dynamic>> allMembers,
+  }) {
+    if (hasMoreAfterLoop) {
+      return 'Pagination member terpotong batas maksimal ($maxPagesLimit halaman); replace SQLite dibatalkan agar data member lokal tidak terpotong.';
+    }
+
+    final expectedTotalPages =
+        _parseInt(finalPagination['total_pages'], 0);
+    if (expectedTotalPages > 0 && currentPage < expectedTotalPages) {
+      return 'Pagination member belum selesai ($currentPage/$expectedTotalPages halaman); replace SQLite dibatalkan.';
+    }
+
+    final rawTotalMembers = finalPagination['total'];
+    if (rawTotalMembers != null) {
+      final expectedTotalMembers = _parseInt(rawTotalMembers, -1);
+      if (expectedTotalMembers > 0) {
+        final uniqueMemberIds = <int>{};
+        for (final m in allMembers) {
+          final id = _parseInt(m['dim_bp_id'], 0);
+          if (id > 0) uniqueMemberIds.add(id);
+        }
+        if (uniqueMemberIds.length < expectedTotalMembers) {
+          return 'Jumlah member tidak lengkap (${uniqueMemberIds.length}/$expectedTotalMembers); replace SQLite dibatalkan.';
+        }
+      }
+    }
+
+    // Validasi expected_counts / counts opsional dari server
+    final rawExpectedCounts = page1['expected_counts'] ?? page1['counts'];
+    if (rawExpectedCounts is Map) {
+      final counts = Map<String, dynamic>.from(rawExpectedCounts);
+      final actualByKey = <String, int>{
+        'channels': channels.length,
+        'cara_bayar': caraBayar.length,
+        'products': products.length,
+        'product_prices': productPrices.length,
+        'members': allMembers.length,
+      };
+      for (final entry in actualByKey.entries) {
+        if (counts.containsKey(entry.key) && counts[entry.key] != null) {
+          final expected = _parseInt(counts[entry.key], -1);
+          if (expected >= 0 && entry.value != expected) {
+            return 'Jumlah ${entry.key} tidak sesuai expected count (${entry.value}/$expected); replace SQLite dibatalkan.';
+          }
+        }
+      }
+    }
+
+    return null;
   }
 }

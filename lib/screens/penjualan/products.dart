@@ -398,6 +398,8 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
   // ============================================================
   // REFRESH CART & SUMMARY (termasuk evaluasi & auto-cap loyalty)
+  // F2-5: Bedakan error jaringan vs keranjang kosong — jangan timpa
+  //       cart menjadi kosong / total 0 saat refresh API gagal.
   // ============================================================
   Future<void> _refreshFromApi() async {
     final state = ref.read(penjualanProvider);
@@ -407,6 +409,19 @@ extension PenjualanProductsX on _PenjualanScreenState {
       number: state.number,
       deviceToken: _deviceToken,
     );
+
+    if (!CartService.isCartItemsSuccess(itemsRes)) {
+      if (mounted) {
+        _showInfoToast(
+          itemsRes['message']?.toString().isNotEmpty == true
+              ? itemsRes['message'].toString()
+              : 'Gagal menyegarkan keranjang — data terakhir dipertahankan',
+          backgroundColor: Colors.orange.shade800,
+          duration: const Duration(seconds: 3),
+        );
+      }
+      return;
+    }
 
     final itemsData = List<Map<String, dynamic>>.from(itemsRes['data'] ?? []);
     final items = itemsData.map((e) => CartItem.fromJson(e)).toList();
@@ -426,6 +441,22 @@ extension PenjualanProductsX on _PenjualanScreenState {
     notifier.updateItems(items);
     // Cart kosong → override box tidak relevan lagi
     if (items.isEmpty) _clearKemasanState();
+
+    // Jika getSummary gagal (network/invalid), jangan timpa gross/diskon/total jadi 0!
+    // updateItems() sudah mempertahankan total dasar dari item tervalidasi.
+    if (!CartService.isCartSummarySuccess(summary)) {
+      if (mounted) {
+        _showInfoToast(
+          summary['message']?.toString().isNotEmpty == true
+              ? summary['message'].toString()
+              : 'Gagal menyegarkan ringkasan transaksi dari server',
+          backgroundColor: Colors.orange.shade800,
+          duration: const Duration(seconds: 3),
+        );
+      }
+      return;
+    }
+
     notifier.updateSummary(
       gross: (summary['gross'] as num?)?.toDouble() ?? 0,
       diskon: (summary['diskon'] as num?)?.toDouble() ?? 0,

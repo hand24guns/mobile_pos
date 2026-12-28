@@ -328,14 +328,32 @@ extension PenjualanDataX on _PenjualanScreenState {
     String zonaKode = '',
     String zonaNama = '',
   }) async {
-    // Jika store berubah dibanding state sebelumnya, bersihkan state cart &
-    // cache grid produk agar harga zona lama tidak pernah terbawa.
+    // F2-5: Bersihkan sisa state cart lama baik saat berpindah store MAUPUN
+    // saat masuk kembali ke store yang sama, agar item/voucher/ongkir/member
+    // dari transaksi sebelumnya tidak terbawa diam-diam ke nomor baru.
+    // (Bila ada checkout belum terverifikasi, _recoverUnverifiedCheckoutOnStartup
+    // di akhir _loadPosData akan memulihkan nomor & item-nya secara eksplisit.)
     final prevState = ref.read(penjualanProvider);
-    if (prevState.storeID != 0 && prevState.storeID != storeID) {
-      ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
+    final isStoreChanged = prevState.storeID != 0 && prevState.storeID != storeID;
+    final hasResidualCartState = prevState.items.isNotEmpty ||
+        prevState.memberID != null ||
+        prevState.redeemPoints > 0 ||
+        prevState.returSource.isNotEmpty ||
+        _activeVoucher.isNotEmpty ||
+        _ongkir > 0 ||
+        _activePendingOrderID != null;
+
+    if (isStoreChanged || (prevState.storeID == storeID && hasResidualCartState)) {
+      ref.read(penjualanProvider.notifier).reset(
+            preserveLoyaltyConfig: !isStoreChanged,
+          );
+      _memberController.clear();
+      _keteranganController.clear();
       if (mounted) {
         _setState(() {
-          _imageCategories = [];
+          if (isStoreChanged) {
+            _imageCategories = [];
+          }
           _activeVoucher = '';
           _ongkir = 0;
           _activePendingOrderID = null;
