@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../services/session_service.dart';
 import '../services/auth_service.dart';
 import '../services/dashboard_service.dart';
+import '../utils/access_control.dart';
 import '../utils/printer_helper.dart';
 import 'penjualan/penjualan_screen.dart';
 import 'invoice_list_screen.dart';
@@ -77,6 +78,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   List<String> _menus = [];
   List<String> _editable = []; // path menu detail yang user punya is_edit=1
   bool _sessionLoaded = false;
+  bool _isLegacySession = false;
 
   // Status masa ujicoba (trial)
   TrialStatus? _trialStatus;
@@ -87,26 +89,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _firstPendingKode = '';
   String _firstPendingPengirim = '';
   bool _alertDismissed = false;
-
-  // ── Path menu (sesuai kolom `path` di m_menu_pos / m_menu_detail_pos
-  //    dan kolom `link` di m_submenu) ─────────────────────────────────
-  //
-  // Penjualan → m_menu_pos.path = 'Penjualan'
-  static const String _menuPathPenjualan = 'Penjualan';
-  // Penyesuaian Stok → m_menu_pos.path = 'penyesuaian/Adjustment'
-  static const String _menuPathAdjustment = 'penyesuaian/Adjustment';
-  // Kas Kecil → m_menu_pos.path = 'petikes/Kas'
-  static const String _menuPathKasKecil = 'petikes/Kas';
-  // Mutasi Barang (Perpindahan Item) → m_menu_pos.path = 'rolling/TransferOrder'
-  static const String _menuPathTransferOrder = 'rolling/TransferOrder';
-  // Invoice List → m_submenu.link = 'PenjualanList' (tab Laporan - Penjualan)
-  static const String _menuPathInvoice = 'PenjualanList';
-  // Rekap Pembayaran → m_submenu.link = 'Pembayaran' (tab Laporan - Pembayaran - Cara Bayar)
-  static const String _menuPathRekapBayar = 'Pembayaran';
-  // Laporan (bottom nav) → m_menu_detail_pos.path = 'report/PenjualanDetil'
-  //   Cukup cek salah satu entry Laporan. Jika ada akses ke submenu laporan
-  //   apapun, tombol Laporan di nav sudah aktif.
-  static const String _menuPathLaporan = 'report/PenjualanDetil';
 
   // ── Tooltip "Ubah Password" di header ─────────────────────
   // LayerLink menghubungkan posisi tooltip (OverlayEntry) dengan
@@ -258,53 +240,119 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _loadSession() async {
     final session = await SessionService.getSession();
     if (!mounted) return;
+    final isLegacy = session['is_legacy_session'] == true;
     setState(() {
       _nama = session['nama'] ?? '';
       _username = session['username'] ?? '';
       _outlets = List<int>.from(session['outlets'] ?? []);
       _menus = List<String>.from(session['menus'] ?? []);
       _editable = List<String>.from(session['editable'] ?? []);
+      _isLegacySession = isLegacy;
       _sessionLoaded = true;
     });
+    if (isLegacy) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showLegacySessionReloginDialog();
+      });
+    }
     _loadStats();
   }
 
-  // ── Hak akses ────────────────────────────────────────────
-  // Sebelum session selesai di-load, anggap semua menu enabled
-  // (hindari tile kelihatan disabled sekilas lalu berubah begitu
-  // data permission dari sesi datang).
+  Future<void> _showLegacySessionReloginDialog() async {
+    if (!mounted) return;
+    final shouldRelogin = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          icon: const Icon(
+            Icons.refresh_rounded,
+            color: _blue,
+            size: 36,
+          ),
+          title: const Text('Perlu Menyegarkan Sesi'),
+          content: const Text(
+            'Sesi login Anda berasal dari versi aplikasi sebelumnya dan belum memuat data hak akses terbaru. '
+            'Silakan login ulang agar semua menu sesuai hak akses akun Anda dapat dibuka kembali.',
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(context, true),
+              style: ElevatedButton.styleFrom(backgroundColor: _navy),
+              child: const Text(
+                'Login Ulang Sekarang',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (shouldRelogin == true && mounted) {
+      await AuthService.logout();
+      if (!mounted) return;
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+        (_) => false,
+      );
+    }
+  }
 
-  // Cek apakah path/link ada di _menus (is_view=1).
-  bool _hasViewAccess(String menuPath) =>
-      !_sessionLoaded || _menus.contains(menuPath);
+  // ── Hak akses (F1-4: Fail-Closed) ────────────────────────
+  // Selama _sessionLoaded == false atau _menus kosong, seluruh menu
+  // & tab sensitif dinonaktifkan.
 
-  // Menu yang butuh STORE + VIEW permission (Penjualan, Penyesuaian,
-  // Kas Kecil, Transfer Order): outlet tidak boleh kosong DAN
-  // path/link harus ada di _menus.
-  bool _hasMenuAccess(String menuPath) =>
-      !_sessionLoaded || (_outlets.isNotEmpty && _menus.contains(menuPath));
-
-  // Menu yang hanya butuh VIEW permission tanpa cek outlet:
-  // Invoice, Rekap Pembayaran, Laporan (bottom nav).
-  bool _hasViewOnlyAccess(String menuPath) => _hasViewAccess(menuPath);
-
-  bool get _hasPenjualanAccess => _hasMenuAccess(_menuPathPenjualan);
-  bool get _hasInvoiceAccess => _hasViewOnlyAccess(_menuPathInvoice);
-  bool get _hasRekapBayarAccess => _hasViewOnlyAccess(_menuPathRekapBayar);
-  bool get _hasAdjustmentAccess => _hasMenuAccess(_menuPathAdjustment);
-  bool get _hasKasKecilAccess => _hasMenuAccess(_menuPathKasKecil);
-  bool get _hasTransferAccess => _hasMenuAccess(_menuPathTransferOrder);
-  bool get _hasLaporanAccess =>
-      !_sessionLoaded ||
-      _menus.contains('laporan') ||
-      _menus.contains('Laporan') ||
-      _menus.contains('report/Onhand') ||
-      _menus.contains(_menuPathLaporan) ||
-      _menus.contains('PenjualanProduk') ||
-      _menus.contains('PenjualanChannel');
+  bool get _hasPenjualanAccess => AccessControl.hasPenjualanAccess(
+        _menus,
+        _outlets,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasInvoiceAccess => AccessControl.hasInvoiceAccess(
+        _menus,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasRekapBayarAccess => AccessControl.hasRekapBayarAccess(
+        _menus,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasAdjustmentAccess => AccessControl.hasAdjustmentAccess(
+        _menus,
+        _outlets,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasKasKecilAccess => AccessControl.hasKasKecilAccess(
+        _menus,
+        _outlets,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasTransferAccess => AccessControl.hasTransferAccess(
+        _menus,
+        _outlets,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasLaporanAccess => AccessControl.hasAnyLaporanAccess(
+        _menus,
+        sessionLoaded: _sessionLoaded,
+      );
+  bool get _hasPengaturanAccess => AccessControl.hasAnyPengaturanAccess(
+        _menus,
+        _editable,
+        sessionLoaded: _sessionLoaded,
+      );
 
   // Warning generik untuk menu yang membutuhkan izin akses.
   void _showNoMenuAccessWarning(String menuName, {bool storeBound = false}) {
+    if (!_sessionLoaded) {
+      return;
+    }
+    if (_isLegacySession) {
+      _showLegacySessionReloginDialog();
+      return;
+    }
     final reason = (storeBound && _outlets.isEmpty)
         ? 'Akun kamu belum memiliki akses ke store manapun.'
         : 'Akun kamu tidak memiliki izin akses menu $menuName.';
@@ -345,26 +393,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _trialStatus = stats.trialStatus;
       });
 
-      // Ambil jumlah dokumen transfer order masuk (barang datang)
-      try {
-        final transferRes = await TransferOrderService.getPendingTransferCount(
-          storeIds: _outlets,
-        );
-        if (mounted && transferRes['success'] == true) {
-          setState(() {
-            _pendingTransferCount = transferRes['count'] ?? 0;
-            final items = transferRes['data'] as List?;
-            if (items != null && items.isNotEmpty) {
-              _firstPendingKode = items[0]['kode']?.toString() ?? '';
-              _firstPendingPengirim =
-                  items[0]['toko_pengirim']?.toString() ?? '';
-            } else {
-              _firstPendingKode = '';
-              _firstPendingPengirim = '';
-            }
-          });
-        }
-      } catch (_) {}
+      // Ambil jumlah dokumen transfer order masuk hanya jika user punya izin Transfer Order (F1-4)
+      if (_hasTransferAccess) {
+        try {
+          final transferRes =
+              await TransferOrderService.getPendingTransferCount(
+            storeIds: _outlets,
+          );
+          if (mounted && transferRes['success'] == true) {
+            setState(() {
+              _pendingTransferCount = transferRes['count'] ?? 0;
+              final items = transferRes['data'] as List?;
+              if (items != null && items.isNotEmpty) {
+                _firstPendingKode = items[0]['kode']?.toString() ?? '';
+                _firstPendingPengirim =
+                    items[0]['toko_pengirim']?.toString() ?? '';
+              } else {
+                _firstPendingKode = '';
+                _firstPendingPengirim = '';
+              }
+            });
+          }
+        } catch (_) {}
+      } else if (mounted) {
+        setState(() {
+          _pendingTransferCount = 0;
+          _firstPendingKode = '';
+          _firstPendingPengirim = '';
+        });
+      }
     } catch (_) {
       // Gagal fetch — biarkan nilai 0, user bisa pull-to-refresh
     } finally {
@@ -417,7 +474,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       case 1:
         // Laporan: guard di sini kalau-kalau _navIndex sempat ke-set 1 sebelumnya
         return _hasLaporanAccess
-            ? LaporanScreen(outlets: _outlets, menus: _menus)
+            ? LaporanScreen(
+                outlets: _outlets,
+                menus: _menus,
+                sessionLoaded: _sessionLoaded,
+              )
             : _buildHomeContent();
       case 2:
         // Kas Kecil: guard di sini kalau-kalau _navIndex sempat ke-set 2 sebelumnya
@@ -425,12 +486,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ? KasKecilScreen(outlets: _outlets)
             : _buildHomeContent();
       case 3:
-        // Pengaturan: pass menus & editable untuk permission check Outlet
-        return PengaturanScreen(
-          outlets: _outlets,
-          menus: _menus,
-          editable: _editable,
-        );
+        // Pengaturan: guard fail-closed sesuai izin MasterStore (F1-4)
+        return _hasPengaturanAccess
+            ? PengaturanScreen(
+                outlets: _outlets,
+                menus: _menus,
+                editable: _editable,
+                sessionLoaded: _sessionLoaded,
+              )
+            : _buildHomeContent();
       default:
         return _buildHomeContent();
     }
@@ -749,8 +813,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   SizedBox(height: compact ? 10 : 16),
                 ],
 
-                // ── Alert Dokumen Barang Datang (seperti di web alert-center) ──
-                if (_pendingTransferCount > 0 && !_alertDismissed) ...[
+                // ── Alert Dokumen Barang Datang (hanya jika user punya izin Transfer Order — F1-4) ──
+                if (_hasTransferAccess &&
+                    _pendingTransferCount > 0 &&
+                    !_alertDismissed) ...[
                   _buildPendingTransferAlert(compact),
                   SizedBox(height: compact ? 10 : 16),
                 ],
@@ -860,9 +926,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
                 const SizedBox(height: 8),
                 InkWell(
-                  onTap: () => _pushAndRecheckPrinter(
-                    TransferOrderScreen(outlets: _outlets),
-                  ),
+                  onTap: _hasTransferAccess
+                      ? () => _pushAndRecheckPrinter(
+                            TransferOrderScreen(outlets: _outlets),
+                          )
+                      : () => _showNoMenuAccessWarning(
+                            'Transfer Item',
+                            storeBound: true,
+                          ),
                   child: const Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1097,11 +1168,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   : () =>
                       _showNoMenuAccessWarning('Kas Kecil', storeBound: true),
             ),
+            // Pengaturan: fail-closed, aktif hanya jika user punya view+edit MasterStore (F1-4)
             _BottomNavItem(
               icon: Icons.settings_rounded,
               label: 'Pengaturan',
-              selected: _navIndex == 3,
-              onTap: () => setState(() => _navIndex = 3),
+              selected: _hasPengaturanAccess && _navIndex == 3,
+              enabled: _hasPengaturanAccess,
+              onTap: _hasPengaturanAccess
+                  ? () => setState(() => _navIndex = 3)
+                  : () => _showNoMenuAccessWarning('Pengaturan'),
             ),
           ],
         ),

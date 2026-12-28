@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -12,6 +13,19 @@ class SessionService {
   static const String _keyMenus       = 'menus';   // JSON array of menu path/link with is_view=1
   static const String _keyEditable    = 'editable'; // JSON array of menu detail path with is_edit=1
   static const String _keyDeviceToken = 'device_token';
+
+  // Hook khusus unit test agar dapat menyimulasikan token/sesi tanpa Android Keystore.
+  @visibleForTesting
+  static Future<String?> Function()? tokenReaderOverride;
+
+  @visibleForTesting
+  static Future<Map<String, dynamic>> Function()? sessionReaderOverride;
+
+  @visibleForTesting
+  static void resetTestOverrides() {
+    tokenReaderOverride = null;
+    sessionReaderOverride = null;
+  }
 
   // Token disimpan terpisah lewat flutter_secure_storage (Android
   // Keystore / iOS Keychain, terenkripsi) — bukan SharedPreferences
@@ -59,18 +73,32 @@ class SessionService {
 
   // ============================================================
   // GET SESSION — returns semua field termasuk outlets as List<int>
+  // serta flag `has_menus_key` & `is_legacy_session` (F1-4: deteksi
+  // perangkat yang auto-login dari APK sangat lama sebelum key
+  // `menus` pernah disimpan di SharedPreferences).
   // ============================================================
   static Future<Map<String, dynamic>> getSession() async {
+    if (sessionReaderOverride != null) {
+      return sessionReaderOverride!();
+    }
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_keyOutlets) ?? '';
+    final token = tokenReaderOverride != null
+        ? (await tokenReaderOverride!() ?? '')
+        : (await _secureStorage.read(key: _keyToken) ?? '');
+    final hasMenusKey = prefs.containsKey(_keyMenus);
+    final isLegacySession = token.isNotEmpty && !hasMenusKey;
+
     return {
-      'token':    await _secureStorage.read(key: _keyToken) ?? '',
-      'user_id':  prefs.getInt(_keyUserID)      ?? 0,
-      'nama':     prefs.getString(_keyNama)     ?? '',
-      'username': prefs.getString(_keyUsername) ?? '',
-      'outlets':  _parseOutlets(raw),
-      'menus':    _parseMenus(prefs.getString(_keyMenus) ?? ''),
-      'editable': _parseMenus(prefs.getString(_keyEditable) ?? ''),
+      'token':             token,
+      'user_id':           prefs.getInt(_keyUserID)      ?? 0,
+      'nama':              prefs.getString(_keyNama)     ?? '',
+      'username':          prefs.getString(_keyUsername) ?? '',
+      'outlets':           _parseOutlets(raw),
+      'menus':             _parseMenus(prefs.getString(_keyMenus) ?? ''),
+      'editable':          _parseMenus(prefs.getString(_keyEditable) ?? ''),
+      'has_menus_key':     hasMenusKey,
+      'is_legacy_session': isLegacySession,
     };
   }
 
@@ -84,12 +112,15 @@ class SessionService {
 
   // Ambil token
   static Future<String?> getToken() async {
+    if (tokenReaderOverride != null) {
+      return tokenReaderOverride!();
+    }
     return _secureStorage.read(key: _keyToken);
   }
 
   // Cek apakah sudah login
   static Future<bool> isLoggedIn() async {
-    final token = await _secureStorage.read(key: _keyToken);
+    final token = await getToken();
     return token != null && token.isNotEmpty;
   }
 

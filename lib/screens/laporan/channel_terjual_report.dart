@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../services/report_service.dart';
 import '../../services/session_service.dart';
 import '../../services/store_service.dart';
+import '../../utils/access_control.dart';
 import '../invoice_list_screen.dart';
 
 // ─── Palette ────────────────────────────────────────────────
@@ -26,8 +27,13 @@ const Color _purple = Color(0xFF7C3AED);
 ///   OnhandReportScreen / ItemTerjualReportScreen.
 class ChannelTerjualReportScreen extends StatefulWidget {
   final List<int> outlets;
+  final bool? canOpenInvoiceList;
 
-  const ChannelTerjualReportScreen({super.key, required this.outlets});
+  const ChannelTerjualReportScreen({
+    super.key,
+    required this.outlets,
+    this.canOpenInvoiceList,
+  });
 
   @override
   State<ChannelTerjualReportScreen> createState() =>
@@ -40,6 +46,7 @@ class _ChannelTerjualReportScreenState
   int? _selectedStore;
   bool _loadingData = false;
   bool _hasLoadedOnce = false;
+  bool _canOpenInvoiceList = false;
   List<dynamic> _rows = [];
   Map<String, dynamic> _summary = {};
   String? _error;
@@ -55,6 +62,7 @@ class _ChannelTerjualReportScreenState
   @override
   void initState() {
     super.initState();
+    _canOpenInvoiceList = widget.canOpenInvoiceList ?? false;
     _init();
     _searchCtrl.addListener(() {
       setState(() => _searchQuery = _searchCtrl.text.trim().toLowerCase());
@@ -68,6 +76,20 @@ class _ChannelTerjualReportScreenState
   }
 
   Future<void> _init() async {
+    if (widget.canOpenInvoiceList == null) {
+      try {
+        final session = await SessionService.getSession();
+        final menus = List<String>.from(session['menus'] ?? []);
+        if (mounted) {
+          setState(() {
+            _canOpenInvoiceList = AccessControl.hasInvoiceAccess(
+              menus,
+              sessionLoaded: true,
+            );
+          });
+        }
+      } catch (_) {}
+    }
     // Single store: langsung pakai store itu. Multi store: default ke
     // 0 ("Semua Store") supaya laporan agregat langsung tampil tanpa
     // user harus pilih store dulu.
@@ -635,7 +657,9 @@ class _ChannelTerjualReportScreenState
     final accent = _rowAccent(i);
 
     return GestureDetector(
-      onTap: () => _openInvoiceList(channelId: channelId, channel: channel),
+      onTap: _canOpenInvoiceList
+          ? () => _openInvoiceList(channelId: channelId, channel: channel)
+          : null,
       child: Container(
         decoration: BoxDecoration(
           color: Colors.white,
@@ -697,18 +721,20 @@ class _ChannelTerjualReportScreenState
               style: const TextStyle(
                   color: _navy, fontWeight: FontWeight.bold, fontSize: 14),
             ),
-            const SizedBox(width: 4),
-            Icon(Icons.chevron_right_rounded, size: 18, color: Colors.grey[350]),
+            if (_canOpenInvoiceList) ...[
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded,
+                  size: 18, color: Colors.grey[350]),
+            ],
           ],
         ),
       ),
     );
   }
 
-  // Drill-down: buka Invoice List sudah ter-filter ke channel ini +
-  // rentang tanggal yang sedang dipakai di laporan ini, supaya jumlah
-  // transaksi yang tampil konsisten dengan angka di baris yang di-tap.
+  // Drill-down: buka Invoice List hanya jika user punya izin PenjualanList (F1-4).
   void _openInvoiceList({required int? channelId, required String channel}) {
+    if (!_canOpenInvoiceList) return;
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => InvoiceListScreen(

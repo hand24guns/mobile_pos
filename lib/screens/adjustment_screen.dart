@@ -8,6 +8,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import '../services/adjustment_service.dart';
 import '../services/session_service.dart';
 import '../services/store_service.dart';
+import '../utils/access_control.dart';
 
 // ─── Palette (samakan dengan home_screen.dart) ─────────────────
 const Color _navy = Color(0xFF0D1B3E);
@@ -87,6 +88,7 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   bool _isBusy = false; // guard umum saat insert/refresh berjalan
 
   bool _loadingInit = true;
+  bool _accessDenied = false;
   bool _saving = false;
 
   @override
@@ -288,9 +290,23 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   Future<void> _loadSession() async {
     final session = await SessionService.getSession();
     if (!mounted) return;
+    final menus = List<String>.from(session['menus'] ?? []);
+    final outlets = List<int>.from(session['outlets'] ?? []);
+    if (!AccessControl.hasAdjustmentAccess(
+      menus,
+      outlets,
+      sessionLoaded: true,
+    )) {
+      setState(() {
+        _accessDenied = true;
+        _loadingInit = false;
+      });
+      return;
+    }
+
     setState(() {
       _userID = session['user_id'] ?? 0;
-      _outlets = List<int>.from(session['outlets'] ?? []);
+      _outlets = outlets;
     });
 
     try {
@@ -887,7 +903,9 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
       ),
       body: _loadingInit
           ? const Center(child: CircularProgressIndicator(color: _blue))
-          : Column(
+          : _accessDenied
+              ? const AccessDeniedView(featureName: 'Penyesuaian Stok')
+              : Column(
               children: [
                 _buildHeaderCard(),
                 Expanded(

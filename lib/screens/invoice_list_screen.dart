@@ -4,6 +4,7 @@ import '../services/session_service.dart';
 import '../services/order_service.dart';
 import '../services/store_service.dart';
 import '../services/shift_service.dart';
+import '../utils/access_control.dart';
 import '../utils/currency_format.dart';
 import '../utils/printer_helper.dart';
 import '../widgets/send_invoice_email_dialog.dart';
@@ -45,6 +46,7 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   int _activeStoreID = 0;
   bool _isFnB = false;
   bool _isLoading = true;
+  bool _accessDenied = false;
   DateTime _dateFrom = DateTime.now();
   DateTime _dateTo = DateTime.now();
   List<Map<String, dynamic>> _invoices = [];
@@ -155,6 +157,16 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   Future<void> _loadData() async {
     try {
       final session = await SessionService.getSession();
+      final menus = List<String>.from(session['menus'] ?? []);
+      if (!AccessControl.hasInvoiceAccess(menus, sessionLoaded: true)) {
+        if (mounted) {
+          setState(() {
+            _accessDenied = true;
+            _isLoading = false;
+          });
+        }
+        return;
+      }
       _userID = session['user_id'] ?? 0;
 
       // 1. Ambil daftar store yang accessible
@@ -1234,7 +1246,9 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       body: SafeArea(
         child: _isLoading
             ? const Center(child: CircularProgressIndicator())
-            : Column(
+            : _accessDenied
+                ? const AccessDeniedView(featureName: 'Daftar Invoice')
+                : Column(
                 children: [
                   // ── Header navy ───────────────────────────────
                   Container(

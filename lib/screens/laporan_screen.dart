@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../utils/access_control.dart';
 import 'laporan/onhand_report.dart';
 import 'laporan/item_terjual_report.dart';
 import 'laporan/channel_terjual_report.dart';
@@ -14,20 +15,22 @@ enum _ReportType { none, onhand, itemTerjual, channelTerjual }
 /// bawahnya), konten report di kanan. Default kosong — report baru
 /// dirender setelah salah satu menu di sidebar di-tap.
 ///
-/// Hak akses submenu laporan:
-/// - Onhand: akses view Laporan - Onhand (Dropdown) -> 'report/Onhand'
-/// - Item Terjual: akses view Laporan - Penjualan (Dropdown) -> 'report/PenjualanDetil'
-///   dan tab menu Produk -> 'PenjualanProduk'
-/// - Channel: akses view Laporan - Penjualan (Dropdown) -> 'report/PenjualanDetil'
-///   dan tab menu Channel -> 'PenjualanChannel'
+/// Hak akses submenu laporan (fail-closed F1-4):
+/// - [sessionLoaded] == false -> tampilkan loading, tidak ada akses.
+/// - [sessionLoaded] == true & [menus].isEmpty -> tidak ada akses.
+/// - Onhand: 'report/Onhand'
+/// - Item Terjual: 'report/PenjualanDetil' + 'PenjualanProduk'
+/// - Channel: 'report/PenjualanDetil' + 'PenjualanChannel'
 class LaporanScreen extends StatefulWidget {
   final List<int> outlets;
   final List<String> menus; // path/link dengan is_view=1 (dari login API)
+  final bool sessionLoaded;
 
   const LaporanScreen({
     super.key,
     required this.outlets,
     this.menus = const [],
+    this.sessionLoaded = true,
   });
 
   @override
@@ -37,40 +40,49 @@ class LaporanScreen extends StatefulWidget {
 class _LaporanScreenState extends State<LaporanScreen> {
   _ReportType _selected = _ReportType.none;
 
-  // Onhand: akses view Laporan - Onhand (Dropdown) -> report/Onhand
-  bool get _hasOnhandAccess =>
-      widget.menus.isEmpty ||
-      widget.menus.contains('report/Onhand') ||
-      widget.menus.contains('Onhand') ||
-      widget.menus.contains('onhand');
+  bool get _hasOnhandAccess => AccessControl.hasOnhandAccess(
+        widget.menus,
+        sessionLoaded: widget.sessionLoaded,
+      );
 
-  // Item Terjual: akses view Laporan - Penjualan (Dropdown) - Produk (Tab Menu / Sub Menu)
-  // Dropdown: report/PenjualanDetil, Tab Menu: PenjualanProduk
-  bool get _hasItemTerjualAccess =>
-      widget.menus.isEmpty ||
-      ((widget.menus.contains('report/PenjualanDetil') ||
-              widget.menus.contains('penjualan') ||
-              widget.menus.contains('Penjualan')) &&
-          (widget.menus.contains('PenjualanProduk') ||
-              widget.menus.contains('produk') ||
-              widget.menus.contains('Produk')));
+  bool get _hasItemTerjualAccess => AccessControl.hasItemTerjualAccess(
+        widget.menus,
+        sessionLoaded: widget.sessionLoaded,
+      );
 
-  // Channel: akses view Laporan - Penjualan (Dropdown) - Channel (Tab Menu)
-  // Dropdown: report/PenjualanDetil, Tab Menu: PenjualanChannel
-  bool get _hasChannelAccess =>
-      widget.menus.isEmpty ||
-      ((widget.menus.contains('report/PenjualanDetil') ||
-              widget.menus.contains('penjualan') ||
-              widget.menus.contains('Penjualan')) &&
-          (widget.menus.contains('PenjualanChannel') ||
-              widget.menus.contains('channel') ||
-              widget.menus.contains('Channel')));
+  bool get _hasChannelAccess => AccessControl.hasChannelAccess(
+        widget.menus,
+        sessionLoaded: widget.sessionLoaded,
+      );
+
+  bool get _hasInvoiceDrilldownAccess => AccessControl.hasInvoiceAccess(
+        widget.menus,
+        sessionLoaded: widget.sessionLoaded,
+      );
 
   bool get _hasAnyReportAccess =>
       _hasOnhandAccess || _hasItemTerjualAccess || _hasChannelAccess;
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.sessionLoaded) {
+      return Container(
+        color: _bgGray,
+        alignment: Alignment.center,
+        child: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: _blue),
+            SizedBox(height: 12),
+            Text(
+              'Memuat hak akses...',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -142,7 +154,10 @@ class _LaporanScreenState extends State<LaporanScreen> {
             : _buildEmptyState();
       case _ReportType.channelTerjual:
         return _hasChannelAccess
-            ? ChannelTerjualReportScreen(outlets: widget.outlets)
+            ? ChannelTerjualReportScreen(
+                outlets: widget.outlets,
+                canOpenInvoiceList: _hasInvoiceDrilldownAccess,
+              )
             : _buildEmptyState();
       case _ReportType.none:
         return _buildEmptyState();

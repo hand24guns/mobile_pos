@@ -1,14 +1,11 @@
 import 'package:flutter/material.dart';
+import '../utils/access_control.dart';
 import 'pengaturan/outlet_setting_screen.dart';
 
 // ─── Palette (samain dengan home_screen.dart / laporan_screen.dart) ───
 const Color _navy = Color(0xFF0D1B3E);
 const Color _blue = Color(0xFF2563EB);
 const Color _bgGray = Color(0xFFF0F4FA);
-
-// Path menu detail Outlet (konfigurasi/MasterStore) — harus match dengan
-// nilai di m_menu_detail_pos.path di DB.
-const String _pathMasterStore = 'konfigurasi/MasterStore';
 
 enum _SettingType { none, outlet }
 
@@ -17,19 +14,20 @@ enum _SettingType { none, outlet }
 /// dirender setelah salah satu menu di sidebar di-tap. Pola sama
 /// persis dengan LaporanScreen.
 ///
-/// Menu Outlet ditampilkan hanya jika user punya is_view=1 DAN is_edit=1
-/// pada 'konfigurasi/MasterStore' (sesuai flow permission web:
-/// Konfigurasi - Master Outlet akses view & edit).
+/// Menu Outlet ditampilkan hanya jika [sessionLoaded] == true DAN user
+/// punya is_view=1 + is_edit=1 pada 'konfigurasi/MasterStore' (fail-closed F1-4).
 class PengaturanScreen extends StatefulWidget {
   final List<int> outlets;
   final List<String> menus;    // path/link dengan is_view=1 (dari login API)
   final List<String> editable; // path detail menu dengan is_edit=1
+  final bool sessionLoaded;
 
   const PengaturanScreen({
     super.key,
     required this.outlets,
     this.menus = const [],
     this.editable = const [],
+    this.sessionLoaded = true,
   });
 
   @override
@@ -39,16 +37,33 @@ class PengaturanScreen extends StatefulWidget {
 class _PengaturanScreenState extends State<PengaturanScreen> {
   _SettingType _selected = _SettingType.none;
 
-  // Outlet: butuh is_view=1 (ada di menus) DAN is_edit=1 (ada di editable).
-  // Sebelum session dimuat (menus kosong karena default const []),
-  // anggap enabled sementara agar tidak ada flicker.
-  bool get _hasOutletAccess =>
-      widget.menus.isEmpty ||
-      (widget.menus.contains(_pathMasterStore) &&
-          widget.editable.contains(_pathMasterStore));
+  // Fail-closed F1-4: loading & loaded-empty tidak pernah memberi akses.
+  bool get _hasOutletAccess => AccessControl.hasOutletSettingAccess(
+        widget.menus,
+        widget.editable,
+        sessionLoaded: widget.sessionLoaded,
+      );
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.sessionLoaded) {
+      return Container(
+        color: _bgGray,
+        alignment: Alignment.center,
+        child: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: _blue),
+            SizedBox(height: 12),
+            Text(
+              'Memuat hak akses...',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -95,7 +110,9 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
   Widget _buildContent() {
     switch (_selected) {
       case _SettingType.outlet:
-        return OutletSettingScreen(outlets: widget.outlets);
+        return _hasOutletAccess
+            ? OutletSettingScreen(outlets: widget.outlets)
+            : _buildEmptyState();
       case _SettingType.none:
         return _buildEmptyState();
     }

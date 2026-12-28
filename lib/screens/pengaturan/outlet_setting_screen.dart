@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../services/session_service.dart';
 import '../../services/store_service.dart';
+import '../../utils/access_control.dart';
 
 const Color _navy = Color(0xFF0D1B3E);
 const Color _blue = Color(0xFF2563EB);
@@ -20,6 +22,7 @@ class OutletSettingScreen extends StatefulWidget {
 class _OutletSettingScreenState extends State<OutletSettingScreen> {
   bool _loading = true;
   bool _saving = false;
+  bool _accessDenied = false;
   String? _error;
 
   List<Map<String, dynamic>> _stores = [];
@@ -58,6 +61,22 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
     });
 
     try {
+      final session = await SessionService.getSession();
+      final menus = List<String>.from(session['menus'] ?? []);
+      final editable = List<String>.from(session['editable'] ?? []);
+      if (!AccessControl.hasOutletSettingAccess(
+        menus,
+        editable,
+        sessionLoaded: true,
+      )) {
+        if (!mounted) return;
+        setState(() {
+          _accessDenied = true;
+          _loading = false;
+        });
+        return;
+      }
+
       final stores = await StoreService.getOutletSettings();
       if (!mounted) return;
       if (stores.isNotEmpty) {
@@ -167,6 +186,13 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
   Widget build(BuildContext context) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator(color: _blue));
+    }
+
+    if (_accessDenied) {
+      return const AccessDeniedView(
+        featureName: 'Pengaturan Outlet',
+        showBackButton: false,
+      );
     }
 
     if (_error != null) {

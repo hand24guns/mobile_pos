@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../services/session_service.dart';
 import '../services/store_service.dart';
 import '../services/report_service.dart';
+import '../utils/access_control.dart';
 import 'invoice_list_screen.dart';
 
 // ─── Palette (sama dengan home_screen) ──────────────────────
@@ -23,6 +24,8 @@ class LaporanPembayaranScreen extends ConsumerStatefulWidget {
 class _LaporanPembayaranScreenState
     extends ConsumerState<LaporanPembayaranScreen> {
   bool _isLoading = false;
+  bool _accessDenied = false;
+  bool _canOpenInvoiceList = false;
   List<int> _outlets = [];
 
   // Filter outlet:
@@ -50,13 +53,41 @@ class _LaporanPembayaranScreenState
 
   Future<void> _loadInitialData() async {
     setState(() => _isLoading = true);
-    await _loadStoresAndPermissions();
+    final allowed = await _loadStoresAndPermissions();
+    if (!allowed || !mounted) {
+      if (mounted) setState(() => _isLoading = false);
+      return;
+    }
     await _fetchData();
   }
 
-  Future<void> _loadStoresAndPermissions() async {
+  Future<bool> _loadStoresAndPermissions() async {
     try {
       final session = await SessionService.getSession();
+      final menus = List<String>.from(session['menus'] ?? []);
+      final canViewRekap = AccessControl.hasRekapBayarAccess(
+        menus,
+        sessionLoaded: true,
+      );
+      final canViewInvoice = AccessControl.hasInvoiceAccess(
+        menus,
+        sessionLoaded: true,
+      );
+
+      if (!canViewRekap) {
+        if (mounted) {
+          setState(() {
+            _accessDenied = true;
+            _canOpenInvoiceList = false;
+          });
+        }
+        return false;
+      }
+
+      if (mounted) {
+        setState(() => _canOpenInvoiceList = canViewInvoice);
+      }
+
       final sessionOutlets = List<int>.from(session['outlets'] ?? []);
       final userId = session['user_id'] is int
           ? session['user_id'] as int
@@ -82,7 +113,7 @@ class _LaporanPembayaranScreenState
         accessible.add(<String, dynamic>{'id': id, 'nama': nama});
       }
 
-      if (!mounted) return;
+      if (!mounted) return false;
 
       setState(() {
         _stores = accessible;
@@ -97,8 +128,10 @@ class _LaporanPembayaranScreenState
           _selectedStoreId = null; // Semua Outlet
         }
       });
+      return true;
     } catch (_) {
       // Gagal ambil nama store
+      return true;
     }
   }
 
@@ -298,10 +331,9 @@ class _LaporanPembayaranScreenState
     return colors[index % colors.length];
   }
 
-  // Drill-down: buka Invoice List sudah ter-filter ke cara bayar ini +
-  // rentang tanggal yang sedang dipakai di laporan ini, supaya jumlah
-  // transaksi yang tampil konsisten dengan angka di baris yang di-tap.
+  // Drill-down: buka Invoice List hanya jika user punya izin PenjualanList (F1-4).
   void _openInvoiceList({required String caraBayar}) {
+    if (!_canOpenInvoiceList) return;
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => InvoiceListScreen(
@@ -318,6 +350,20 @@ class _LaporanPembayaranScreenState
 
   @override
   Widget build(BuildContext context) {
+    if (_accessDenied) {
+      return Scaffold(
+        backgroundColor: _bgGray,
+        body: Column(
+          children: [
+            _buildHeader(),
+            const Expanded(
+              child: AccessDeniedView(featureName: 'Rekap Pembayaran'),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Scaffold(
       backgroundColor: _bgGray,
       body: Column(
@@ -484,7 +530,9 @@ class _LaporanPembayaranScreenState
           final accent = _rowAccent(i);
 
           return GestureDetector(
-            onTap: () => _openInvoiceList(caraBayar: nama),
+            onTap: _canOpenInvoiceList
+                ? () => _openInvoiceList(caraBayar: nama)
+                : null,
             child: Container(
               decoration: BoxDecoration(
                 color: Colors.white,
@@ -561,9 +609,11 @@ class _LaporanPembayaranScreenState
                             fontSize: 14,
                           ),
                         ),
-                        const SizedBox(width: 4),
-                        Icon(Icons.chevron_right_rounded,
-                            size: 18, color: Colors.grey[350]),
+                        if (_canOpenInvoiceList) ...[
+                          const SizedBox(width: 4),
+                          Icon(Icons.chevron_right_rounded,
+                              size: 18, color: Colors.grey[350]),
+                        ],
                       ],
                     ),
                   ],

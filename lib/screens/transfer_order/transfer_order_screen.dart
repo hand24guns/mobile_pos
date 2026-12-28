@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import '../../services/session_service.dart';
 import '../../services/transfer_order_service.dart';
+import '../../utils/access_control.dart';
 import 'transfer_order_detail_screen.dart';
 
 const Color _navy = Color(0xFF0D1B3E);
@@ -19,6 +21,7 @@ class TransferOrderScreen extends StatefulWidget {
 
 class _TransferOrderScreenState extends State<TransferOrderScreen> {
   bool _isLoading = true;
+  bool _accessDenied = false;
   String? _errorMessage;
   List<Map<String, dynamic>> _allOrders = [];
   String _selectedFilter = 'all'; // 'all', 'DR' (menunggu), 'CO' (selesai)
@@ -45,8 +48,27 @@ class _TransferOrderScreenState extends State<TransferOrderScreen> {
     });
 
     try {
+      final session = await SessionService.getSession();
+      final menus = List<String>.from(session['menus'] ?? []);
+      final sessionOutlets = List<int>.from(session['outlets'] ?? []);
+      final effectiveOutlets =
+          sessionOutlets.isNotEmpty ? sessionOutlets : widget.outlets;
+
+      if (!AccessControl.hasTransferAccess(
+        menus,
+        effectiveOutlets,
+        sessionLoaded: true,
+      )) {
+        if (!mounted) return;
+        setState(() {
+          _accessDenied = true;
+          _isLoading = false;
+        });
+        return;
+      }
+
       final res = await TransferOrderService.getIncomingTransferOrders(
-        storeIds: widget.outlets,
+        storeIds: effectiveOutlets,
       );
 
       if (!mounted) return;
@@ -274,7 +296,9 @@ class _TransferOrderScreenState extends State<TransferOrderScreen> {
           ),
         ],
       ),
-      body: Column(
+      body: _accessDenied
+          ? const AccessDeniedView(featureName: 'Perpindahan Stok')
+          : Column(
         children: [
           // ── FILTER TABS (Semua / Menunggu Diterima / Selesai) ────
           _buildFilterTabs(),
