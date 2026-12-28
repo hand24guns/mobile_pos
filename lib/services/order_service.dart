@@ -294,7 +294,20 @@ class OrderService {
       };
     }
 
-    return _parseResponse(responseData);
+    final parsed = _parseResponse(responseData);
+    // F3: Jika response HTTP 200 kosong/terpotong/tidak memiliki field boolean
+    // `success` (mis. body rusak/HTML proxy setelah server commit), perlakukan
+    // sebagai status belum diketahui agar UI tidak menampilkan "Transaksi Gagal".
+    if (parsed.isEmpty || !parsed.containsKey('success')) {
+      return {
+        'success': false,
+        'ambiguous_network_error': true,
+        'client_tx_uuid': normalizedUuid,
+        'message':
+            'Respons server tidak dapat dibaca setelah pembayaran dikirim. Status transaksi belum dapat dipastikan.',
+      };
+    }
+    return parsed;
   }
 
   // ============================================================

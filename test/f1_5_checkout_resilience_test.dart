@@ -1,8 +1,28 @@
+import 'dart:convert';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:mobile_pos/screens/penjualan/penjualan_screen.dart';
+import 'package:mobile_pos/services/order_service.dart';
 import 'package:mobile_pos/services/pending_checkout_store.dart';
 import 'package:mobile_pos/widgets/unverified_checkout_lock_banner.dart';
+
+class _MockAdapter implements HttpClientAdapter {
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+  _MockAdapter(this.handler);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<List<int>>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
 
 void main() {
   group('F1 PendingCheckoutStore persistence & crash/kill recovery', () {
@@ -13,7 +33,7 @@ void main() {
     test('persists checkout UUID before send and recovers across app restart',
         () async {
       final prefs = await SharedPreferences.getInstance();
-      final record = PendingCheckoutRecord(
+      const record = PendingCheckoutRecord(
         clientTxUuid: 'f1000001-1111-4111-8111-111111111111',
         number: 'TBT261228.000101',
         storeId: 62,
@@ -48,7 +68,7 @@ void main() {
     test('ambiguous timeout status survives restart and blocks same-store new tx',
         () async {
       final prefs = await SharedPreferences.getInstance();
-      final sending = PendingCheckoutRecord(
+      const sending = PendingCheckoutRecord(
         clientTxUuid: 'f1000002-2222-4222-8222-222222222222',
         number: 'TBT261228.000102',
         storeId: 62,
@@ -282,6 +302,138 @@ void main() {
       expect(logs.first['client_tx_uuid'], rec.clientTxUuid);
       expect(logs.first['user_id'], 42);
       expect(logs.first['reason'], 'SPV Andi - sudah cek Invoice List kosong');
+    });
+  });
+
+  group('F3 Post-send / post-commit catch-all classification & malformed response',
+      () {
+    test('resolveCheckoutCatchAction routes post-send exception to verification',
+        () {
+      expect(
+        resolveCheckoutCatchAction(
+          requestDispatched: true,
+          definitiveServerRejection: false,
+        ),
+        CheckoutCatchAction.showUnknownStatusVerification,
+      );
+    });
+
+    test('resolveCheckoutCatchAction shows failure only for pre-send or definitive rejection',
+        () {
+      expect(
+        resolveCheckoutCatchAction(
+          requestDispatched: false,
+          definitiveServerRejection: false,
+        ),
+        CheckoutCatchAction.showDefinitiveFailure,
+      );
+      expect(
+        resolveCheckoutCatchAction(
+          requestDispatched: true,
+          definitiveServerRejection: true,
+        ),
+        CheckoutCatchAction.showDefinitiveFailure,
+      );
+    });
+
+    test(
+        'checkoutOrder treats truncated/malformed HTTP 200 body after commit as ambiguous and checkCheckoutStatus recovers invoice',
+        () async {
+      const txUuid = 'f3000001-1111-4111-8111-111111111111';
+      final adapter = _MockAdapter((opts) async {
+        final fields = <String, String>{};
+        if (opts.data is FormData) {
+          for (final e in (opts.data as FormData).fields) {
+            fields[e.key] = e.value;
+          }
+        }
+        if (fields['action'] == 'prosesBayar') {
+          // Simulasi server sudah commit namun respons HTTP 200 terpotong/rusak
+          return ResponseBody.fromString('{"success": tru', 200);
+        }
+        if (fields['action'] == 'cekStatusCheckout' &&
+            fields['client_tx_uuid'] == txUuid) {
+          return ResponseBody.fromString(
+            jsonEncode({
+              'success': true,
+              'found': true,
+              'status': 'committed',
+              'invoice_id': 9876,
+              'nomor_invoice': 'TBT261228.000999',
+              'kembalian': 2500,
+            }),
+            200,
+            headers: {
+              Headers.contentTypeHeader: [Headers.jsonContentType],
+            },
+          );
+        }
+        return ResponseBody.fromString('{}', 404);
+      });
+      final dio = Dio(BaseOptions(baseUrl: 'https://pos.aibipi.com/api'))
+        ..httpClientAdapter = adapter;
+
+      final checkoutRes = await OrderService.checkoutOrder(
+        number: 'TBT261228.000999',
+        caraBayarId: 1,
+        storeId: 62,
+        organisasiId: 76,
+        userId: 42,
+        salesTipeId: 1,
+        nominalBayar: 50000,
+        deviceToken: 'dev-f3',
+        clientTxUuid: txUuid,
+        dioOverride: dio,
+      );
+
+      expect(checkoutRes['success'], false);
+      expect(checkoutRes['ambiguous_network_error'], true);
+
+      // Verifikasi status menemukan invoice yang sudah commit di server
+      final statusRes = await OrderService.checkCheckoutStatus(
+        clientTxUuid: txUuid,
+        organisasiId: 76,
+        storeId: 62,
+        dioOverride: dio,
+      );
+      expect(statusRes['success'], true);
+      expect(statusRes['found'], true);
+      expect(statusRes['nomor_invoice'], 'TBT261228.000999');
+    });
+
+    test('checkoutOrder keeps definitive server rejection (success:false) as NOT ambiguous',
+        () async {
+      final adapter = _MockAdapter((opts) async {
+        return ResponseBody.fromString(
+          jsonEncode({
+            'success': false,
+            'message': 'Voucher sudah habis',
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          },
+        );
+      });
+      final dio = Dio(BaseOptions(baseUrl: 'https://pos.aibipi.com/api'))
+        ..httpClientAdapter = adapter;
+
+      final res = await OrderService.checkoutOrder(
+        number: 'TBT261228.001000',
+        caraBayarId: 1,
+        storeId: 62,
+        organisasiId: 76,
+        userId: 42,
+        salesTipeId: 1,
+        nominalBayar: 50000,
+        deviceToken: 'dev-f3',
+        clientTxUuid: 'f3000002-1111-4111-8111-111111111111',
+        dioOverride: dio,
+      );
+
+      expect(res['success'], false);
+      expect(res['ambiguous_network_error'], isNot(true));
+      expect(res['message'], 'Voucher sudah habis');
     });
   });
 }

@@ -16,6 +16,26 @@ String resolveCheckoutVoucherSnapshot({
   return activeVoucher;
 }
 
+/// Hasil klasifikasi exception pada alur checkout (F3).
+/// "Transaksi Gagal" HANYA boleh ditampilkan bila request terbukti belum
+/// terkirim atau ditolak server secara definitif.
+@visibleForTesting
+enum CheckoutCatchAction {
+  showDefinitiveFailure,
+  showUnknownStatusVerification,
+}
+
+@visibleForTesting
+CheckoutCatchAction resolveCheckoutCatchAction({
+  required bool requestDispatched,
+  required bool definitiveServerRejection,
+}) {
+  if (!requestDispatched || definitiveServerRejection) {
+    return CheckoutCatchAction.showDefinitiveFailure;
+  }
+  return CheckoutCatchAction.showUnknownStatusVerification;
+}
+
 extension PenjualanPaymentX on _PenjualanScreenState {
   // Cek apakah cara bayar yang dipilih adalah tunai (nama mengandung
   // cash/tunai). Logikanya sama dengan deteksi di PrinterHelper.
@@ -107,6 +127,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     }
 
     if (mounted) _setState(() => _isPaying = true);
+
+    bool requestDispatched = false;
+    bool definitiveServerRejection = false;
+    String? activeTxUuid;
+    PendingCheckoutRecord? activeSendingRecord;
 
     try {
       final confirm = await showDialog<bool>(
@@ -267,6 +292,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
       }
       final txUuid = _clientTxUuid;
+      activeTxUuid = txUuid;
 
       // F1: Persist UUID transaksi SEBELUM request checkout dikirim ke server
       // dengan status `sending`, agar tetap bertahan jika app di-kill / crash.
@@ -282,6 +308,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         voucher: activeVoucherSnapshot,
         updatedAt: DateTime.now().toIso8601String(),
       );
+      activeSendingRecord = sendingRecord;
       await PendingCheckoutStore.save(sendingRecord);
       _unverifiedCheckoutState = state.copyWith(
         items: List<CartItem>.unmodifiable(state.items),
@@ -290,6 +317,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       _unverifiedCheckoutVoucher = activeVoucherSnapshot;
       _unverifiedIsStartupRecovery = false;
       if (mounted) _setState(() => _pendingCheckoutRecord = sendingRecord);
+      if (!mounted) return;
 
       showDialog(
         context: context,
@@ -304,6 +332,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       try {
         final session = await SessionService.getSession();
 
+        // F3: Tandai bahwa request checkout segera dikirim ke server.
+        // Segala exception yang muncul setelah titik ini (termasuk pasca-commit)
+        // TIDAK boleh jatuh ke pesan "Transaksi Gagal".
+        requestDispatched = true;
         res = await OrderService.checkoutOrder(
           number: state.number,
           caraBayarId: state.caraBayarID,
@@ -333,8 +365,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           ongkir: ongkir,
           activeVoucherSnapshot: activeVoucherSnapshot,
         );
-      } else if (res['ambiguous_network_error'] == true) {
-        // F1: Tandai record persisten sebagai `ambiguous` (jangan dihapus sebelum diverifikasi).
+      } else if (res['ambiguous_network_error'] == true ||
+          !res.containsKey('success')) {
+        // F1/F2/F3: Tandai record persisten sebagai `ambiguous` & kunci keranjang.
         final ambiguousRecord = sendingRecord.copyWith(
           status: PendingCheckoutStatus.ambiguous,
           updatedAt: DateTime.now().toIso8601String(),
@@ -342,8 +375,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         await PendingCheckoutStore.save(ambiguousRecord);
         if (mounted) _setState(() => _pendingCheckoutRecord = ambiguousRecord);
 
-        // F1-2: Timeout/error jaringan pasca-kirim — JANGAN tampilkan "Transaksi Gagal"!
-        // Tampilkan dialog verifikasi status by client_tx_uuid.
+        // Timeout/error jaringan/respons tak pasti pasca-kirim — JANGAN tampilkan "Transaksi Gagal"!
         await _showCheckoutVerificationDialog(
           txUuid: txUuid,
           state: state,
@@ -354,6 +386,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         );
       } else {
         // Penolakan definitif dari server -> transaksi tidak tercatat, bersihkan UUID tersimpan.
+        definitiveServerRejection = true;
         await _clearUnverifiedCheckoutLock();
 
         // Jika gagal karena race condition / saldo poin berubah, reset redeem & refresh
@@ -367,11 +400,42 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         );
       }
     } catch (e) {
-      if (mounted) {
-        await _showErrorAlert(
-          'Gagal memproses transaksi: $e',
-          title: 'Transaksi Gagal',
+      // F3: Bedakan kegagalan sebelum kirim vs exception setelah request dikirim
+      // (termasuk exception yang terjadi setelah server commit).
+      final catchAction = resolveCheckoutCatchAction(
+        requestDispatched: requestDispatched,
+        definitiveServerRejection: definitiveServerRejection,
+      );
+      if (catchAction == CheckoutCatchAction.showUnknownStatusVerification &&
+          activeTxUuid != null &&
+          activeSendingRecord != null) {
+        final ambiguousRecord = activeSendingRecord.copyWith(
+          status: PendingCheckoutStatus.ambiguous,
+          updatedAt: DateTime.now().toIso8601String(),
         );
+        await PendingCheckoutStore.save(ambiguousRecord);
+        if (mounted) {
+          _setState(() => _pendingCheckoutRecord = ambiguousRecord);
+          await _showCheckoutVerificationDialog(
+            txUuid: activeTxUuid,
+            state: _unverifiedCheckoutState ?? state,
+            ongkir: ongkir,
+            activeVoucherSnapshot: activeVoucherSnapshot,
+            initialMessage:
+                'Terjadi gangguan setelah pembayaran dikirim ($e). Periksa status di server sebelum mencoba ulang.',
+          );
+        }
+      } else {
+        // Kegagalan terjadi sebelum request dikirim ke server -> aman bersihkan & tampilkan Gagal
+        if (!requestDispatched) {
+          await _clearUnverifiedCheckoutLock();
+        }
+        if (mounted) {
+          await _showErrorAlert(
+            'Gagal memproses transaksi: $e',
+            title: 'Transaksi Gagal',
+          );
+        }
       }
     } finally {
       if (mounted) _setState(() => _isPaying = false);
