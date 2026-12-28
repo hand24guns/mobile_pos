@@ -15,12 +15,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
     if (sku.isEmpty) return;
     final state = ref.read(penjualanProvider);
 
-    final data = await ProductService.searchProducts(
-      term: sku,
-      organisasiId: state.organisasiID,
-      salesTipeId: state.salesTipeID,
-      storeId: state.storeID,
-    );
+    final data = _isOfflineFirstMode
+        ? await LocalCartRepository.searchProducts(
+            storeId: state.storeID,
+            salesTipeId: state.salesTipeID,
+            term: sku,
+          )
+        : await ProductService.searchProducts(
+            term: sku,
+            organisasiId: state.organisasiID,
+            salesTipeId: state.salesTipeID,
+            storeId: state.storeID,
+          );
 
     if (data.isEmpty) {
       await _showWarningAlert(
@@ -60,12 +66,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
     try {
       final state = ref.read(penjualanProvider);
-      final cekData = await ProductService.checkPackage(
-        sku: sku,
-        organisasiId: state.organisasiID,
-        salesTipeId: state.salesTipeID,
-        storeId: state.storeID,
-      );
+      final cekData = _isOfflineFirstMode
+          ? await LocalCartRepository.checkPackage(
+              storeId: state.storeID,
+              salesTipeId: state.salesTipeID,
+              sku: sku,
+            )
+          : await ProductService.checkPackage(
+              sku: sku,
+              organisasiId: state.organisasiID,
+              salesTipeId: state.salesTipeID,
+              storeId: state.storeID,
+            );
 
       final isPackage =
           cekData['is_package'] == true || cekData['is_package'] == 1;
@@ -101,6 +113,35 @@ extension PenjualanProductsX on _PenjualanScreenState {
   Future<void> _doInsertProduk(String sku) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.addItem(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          if (localRes.kemasanReset) {
+            await _showKemasanResetWarning();
+          }
+          _focusSku();
+        } else {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal menambahkan produk',
+            title: 'Gagal Tambah Produk',
+          );
+        }
+        _skuController.clear();
+        return;
+      }
 
       final res = await CartService.addItem(
         number: state.number,
@@ -145,6 +186,37 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.addPackage(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+          isianDipilih: isianDipilih,
+          addonDipilih: addonDipilih,
+          keterangan: keterangan,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          if (localRes.kemasanReset) {
+            await _showKemasanResetWarning();
+          }
+          _focusSku();
+        } else {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal menambahkan produk package',
+            title: 'Gagal Tambah Package',
+          );
+        }
+        return;
+      }
 
       final res = await CartService.addPackage(
         number: state.number,
@@ -206,12 +278,18 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
     Map<String, dynamic> cekData = {};
     try {
-      cekData = await ProductService.checkPackage(
-        sku: item.kode,
-        organisasiId: state.organisasiID,
-        salesTipeId: state.salesTipeID,
-        storeId: state.storeID,
-      );
+      cekData = _isOfflineFirstMode
+          ? await LocalCartRepository.checkPackage(
+              storeId: state.storeID,
+              salesTipeId: state.salesTipeID,
+              sku: item.kode,
+            )
+          : await ProductService.checkPackage(
+              sku: item.kode,
+              organisasiId: state.organisasiID,
+              salesTipeId: state.salesTipeID,
+              storeId: state.storeID,
+            );
       if (cekData.isEmpty) throw Exception('Response cekPackage tidak valid');
     } catch (e) {
       debugPrint('[_editPackageItem] gagal ambil data package: $e');
@@ -267,6 +345,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
         isEditMode: true,
         onConfirm: (isianDipilih, addonDipilih, addonTotal, keterangan) {
           _doEditPackage(
+            rowId: item.id,
             sku: item.kode,
             oldPackagesNotes: item.packagesNotes!,
             isianDipilih: isianDipilih,
@@ -280,6 +359,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }
 
   Future<void> _doEditPackage({
+    required int rowId,
     required String sku,
     required String oldPackagesNotes,
     required List<Map<String, dynamic>> isianDipilih,
@@ -289,6 +369,33 @@ extension PenjualanProductsX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.editPackage(
+          storeId: state.storeID,
+          rowId: rowId,
+          salesTipeId: state.salesTipeID,
+          isianDipilih: isianDipilih,
+          addonDipilih: addonDipilih,
+          keterangan: keterangan,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          _showSuccessToast('Pilihan package berhasil diubah');
+        } else {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal mengubah package',
+            title: 'Gagal Ubah Package',
+          );
+        }
+        return;
+      }
 
       final res = await CartService.editPackage(
         number: state.number,
@@ -403,6 +510,13 @@ extension PenjualanProductsX on _PenjualanScreenState {
   // ============================================================
   Future<void> _refreshFromApi() async {
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      final snap = await LocalCartRepository.recalculateAndGetSnapshot(
+        storeId: state.storeID,
+      );
+      _applyLocalSnapshot(snap);
+      return;
+    }
     final hadRedeemBefore = state.redeemPoints;
 
     final itemsRes = await CartService.getCartItems(
@@ -524,6 +638,30 @@ extension PenjualanProductsX on _PenjualanScreenState {
     }
     try {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localCats = await LocalCartRepository.getImageCategories(
+          storeId: state.storeID,
+          salesTipeId: state.salesTipeID,
+        );
+        if (!mounted || reqId != _imageLoadRequestId) return;
+        final withImages = localCats
+            .map<Map<String, dynamic>>(
+              (cat) => {
+                'id': cat['id'] ?? 0,
+                'nama': cat['nama']?.toString() ?? '',
+                'produk': (cat['produk'] as List? ?? [])
+                    .whereType<Map>()
+                    .map<Map<String, dynamic>>((p) => Map<String, dynamic>.from(p))
+                    .where((p) => (p['image']?.toString() ?? '').isNotEmpty)
+                    .toList(),
+              },
+            )
+            .where((cat) => (cat['produk'] as List).isNotEmpty)
+            .toList();
+        _setState(() => _imageCategories = withImages);
+        return;
+      }
 
       final parsed = await _withRetry(
         () => ProductService.getImageProducts(

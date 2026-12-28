@@ -9,6 +9,26 @@ extension PenjualanCartX on _PenjualanScreenState {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.removeItem(
+          storeId: state.storeID,
+          rowId: item.id,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          if (localRes.kemasanReset) {
+            await _showKemasanResetWarning();
+          }
+        }
+        return;
+      }
+
       final delRes = await CartService.deleteItem(
         itemId: item.id,
         number: state.number,
@@ -44,6 +64,34 @@ extension PenjualanCartX on _PenjualanScreenState {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.updateQty(
+          storeId: state.storeID,
+          rowId: item.id,
+          qty: qty,
+        );
+        if (!localRes.success) {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal mengubah qty',
+            title: 'Gagal Ubah Qty',
+          );
+          return;
+        }
+        if (localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          if (localRes.kemasanReset) {
+            await _showKemasanResetWarning();
+          }
+        }
+        return;
+      }
 
       final resMap = await CartService.updateQty(
         itemId: item.id,
@@ -86,6 +134,20 @@ extension PenjualanCartX on _PenjualanScreenState {
     final state = ref.read(penjualanProvider);
     final item = state.items[index];
 
+    if (_isOfflineFirstMode) {
+      final localRes = await LocalCartRepository.updateItemNotes(
+        storeId: state.storeID,
+        rowId: item.id,
+        keterangan: keterangan,
+      );
+      _itemNotesControllers[index]?.dispose();
+      _itemNotesControllers.remove(index);
+      if (localRes.snapshot != null) {
+        _applyLocalSnapshot(localRes.snapshot!);
+      }
+      return;
+    }
+
     await CartService.updateItemNotes(
       itemId: item.id,
       number: state.number,
@@ -105,6 +167,13 @@ extension PenjualanCartX on _PenjualanScreenState {
   // MEMBER — Add Member Baru (bottom sheet)
   // ============================================================
   void _showAddMemberSheet() {
+    if (_isOfflineFirstMode && !ConnectivityService.instance.isOnline) {
+      _showWarningAlert(
+        'Tambah member baru membutuhkan koneksi internet. Anda tetap bisa mencari member yang sudah tersimpan di cache lokal.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
     final state = ref.read(penjualanProvider);
     showModalBottomSheet(
       context: context,
@@ -115,13 +184,51 @@ extension PenjualanCartX on _PenjualanScreenState {
         organisasiID: state.organisasiID,
         storeID: state.storeID,
         onSuccess: (memberID, display, nama, email) async {
+          // Upsert ke SQLite lokal agar langsung muncul di pencarian offline
+          final telpPart = display.contains(' - ')
+              ? display.split(' - ').last.trim()
+              : '';
+          unawaited(MasterSyncService.upsertLocalMember(
+            organisasiId: state.organisasiID,
+            dimBpId: memberID,
+            nama: nama,
+            telp: telpPart,
+            email: email,
+          ));
+
           // Set member ke state + field
           _memberController.text = display;
           ref
               .read(penjualanProvider.notifier)
               .setMember(memberID, nama, memberEmail: email);
 
-          // Recalculate diskon dengan member baru
+          if (_isOfflineFirstMode) {
+            await _runCartMutation(() async {
+              final localRes = await LocalCartRepository.setMember(
+                storeId: state.storeID,
+                organisasiId: state.organisasiID,
+                salesTipeId: state.salesTipeID,
+                memberId: memberID,
+                nama: nama,
+                telp: telpPart,
+                email: email,
+              );
+              if (localRes.snapshot != null) {
+                _applyLocalSnapshot(localRes.snapshot!);
+                if (!localRes.voucherValid &&
+                    localRes.voucherReason.isNotEmpty) {
+                  await _showWarningAlert(
+                    localRes.voucherReason,
+                    title: 'Voucher Dilepas',
+                  );
+                }
+              }
+            });
+            _showSuccessToast('Member "$nama" berhasil ditambahkan');
+            return;
+          }
+
+          // Recalculate diskon dengan member baru (mode online)
           await _runCartMutation(() async {
             final recalcRes = await CartService.recalculate(
               number: state.number,
@@ -152,6 +259,13 @@ extension PenjualanCartX on _PenjualanScreenState {
   void _showVoucherDialog() {
     if (_isCartLockedByUnverifiedCheckout) {
       _showUnverifiedLockReminder();
+      return;
+    }
+    if (_isOfflineFirstMode && !ConnectivityService.instance.isOnline) {
+      _showWarningAlert(
+        'Penggunaan voucher membutuhkan koneksi internet. Promo otomatis dan diskon grup member tetap aktif secara offline.',
+        title: 'Butuh Koneksi Internet',
+      );
       return;
     }
     final voucherController = TextEditingController();
@@ -248,6 +362,57 @@ extension PenjualanCartX on _PenjualanScreenState {
         return;
       }
 
+      if (_isOfflineFirstMode) {
+        if (!ConnectivityService.instance.isOnline) {
+          await _showWarningAlert(
+            'Validasi voucher membutuhkan koneksi internet.',
+            title: 'Butuh Koneksi Internet',
+          );
+          return;
+        }
+        final snapNow = await LocalCartRepository.recalculateAndGetSnapshot(
+          storeId: state.storeID,
+        );
+        final vRes = await OfflineCheckoutService.validateVoucherForLocalCart(
+          code: kode,
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          items: snapNow.items,
+          produkIdByRowId: snapNow.produkIdByRowId,
+        );
+        if (vRes['success'] == true && vRes['valid'] == true && vRes['voucher'] is Map) {
+          final vMap = Map<String, dynamic>.from(vRes['voucher'] as Map);
+          final appliedKode =
+              (vMap['kode'] ?? kode).toString().trim();
+          final localRes = await LocalCartRepository.setVoucher(
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            salesTipeId: state.salesTipeID,
+            voucherKode: appliedKode,
+            voucherMetadata: vMap,
+          );
+          if (localRes.snapshot != null) {
+            _applyLocalSnapshot(localRes.snapshot!);
+            if (!localRes.voucherValid) {
+              await _showWarningAlert(
+                localRes.voucherReason.isNotEmpty
+                    ? localRes.voucherReason
+                    : 'Voucher tidak dapat diterapkan pada keranjang saat ini.',
+                title: 'Voucher Tidak Berlaku',
+              );
+              return;
+            }
+          }
+          _showSuccessToast('Voucher $appliedKode berhasil diterapkan');
+        } else {
+          await _showWarningAlert(
+            vRes['message']?.toString() ?? 'Voucher tidak valid',
+            title: 'Voucher Tidak Berlaku',
+          );
+        }
+        return;
+      }
+
       final res = await CartService.checkVoucher(
         code: kode,
         number: state.number,
@@ -310,6 +475,22 @@ extension PenjualanCartX on _PenjualanScreenState {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.setVoucher(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          voucherKode: '',
+        );
+        if (localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+        } else {
+          _setState(() => _activeVoucher = '');
+        }
+        _showInfoToast('Voucher dilepas');
+        return;
+      }
+
       await CartService.resetDiscount(
         number: state.number,
         deviceToken: _deviceToken,
@@ -335,6 +516,13 @@ extension PenjualanCartX on _PenjualanScreenState {
   // RETUR
   // ============================================================
   void _showReturDialog() {
+    if (_isOfflineFirstMode && !ConnectivityService.instance.isOnline) {
+      _showWarningAlert(
+        'Transaksi retur membutuhkan koneksi internet untuk validasi batas 48 jam dan invoice asal.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
     final returController = TextEditingController();
     showDialog(
       context: context,
@@ -615,6 +803,30 @@ extension PenjualanCartX on _PenjualanScreenState {
       final state = ref.read(penjualanProvider);
       final item = state.items[index];
 
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.setItemFree(
+          storeId: state.storeID,
+          rowId: item.id,
+          isFree: isFree,
+          freeReason: reason,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+        } else {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal mengubah status gratis',
+            title: 'Gagal Ubah Status Gratis',
+          );
+        }
+        return;
+      }
+
       final resMap = await CartService.setItemFree(
         itemId: item.id,
         number: state.number,
@@ -696,12 +908,18 @@ extension PenjualanCartX on _PenjualanScreenState {
 
             try {
               final state = ref.read(penjualanProvider);
-              final data = await ProductService.searchProducts(
-                term: term,
-                organisasiId: state.organisasiID,
-                salesTipeId: state.salesTipeID,
-                storeId: state.storeID,
-              );
+              final data = _isOfflineFirstMode
+                  ? await LocalCartRepository.searchProducts(
+                      storeId: state.storeID,
+                      salesTipeId: state.salesTipeID,
+                      term: term,
+                    )
+                  : await ProductService.searchProducts(
+                      term: term,
+                      organisasiId: state.organisasiID,
+                      salesTipeId: state.salesTipeID,
+                      storeId: state.storeID,
+                    );
 
               if (data.isEmpty) {
                 setSheetState(() => isSearching = false);
@@ -976,6 +1194,36 @@ extension PenjualanCartX on _PenjualanScreenState {
   }) async {
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+
+      if (_isOfflineFirstMode) {
+        final localRes = await LocalCartRepository.addItemNewRow(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          sku: sku,
+          salesTipeId: state.salesTipeID,
+          qty: qty,
+          isFree: isFree,
+          freeReason: reason,
+        );
+        if (localRes.success && localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+          if (localRes.kemasanReset) {
+            await _showKemasanResetWarning();
+          }
+        } else {
+          await _showErrorAlert(
+            localRes.message ?? 'Gagal menambah item',
+            title: 'Gagal Tambah Item',
+          );
+        }
+        return;
+      }
 
       final res = await CartService.insertItemNewRow(
         number: state.number,

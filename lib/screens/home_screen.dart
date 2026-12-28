@@ -10,6 +10,9 @@ import 'invoice_list_screen.dart';
 import 'laporan_pembayaran_screen.dart';
 import 'login_screen.dart';
 import 'printer_screen.dart';
+import 'sync_queue_screen.dart';
+import 'offline_quarantine_screen.dart';
+import '../local/sync_engine.dart';
 import 'adjustment_screen.dart';
 import 'laporan_screen.dart';
 import 'pengaturan_screen.dart';
@@ -660,6 +663,53 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ),
               // Action buttons
+              StreamBuilder<SyncQueueSummary>(
+                stream: SyncEngine.instance.onSummaryChanged,
+                initialData: SyncEngine.instance.latestSummary,
+                builder: (ctx, snap) {
+                  final sum = snap.data ?? SyncEngine.instance.latestSummary;
+                  final count = sum.attentionCount;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Badge(
+                      isLabelVisible: count > 0 || sum.authRequired,
+                      label: Text(sum.authRequired ? '!' : '$count'),
+                      backgroundColor: (sum.authRequired ||
+                              sum.quarantinedCount > 0 ||
+                              sum.failedCount > 0)
+                          ? Colors.redAccent
+                          : Colors.orange.shade700,
+                      child: _HeaderIconBtn(
+                        icon: Icons.sync_rounded,
+                        label: 'Sync',
+                        onTap: () => _pushAndRecheckPrinter(
+                          SyncQueueScreen(
+                            storeId: _outlets.isNotEmpty ? _outlets.first : null,
+                          ),
+                        ),
+                        isTablet: isTablet,
+                      ),
+                    ),
+                  );
+                },
+              ),
+              if (AccessControl.hasOfflineQuarantineReviewAccess(
+                _menus,
+                _editable,
+                sessionLoaded: _sessionLoaded,
+              )) ...[
+                _HeaderIconBtn(
+                  icon: Icons.gpp_maybe_outlined,
+                  label: 'Karantina',
+                  onTap: () => _pushAndRecheckPrinter(
+                    OfflineQuarantineScreen(
+                      storeId: _outlets.isNotEmpty ? _outlets.first : null,
+                    ),
+                  ),
+                  isTablet: isTablet,
+                ),
+                const SizedBox(width: 8),
+              ],
               _HeaderIconBtn(
                 icon: Icons.print_rounded,
                 label: 'Printer',

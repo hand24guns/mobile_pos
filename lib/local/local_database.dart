@@ -13,7 +13,7 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   static const String dbFileName = 'mobile_pos_offline.db';
-  static const int schemaVersion = 1;
+  static const int schemaVersion = 2;
 
   Database? _db;
   Future<Database?>? _initFuture;
@@ -55,9 +55,12 @@ class LocalDatabase {
         onConfigure: configureDatabase,
         onCreate: (Database db, int version) async {
           await createSchemaV1(db);
+          await upgradeV1ToV2(db);
         },
         onUpgrade: (Database db, int oldVersion, int newVersion) async {
-          // Schema v1 — migrasi versi mendatang ditambahkan secara additive di sini.
+          if (oldVersion < 2) {
+            await upgradeV1ToV2(db);
+          }
         },
       );
 
@@ -584,6 +587,99 @@ class LocalDatabase {
     );
 
     await batch.commit(noResult: true);
+  }
+
+  /// Helper aditif idempoten: tambahkan kolom hanya jika belum ada di tabel.
+  static Future<void> _addColumnIfMissing(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final cols = await db.rawQuery('PRAGMA table_info($table)');
+    final exists = cols.any(
+      (c) => (c['name'] ?? '').toString().toLowerCase() == column.toLowerCase(),
+    );
+    if (!exists) {
+      await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
+    }
+  }
+
+  /// Migrasi aditif & idempoten v1 -> v2 (Fase 2B / F2-1):
+  /// - Tambah kolom `tipe_promo` di `local_promos` dan `harga_fix` di `local_promo_items`
+  ///   agar parity penuh dengan promo fixed_price & nominal backend.
+  /// - Tambah `quarantine_id`, `quarantine_status`, `clock_skew_audit_json` di `local_invoices`.
+  /// - Tambah tabel `local_series_leases` (reservasi blok 50 nomor dari server)
+  ///   dan `local_clock_audit_log` (audit lompatan jam & pemulihan high-water mark).
+  static Future<void> upgradeV1ToV2(Database db) async {
+    await _addColumnIfMissing(
+      db,
+      'local_promos',
+      'tipe_promo',
+      "TEXT NOT NULL DEFAULT 'percentage'",
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_promo_items',
+      'harga_fix',
+      'REAL',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_invoices',
+      'quarantine_id',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_invoices',
+      'quarantine_status',
+      'TEXT',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_invoices',
+      'clock_skew_audit_json',
+      'TEXT',
+    );
+
+    final batch = db.batch();
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS local_series_leases (
+        base_url TEXT NOT NULL DEFAULT '',
+        store_id INTEGER NOT NULL,
+        date_ymd TEXT NOT NULL,
+        device_code TEXT NOT NULL,
+        lease_id INTEGER NOT NULL DEFAULT 0,
+        series_start INTEGER NOT NULL DEFAULT 1,
+        series_end INTEGER NOT NULL DEFAULT 0,
+        block_size INTEGER NOT NULL DEFAULT 50,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (base_url, store_id, date_ymd, device_code)
+      )
+    ''');
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS local_clock_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        device_ms INTEGER NOT NULL,
+        effective_ms INTEGER NOT NULL,
+        offset_ms INTEGER NOT NULL,
+        high_water_ms INTEGER,
+        detail TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      )
+    ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_local_clock_audit_time ON local_clock_audit_log (created_at DESC)',
+    );
+    await batch.commit(noResult: true);
+  }
+
+  /// Helper untuk inisialisasi schema penuh (v1 + v2) di unit test (`sqflite_common_ffi`).
+  static Future<void> createLatestSchema(Database db) async {
+    await createSchemaV1(db);
+    await upgradeV1ToV2(db);
   }
 
   /// Helper key-value untuk `local_app_meta` (aman dipanggil walau DB belum siap).

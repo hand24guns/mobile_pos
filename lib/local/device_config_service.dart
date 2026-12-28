@@ -639,6 +639,34 @@ class DeviceConfigService {
           serverLastSeries: serverLastSeries,
           baseUrl: scopedUrl,
         );
+
+        // F2-1 + F2-2: Simpan blok lease seri 50 nomor dari server jika tersedia
+        final rawLease = data['series_lease'];
+        if (rawLease is Map) {
+          final lease = SeriesLeaseInfo.fromMap(
+            Map<String, dynamic>.from(rawLease),
+          );
+          if (lease.seriesEnd > 0) {
+            await LocalInvoiceNumberGenerator.saveSeriesLease(
+              db: txn,
+              storeId: storeId,
+              lease: SeriesLeaseInfo(
+                leaseId: lease.leaseId,
+                dateYmd: lease.dateYmd.isNotEmpty ? lease.dateYmd : dateYmd,
+                deviceCode: lease.deviceCode.isNotEmpty
+                    ? lease.deviceCode
+                    : deviceCode,
+                seriesStart: lease.seriesStart,
+                seriesEnd: lease.seriesEnd,
+                blockSize: lease.blockSize,
+              ),
+              baseUrl: scopedUrl,
+            );
+            if (lease.seriesStart - 1 > mergedSeries) {
+              mergedSeries = lease.seriesStart - 1;
+            }
+          }
+        }
       });
       persisted = true;
     } catch (e) {
@@ -685,6 +713,72 @@ class DeviceConfigService {
       lastSeriesToday: mergedSeries,
       dateYmd: dateYmd,
     );
+  }
+
+  /// F2-1 + F2-2: Top-up blok reservasi seri (default 50 nomor) di server
+  /// saat sisa seri di lease lokal < 10 atau ganti hari. Best-effort & aman
+  /// dipanggil di background tanpa mengganggu alur kasir.
+  static Future<SeriesLeaseInfo?> reserveSeriesBlockIfNeeded({
+    required int storeId,
+    required int currentSeries,
+    String? dateYmd,
+    bool forceNew = false,
+    Dio? dioOverride,
+    String? deviceTokenOverride,
+    String? baseUrlOverride,
+  }) async {
+    if (storeId <= 0) return null;
+    try {
+      final scopedUrl = (baseUrlOverride ?? ApiService.baseUrl).trim();
+      final deviceToken =
+          (deviceTokenOverride ?? await _safeGetDeviceToken()).trim();
+      if (deviceToken.isEmpty) return null;
+
+      final targetDateYmd = (dateYmd != null && isValidDateYmd(dateYmd))
+          ? dateYmd.trim()
+          : ClockService.formatWibDateYmd(ClockService.instance.effectiveNow());
+
+      final dio = dioOverride ?? ApiService.getDio();
+      final response = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'reserveDeviceSeriesBlock',
+          'store_id': storeId.toString(),
+          'device_token': deviceToken,
+          'date_ymd': targetDateYmd,
+          'current_series': currentSeries.toString(),
+          'min_remaining':
+              LocalInvoiceNumberGenerator.leaseTopUpThreshold.toString(),
+          if (forceNew) 'force_new': '1',
+        }),
+      );
+
+      final parsed = _parseResponseMap(response.data);
+      if (parsed == null || parsed['success'] != true) return null;
+      final rawLease = parsed['series_lease'];
+      if (rawLease is! Map) return null;
+
+      final lease = SeriesLeaseInfo.fromMap(
+        Map<String, dynamic>.from(rawLease),
+      );
+      if (lease.seriesEnd <= 0) return null;
+
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db != null) {
+        await db.transaction((txn) async {
+          await LocalInvoiceNumberGenerator.saveSeriesLease(
+            db: txn,
+            storeId: storeId,
+            lease: lease,
+            baseUrl: scopedUrl,
+          );
+        });
+      }
+      return lease;
+    } catch (e) {
+      debugPrint('[DeviceConfigService] reserveSeriesBlockIfNeeded skip: $e');
+      return null;
+    }
   }
 
   static Future<void> _markDeviceInactiveLocally(

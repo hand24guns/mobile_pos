@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
+import '../local/sync_engine.dart';
 import 'api_service.dart';
 import 'session_service.dart';
 
@@ -130,6 +132,9 @@ class AuthService {
           menus: menus,
           editable: editable,
         );
+        if (saveSessionOverride == null) {
+          unawaited(SyncEngine.instance.onReauthenticated());
+        }
       }
 
       return responseData;

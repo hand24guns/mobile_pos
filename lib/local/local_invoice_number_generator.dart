@@ -4,12 +4,50 @@ import '../services/api_service.dart';
 import 'clock_service.dart';
 import 'local_database.dart';
 
+class SeriesLeaseInfo {
+  final int leaseId;
+  final String dateYmd;
+  final String deviceCode;
+  final int seriesStart;
+  final int seriesEnd;
+  final int blockSize;
+
+  const SeriesLeaseInfo({
+    required this.leaseId,
+    required this.dateYmd,
+    required this.deviceCode,
+    required this.seriesStart,
+    required this.seriesEnd,
+    required this.blockSize,
+  });
+
+  int remainingAfter(int lastSeries) {
+    final floor = math.max(lastSeries, seriesStart - 1);
+    return math.max(0, seriesEnd - floor);
+  }
+
+  factory SeriesLeaseInfo.fromMap(Map<String, dynamic> map) {
+    int pInt(dynamic v, int fb) =>
+        v is num ? v.toInt() : (int.tryParse(v?.toString() ?? '') ?? fb);
+    return SeriesLeaseInfo(
+      leaseId: pInt(map['lease_id'], 0),
+      dateYmd: (map['date_ymd'] ?? '').toString().trim(),
+      deviceCode: (map['device_code'] ?? '').toString().trim().toUpperCase(),
+      seriesStart: pInt(map['series_start'], 1),
+      seriesEnd: pInt(map['series_end'], 0),
+      blockSize: pInt(map['block_size'], 50),
+    );
+  }
+}
+
 class AllocatedInvoiceNumber {
   final String number;
   final String storeKode;
   final String dateYmd;
   final String deviceCode;
   final int series;
+  final int leaseEnd;
+  final bool needsLeaseTopUp;
 
   const AllocatedInvoiceNumber({
     required this.number,
@@ -17,6 +55,8 @@ class AllocatedInvoiceNumber {
     required this.dateYmd,
     required this.deviceCode,
     required this.series,
+    this.leaseEnd = 0,
+    this.needsLeaseTopUp = false,
   });
 }
 
@@ -92,6 +132,88 @@ class LocalInvoiceNumberGenerator {
     return mergedSeries;
   }
 
+  static const int leaseTopUpThreshold = 10;
+
+  /// Simpan atau perbarui blok reservasi seri dari server ke `local_series_leases`
+  /// dan pastikan counter lokal minimal berada di `series_start - 1`.
+  static Future<void> saveSeriesLease({
+    required DatabaseExecutor db,
+    required int storeId,
+    required SeriesLeaseInfo lease,
+    String? baseUrl,
+  }) async {
+    if (lease.seriesEnd <= 0 || lease.dateYmd.isEmpty || lease.deviceCode.isEmpty) {
+      return;
+    }
+    final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+    final normalizedCode = lease.deviceCode.trim().toUpperCase();
+
+    final existing = await db.query(
+      'local_series_leases',
+      columns: ['series_end'],
+      where:
+          'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+      whereArgs: [scopedUrl, storeId, lease.dateYmd, normalizedCode],
+      limit: 1,
+    );
+    final prevEnd = existing.isNotEmpty
+        ? ((existing.first['series_end'] as num?)?.toInt() ?? 0)
+        : 0;
+
+    if (lease.seriesEnd >= prevEnd) {
+      await db.insert(
+        'local_series_leases',
+        {
+          'base_url': scopedUrl,
+          'store_id': storeId,
+          'date_ymd': lease.dateYmd,
+          'device_code': normalizedCode,
+          'lease_id': lease.leaseId,
+          'series_start': lease.seriesStart,
+          'series_end': lease.seriesEnd,
+          'block_size': lease.blockSize,
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+
+    // Pastikan counter tidak pernah berada di bawah awal blok lease baru
+    await syncCounterAtLeast(
+      db: db,
+      storeId: storeId,
+      dateYmd: lease.dateYmd,
+      deviceCode: normalizedCode,
+      serverLastSeries: math.max(0, lease.seriesStart - 1),
+      baseUrl: scopedUrl,
+    );
+  }
+
+  /// Baca blok lease aktif di SQLite lokal untuk `(storeId, dateYmd, deviceCode)`.
+  static Future<SeriesLeaseInfo?> getSeriesLease({
+    required DatabaseExecutor db,
+    required int storeId,
+    required String dateYmd,
+    required String deviceCode,
+    String? baseUrl,
+  }) async {
+    try {
+      final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+      final normalizedCode = deviceCode.trim().toUpperCase();
+      final rows = await db.query(
+        'local_series_leases',
+        where:
+            'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+        whereArgs: [scopedUrl, storeId, dateYmd, normalizedCode],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      return SeriesLeaseInfo.fromMap(Map<String, dynamic>.from(rows.first));
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Preview nomor invoice berikutnya secara read-only (tanpa increment counter).
   /// Mengembalikan `null` bila SQLite belum tersedia atau device belum terdaftar.
   static Future<String?> previewNextNumber({
@@ -133,12 +255,21 @@ class LocalInvoiceNumberGenerator {
     final lastSeries = counterRows.isNotEmpty
         ? ((counterRows.first['last_series'] as num?)?.toInt() ?? 0)
         : 0;
+    final lease = await getSeriesLease(
+      db: db,
+      storeId: storeId,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      baseUrl: scopedUrl,
+    );
+    final floorSeries =
+        lease != null ? math.max(lastSeries, lease.seriesStart - 1) : lastSeries;
 
     return formatInvoiceNumber(
       storeKode: storeKode,
       dateYmd: dateYmd,
       deviceCode: deviceCode,
-      series: lastSeries + 1,
+      series: floorSeries + 1,
     );
   }
 
@@ -188,7 +319,16 @@ class LocalInvoiceNumberGenerator {
     final currentLast = counterRows.isNotEmpty
         ? ((counterRows.first['last_series'] as num?)?.toInt() ?? 0)
         : 0;
-    final nextSeries = currentLast + 1;
+    final lease = await getSeriesLease(
+      db: txn,
+      storeId: storeId,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      baseUrl: scopedUrl,
+    );
+    final effectiveLast =
+        lease != null ? math.max(currentLast, lease.seriesStart - 1) : currentLast;
+    final nextSeries = effectiveLast + 1;
 
     await txn.insert(
       'local_device_counters',
@@ -210,12 +350,18 @@ class LocalInvoiceNumberGenerator {
       series: nextSeries,
     );
 
+    final leaseEnd = lease?.seriesEnd ?? 0;
+    final needsTopUp =
+        leaseEnd == 0 || (leaseEnd - nextSeries) < leaseTopUpThreshold;
+
     return AllocatedInvoiceNumber(
       number: number,
       storeKode: storeKode,
       dateYmd: dateYmd,
       deviceCode: deviceCode,
       series: nextSeries,
+      leaseEnd: leaseEnd,
+      needsLeaseTopUp: needsTopUp,
     );
   }
 }

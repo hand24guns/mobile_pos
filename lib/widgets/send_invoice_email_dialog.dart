@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import '../local/offline_checkout_service.dart';
+import '../local/sync_engine.dart';
+import '../services/connectivity_service.dart';
 import '../services/order_service.dart';
 import '../services/pos_data_service.dart';
 
 /// Menampilkan popup input alamat email untuk mengirim invoice beserta lampiran PDF.
 /// Mengembalikan alamat email tujuan (termasking bila menggunakan email terdaftar member)
-/// jika berhasil terkirim, atau `null` jika dibatalkan.
+/// jika berhasil terkirim, `'queued:<target>'` bila masuk antrean offline, atau `null` jika dibatalkan.
 Future<String?> showSendInvoiceEmailDialog({
   required BuildContext context,
   required String invoiceNumber,
@@ -15,6 +18,9 @@ Future<String?> showSendInvoiceEmailDialog({
   String initialEmail = '',
   String memberEmailMasked = '',
   bool hasMemberEmail = false,
+  int localInvoiceId = 0,
+  String clientTxUuid = '',
+  bool isPendingOffline = false,
 }) {
   return showDialog<String>(
     context: context,
@@ -28,6 +34,9 @@ Future<String?> showSendInvoiceEmailDialog({
       initialEmail: initialEmail,
       memberEmailMasked: memberEmailMasked,
       hasMemberEmail: hasMemberEmail,
+      localInvoiceId: localInvoiceId,
+      clientTxUuid: clientTxUuid,
+      isPendingOffline: isPendingOffline,
     ),
   );
 }
@@ -41,6 +50,9 @@ class _SendInvoiceEmailDialog extends StatefulWidget {
   final String initialEmail;
   final String memberEmailMasked;
   final bool hasMemberEmail;
+  final int localInvoiceId;
+  final String clientTxUuid;
+  final bool isPendingOffline;
 
   const _SendInvoiceEmailDialog({
     required this.invoiceNumber,
@@ -51,6 +63,9 @@ class _SendInvoiceEmailDialog extends StatefulWidget {
     required this.initialEmail,
     required this.memberEmailMasked,
     required this.hasMemberEmail,
+    this.localInvoiceId = 0,
+    this.clientTxUuid = '',
+    this.isPendingOffline = false,
   });
 
   @override
@@ -126,8 +141,68 @@ class _SendInvoiceEmailDialogState extends State<_SendInvoiceEmailDialog> {
       _errorMessage = null;
     });
 
+    // F2-1 Smart Email Queue: bila invoice merupakan transaksi offline-first yang
+    // belum selesai sync, tunggu singkat 3 detik bila online; bila belum ACK atau
+    // sedang offline, antrekan otomatis ke `local_notification_queue`.
+    String effectiveInvoiceNumber = widget.invoiceNumber;
+    if (widget.isPendingOffline || widget.localInvoiceId > 0) {
+      Map<String, dynamic>? localRow = await OfflineCheckoutService.findLocalInvoice(
+        widget.clientTxUuid.isNotEmpty
+            ? widget.clientTxUuid
+            : widget.invoiceNumber,
+      );
+      String localStatus = (localRow?['sync_status'] ?? '').toString();
+      bool isSynced =
+          localStatus == 'synced' || localStatus == 'synced_with_warning';
+
+      if (!isSynced &&
+          ConnectivityService.instance.isOnline &&
+          widget.clientTxUuid.isNotEmpty) {
+        final waited = await SyncEngine.instance.waitForInvoiceSync(
+          widget.clientTxUuid,
+          timeout: const Duration(seconds: 3),
+        );
+        if (waited != null) {
+          localRow = waited;
+          localStatus = (waited['sync_status'] ?? '').toString();
+          isSynced =
+              localStatus == 'synced' || localStatus == 'synced_with_warning';
+        }
+      }
+
+      if (!isSynced) {
+        final localId = widget.localInvoiceId > 0
+            ? widget.localInvoiceId
+            : ((localRow?['local_id'] as num?)?.toInt() ?? 0);
+        final uuid = widget.clientTxUuid.isNotEmpty
+            ? widget.clientTxUuid
+            : (localRow?['client_tx_uuid'] ?? '').toString();
+        final queued = await OfflineCheckoutService.enqueueManualEmail(
+          localInvoiceId: localId,
+          clientTxUuid: uuid,
+          storeId: widget.storeId,
+          organisasiId: widget.organisasiId,
+          recipientEmail: _useRegisteredMemberEmail ? '' : targetEmail,
+          memberId: widget.memberId,
+        );
+        if (!mounted) return;
+        if (queued) {
+          final maskedTarget = _useRegisteredMemberEmail
+              ? (_effectiveMaskedMemberEmail.isNotEmpty
+                  ? _effectiveMaskedMemberEmail
+                  : 'email terdaftar member')
+              : PosDataService.maskEmail(targetEmail);
+          Navigator.pop(context, 'queued:$maskedTarget');
+          return;
+        }
+      } else {
+        final srvKode = (localRow?['server_kode'] ?? '').toString().trim();
+        if (srvKode.isNotEmpty) effectiveInvoiceNumber = srvKode;
+      }
+    }
+
     final res = await OrderService.sendInvoiceEmail(
-      invoiceNumber: widget.invoiceNumber,
+      invoiceNumber: effectiveInvoiceNumber,
       storeId: widget.storeId,
       organisasiId: widget.organisasiId,
       memberId: widget.memberId,

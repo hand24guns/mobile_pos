@@ -144,7 +144,18 @@ extension PenjualanAksiX on _PenjualanScreenState {
   Future<void> _clearRedeemPoints() async {
     ref.read(penjualanProvider.notifier).setRedeemPoints(0);
     await _runCartMutation(() async {
-      await _refreshFromApi();
+      if (_isOfflineFirstMode) {
+        final st = ref.read(penjualanProvider);
+        final localRes = await LocalCartRepository.setRedeemPoints(
+          storeId: st.storeID,
+          organisasiId: st.organisasiID,
+          salesTipeId: st.salesTipeID,
+          redeemPoints: 0,
+        );
+        if (localRes.snapshot != null) _applyLocalSnapshot(localRes.snapshot!);
+      } else {
+        await _refreshFromApi();
+      }
     });
     _showInfoToast('Redeem poin dihapus');
     _focusSku();
@@ -154,6 +165,14 @@ extension PenjualanAksiX on _PenjualanScreenState {
   Future<void> _showRedeemPointDialog() async {
     final state = ref.read(penjualanProvider);
     if (!state.loyaltyActive) return;
+
+    if (_isOfflineFirstMode && !ConnectivityService.instance.isOnline) {
+      await _showWarningAlert(
+        'Redeem poin membutuhkan koneksi internet agar saldo poin terpotong secara atomik. Perolehan (earn) poin tetap berjalan secara offline.',
+        title: 'Butuh Koneksi Internet',
+      );
+      return;
+    }
 
     if (state.returSource.isNotEmpty) {
       await _showWarningAlert(
@@ -251,7 +270,20 @@ extension PenjualanAksiX on _PenjualanScreenState {
       final prevPts = ref.read(penjualanProvider).redeemPoints;
       ref.read(penjualanProvider.notifier).setRedeemPoints(result);
       await _runCartMutation(() async {
-        await _refreshFromApi();
+        if (_isOfflineFirstMode) {
+          final st = ref.read(penjualanProvider);
+          final localRes = await LocalCartRepository.setRedeemPoints(
+            storeId: st.storeID,
+            organisasiId: st.organisasiID,
+            salesTipeId: st.salesTipeID,
+            redeemPoints: result,
+          );
+          if (localRes.snapshot != null) {
+            _applyLocalSnapshot(localRes.snapshot!);
+          }
+        } else {
+          await _refreshFromApi();
+        }
       });
       if (result > 0) {
         _showSuccessToast(

@@ -148,6 +148,18 @@ class AccessControl {
     required bool sessionLoaded,
   }) =>
       hasOutletSettingAccess(menus, editable, sessionLoaded: sessionLoaded);
+
+  /// F2-2: Akses layar Review Karantina Offline (fail-closed) — selaras dengan
+  /// policy backend `resolveOfflineQuarantine` (`require_any_edit`: PenjualanList / MasterStore).
+  static bool hasOfflineQuarantineReviewAccess(
+    List<String> menus,
+    List<String> editable, {
+    required bool sessionLoaded,
+  }) {
+    if (!sessionLoaded || editable.isEmpty) return false;
+    return editable.contains(pathInvoiceList) ||
+        editable.contains(pathMasterStore);
+  }
 }
 
 /// Tampilan standar saat akses layar sensitif ditolak (fail-closed F1-4).

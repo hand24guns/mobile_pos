@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import '../utils/access_control.dart';
+import 'offline_quarantine_screen.dart';
 import 'pengaturan/outlet_setting_screen.dart';
+import 'sync_queue_screen.dart';
 
 // ─── Palette (samain dengan home_screen.dart / laporan_screen.dart) ───
 const Color _navy = Color(0xFF0D1B3E);
 const Color _blue = Color(0xFF2563EB);
 const Color _bgGray = Color(0xFFF0F4FA);
 
-enum _SettingType { none, outlet }
+enum _SettingType { none, outlet, syncQueue, quarantine }
 
 /// Halaman Pengaturan: sidebar menu di kiri (icon kotak + label di
 /// bawahnya), konten setting di kanan. Default kosong — form baru
@@ -39,6 +41,13 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
 
   // Fail-closed F1-4: loading & loaded-empty tidak pernah memberi akses.
   bool get _hasOutletAccess => AccessControl.hasOutletSettingAccess(
+        widget.menus,
+        widget.editable,
+        sessionLoaded: widget.sessionLoaded,
+      );
+
+  bool get _hasQuarantineReviewAccess =>
+      AccessControl.hasOfflineQuarantineReviewAccess(
         widget.menus,
         widget.editable,
         sessionLoaded: widget.sessionLoaded,
@@ -96,6 +105,22 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
                   selected: _selected == _SettingType.outlet,
                   onTap: () => setState(() => _selected = _SettingType.outlet),
                 ),
+              if (_hasOutletAccess || _hasQuarantineReviewAccess)
+                _SidebarMenuItem(
+                  icon: Icons.sync_rounded,
+                  label: 'Sync',
+                  selected: _selected == _SettingType.syncQueue,
+                  onTap: () =>
+                      setState(() => _selected = _SettingType.syncQueue),
+                ),
+              if (_hasQuarantineReviewAccess)
+                _SidebarMenuItem(
+                  icon: Icons.gpp_maybe_outlined,
+                  label: 'Karantina',
+                  selected: _selected == _SettingType.quarantine,
+                  onTap: () =>
+                      setState(() => _selected = _SettingType.quarantine),
+                ),
               // Menu pengaturan lain nanti ditambahkan di sini.
             ],
           ),
@@ -108,10 +133,17 @@ class _PengaturanScreenState extends State<PengaturanScreen> {
   // CONTENT
   // ============================================================
   Widget _buildContent() {
+    final defaultStore = widget.outlets.isNotEmpty ? widget.outlets.first : null;
     switch (_selected) {
       case _SettingType.outlet:
         return _hasOutletAccess
             ? OutletSettingScreen(outlets: widget.outlets)
+            : _buildEmptyState();
+      case _SettingType.syncQueue:
+        return SyncQueueScreen(storeId: defaultStore);
+      case _SettingType.quarantine:
+        return _hasQuarantineReviewAccess
+            ? OfflineQuarantineScreen(storeId: defaultStore)
             : _buildEmptyState();
       case _SettingType.none:
         return _buildEmptyState();

@@ -589,16 +589,23 @@ class MasterSyncService {
         for (final pr in promos) {
           final prId = _parseInt(pr['tr_promo_id'], 0);
           if (prId <= 0) continue;
+          final pct = _parseDouble(pr['diskon_persen']);
+          final nom = _parseDouble(pr['diskon_nominal']);
+          final rawTipe = (pr['tipe_promo'] ?? '').toString().trim().toLowerCase();
+          final tipePromo = rawTipe.isNotEmpty
+              ? rawTipe
+              : (nom > 0 && pct <= 0 ? 'nominal' : 'percentage');
           batch.insert(
             'local_promos',
             {
               'store_id': storeId,
               'tr_promo_id': prId,
               'nmpromo': (pr['nmpromo'] ?? '').toString(),
+              'tipe_promo': tipePromo,
               'tgl_awal': (pr['tgl_awal'] ?? '').toString(),
               'tgl_akhir': (pr['tgl_akhir'] ?? '').toString(),
-              'diskon_persen': _parseDouble(pr['diskon_persen']),
-              'diskon_nominal': _parseDouble(pr['diskon_nominal']),
+              'diskon_persen': pct,
+              'diskon_nominal': nom,
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
@@ -613,12 +620,16 @@ class MasterSyncService {
           final prId = _parseInt(pi['tr_promo_id'], 0);
           final pid = _parseInt(pi['dim_produk_id'], 0);
           if (prId <= 0 || pid <= 0) continue;
+          final rawHargaFix = pi['harga_fix'];
+          final hargaFix =
+              rawHargaFix == null ? null : _parseDouble(rawHargaFix);
           batch.insert(
             'local_promo_items',
             {
               'store_id': storeId,
               'tr_promo_id': prId,
               'dim_produk_id': pid,
+              'harga_fix': hargaFix,
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
@@ -837,6 +848,39 @@ class MasterSyncService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Upsert 1 member baru ke `local_members` setelah dibuat online
+  /// agar langsung tersedia di pencarian offline.
+  static Future<void> upsertLocalMember({
+    required int organisasiId,
+    required int dimBpId,
+    String kode = '',
+    required String nama,
+    String telp = '',
+    String email = '',
+    double diskonGrupBp = 0,
+    int activePoint = 0,
+  }) async {
+    if (organisasiId <= 0 || dimBpId <= 0) return;
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return;
+      await db.insert(
+        'local_members',
+        {
+          'organisasi_id': organisasiId,
+          'dim_bp_id': dimBpId,
+          'kode': kode,
+          'nama': nama,
+          'telp': telp,
+          'email': email,
+          'diskon_grupbp': diskonGrupBp,
+          'active_point': activePoint,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
   }
 
   /// Ambil profil toko lokal dari `local_store_config` (siap dipakai cetak

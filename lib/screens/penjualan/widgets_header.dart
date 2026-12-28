@@ -21,6 +21,28 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     ref.read(penjualanProvider.notifier).setSalesTipe(val);
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.changeChannel(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: val,
+        );
+        if (localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+        }
+      });
+      _loadImageProducts();
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty) {
       await _runCartMutation(() async {
         try {
@@ -71,6 +93,28 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     ref.read(penjualanProvider.notifier).setMember(null, '');
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.setMember(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          memberId: null,
+        );
+        if (localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+        }
+      });
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty || state.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
@@ -117,6 +161,33 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
         );
 
     final state = ref.read(penjualanProvider);
+    if (_isOfflineFirstMode) {
+      await _runCartMutation(() async {
+        final localRes = await LocalCartRepository.setMember(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          memberId: id,
+          nama: nama,
+          telp: telp,
+          email: (m['email'] ?? emailMasked).toString(),
+          diskonGrupBpOverride: (m['diskon_grupbp'] as num?)?.toDouble(),
+          activePointOverride: pts,
+        );
+        if (localRes.snapshot != null) {
+          _applyLocalSnapshot(localRes.snapshot!);
+          if (!localRes.voucherValid && localRes.voucherReason.isNotEmpty) {
+            await _showWarningAlert(
+              localRes.voucherReason,
+              title: 'Voucher Dilepas',
+            );
+          }
+        }
+      });
+      _focusSku();
+      return;
+    }
+
     if (state.items.isNotEmpty || state.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
@@ -147,11 +218,17 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
     if (val.isEmpty) return;
     final state = ref.read(penjualanProvider);
 
-    final data = await PosDataService.searchMember(
-      keyword: val,
-      organisasiId: state.organisasiID,
-      storeId: state.storeID,
-    );
+    final data = _isOfflineFirstMode
+        ? await LocalCartRepository.searchMembers(
+            organisasiId: state.organisasiID,
+            keyword: val,
+            loyaltyActive: state.loyaltyActive,
+          )
+        : await PosDataService.searchMember(
+            keyword: val,
+            organisasiId: state.organisasiID,
+            storeId: state.storeID,
+          );
     if (data.isEmpty) {
       await _showWarningAlert(
         'Member "$val" tidak ditemukan.',

@@ -24,18 +24,27 @@ import '../printer_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../utils/printer_helper.dart';
 import '../invoice_list_screen.dart';
+import '../sync_queue_screen.dart';
 // ── Widget baru ───────────────────────────────────────────────
 import '../../widgets/package_dialog.dart';
 import '../../widgets/add_member_sheet.dart';
 import '../../widgets/send_invoice_email_dialog.dart';
 import '../../widgets/pos_alert_dialog.dart';
+import '../../widgets/sync_status_chip.dart';
 import '../../widgets/unverified_checkout_lock_banner.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 import '../../services/api_service.dart';
+import '../../services/connectivity_service.dart';
+import '../../local/clock_service.dart';
 import '../../local/device_config_service.dart';
+import '../../local/local_cart_repository.dart';
+import '../../local/local_database.dart';
+import '../../local/local_invoice_number_generator.dart';
 import '../../local/master_sync_service.dart';
+import '../../local/offline_checkout_service.dart';
+import '../../local/sync_engine.dart';
 import '../../utils/product_image_cache.dart';
 
 // ── File ini dipecah ke beberapa part untuk maintenance ──
@@ -115,6 +124,50 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // dsb) tanpa ada tanda apa pun ke kasir. Sekarang dibedakan tegas:
   // gagal → tampilkan layar retry, BUKAN Scaffold kosong yang menipu.
   bool _loadError = false;
+
+  // ── Offline-First Dual-Mode state (Fase 2B / F2-1) ─────────────
+  // Aktif HANYA ketika `offline_first_enabled == true` dari server DAN
+  // SQLite + master snapshot lokal siap, serta bukan transaksi retur / pending online.
+  bool _hasLocalSnapshotReady = false;
+  bool _clockBannerDismissed = false;
+  String _strictPendingPrintedKode = '';
+
+  bool get _isOfflineFirstMode {
+    final st = ref.read(penjualanProvider);
+    return st.offlineFirstEnabled &&
+        _hasLocalSnapshotReady &&
+        LocalDatabase.instance.isAvailable &&
+        st.returSource.isEmpty &&
+        _activePendingOrderID == null;
+  }
+
+  /// Terapkan hasil kalkulasi lokal (`LocalCartSnapshot`) ke Riverpod state
+  /// dan indikator UI dalam < 5ms.
+  void _applyLocalSnapshot(LocalCartSnapshot snap) {
+    final notifier = ref.read(penjualanProvider.notifier);
+    notifier.updateItems(snap.items);
+    notifier.updateSummary(
+      gross: snap.summary.gross,
+      diskon: snap.summary.diskonItem,
+      total: snap.summary.total,
+      dpp: snap.summary.dpp,
+      pajak: snap.summary.pajak,
+    );
+    if (snap.loyalty.isNotEmpty) {
+      notifier.updateLoyaltyStatus(snap.loyalty);
+    }
+    if (mounted) {
+      _setState(() {
+        _activeVoucher = snap.activeVoucher;
+        _kemasanOverrideActive = snap.kemasanOverrideActive;
+        _kemasanSummary = snap.kemasanOverrideActive ? snap.kemasanSummary : '';
+      });
+    } else {
+      _activeVoucher = snap.activeVoucher;
+      _kemasanOverrideActive = snap.kemasanOverrideActive;
+      _kemasanSummary = snap.kemasanOverrideActive ? snap.kemasanSummary : '';
+    }
+  }
 
   // ── Guard: cegah simpan Pending / Bayar saat ada operasi yang
   // sedang mengubah harga/temp_invoice (insert produk, update qty,
@@ -439,6 +492,22 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
                   ),
                 ),
                 const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => SyncQueueScreen(
+                          storeId: _activeStoreID > 0 ? _activeStoreID : null,
+                          organisasiId: _activeOrgID > 0 ? _activeOrgID : null,
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.sync_rounded),
+                  label: const Text('Antrean Sync & Invoice Lokal'),
+                ),
+                const SizedBox(height: 8),
                 TextButton(
                   onPressed: _goToHome,
                   child: const Text('Kembali ke Home'),
@@ -463,6 +532,11 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
         ),
         centerTitle: true,
         actions: [
+          SyncStatusChip(
+            deviceCode: state.deviceCode,
+            storeId: state.storeID > 0 ? state.storeID : null,
+            organisasiId: state.organisasiID > 0 ? state.organisasiID : null,
+          ),
           IconButton(
             icon: const Icon(Icons.home_outlined, color: Colors.white),
             tooltip: 'Home',
@@ -538,6 +612,48 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
                   ),
                 ],
               ),
+            // ── F2-1: Banner Clock Skew jika jam perangkat melenceng > 5 menit / severe ──
+            Builder(
+              builder: (_) {
+                final clockStatus = ClockService.instance.evaluateStatus();
+                if (!clockStatus.hasWarning ||
+                    (!clockStatus.isSevere && _clockBannerDismissed)) {
+                  return const SizedBox.shrink();
+                }
+                final bg = clockStatus.isSevere
+                    ? Colors.red.shade50
+                    : Colors.amber.shade50;
+                final fg = clockStatus.isSevere
+                    ? Colors.red.shade900
+                    : Colors.amber.shade900;
+                return MaterialBanner(
+                  backgroundColor: bg,
+                  leading: Icon(
+                    clockStatus.isSevere
+                        ? Icons.schedule_rounded
+                        : Icons.access_time_rounded,
+                    color: fg,
+                  ),
+                  content: Text(
+                    clockStatus.message,
+                    style: TextStyle(color: fg, fontSize: 12.5),
+                  ),
+                  actions: [
+                    if (!clockStatus.isSevere)
+                      TextButton(
+                        onPressed: () =>
+                            setState(() => _clockBannerDismissed = true),
+                        child: Text('Tutup', style: TextStyle(color: fg)),
+                      )
+                    else
+                      TextButton(
+                        onPressed: () => setState(() {}),
+                        child: Text('Cek Ulang', style: TextStyle(color: fg)),
+                      ),
+                  ],
+                );
+              },
+            ),
             // ── F2: Banner kunci keranjang pasca-ambigu (non-dismissible) ──
             if (_isCartLockedByUnverifiedCheckout)
               UnverifiedCheckoutLockBanner(

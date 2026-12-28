@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../local/local_database.dart';
+import '../local/master_sync_service.dart';
+import '../local/offline_checkout_service.dart';
 import '../services/session_service.dart';
 import '../services/order_service.dart';
 import '../services/pos_data_service.dart';
@@ -170,29 +173,56 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       }
       _userID = session['user_id'] ?? 0;
 
-      // 1. Ambil daftar store yang accessible
-      final stores = await StoreService.getStores(userId: _userID);
+      // 1. Ambil daftar store yang accessible (fallback cache lokal saat offline)
+      List<Map<String, dynamic>> stores = [];
+      try {
+        stores = await StoreService.getStores(userId: _userID);
+      } catch (_) {}
+
+      if (stores.isEmpty) {
+        final db = await LocalDatabase.instance.ensureInitialized();
+        if (db != null) {
+          final localStoreRows = await db.query('local_stores', orderBy: 'nama ASC');
+          stores = localStoreRows
+              .map((r) => {
+                    'id': r['store_id'],
+                    'nama': r['nama'] ?? '',
+                    'kode': r['kode'] ?? '',
+                  })
+              .toList();
+        }
+      }
       _storeOptions = stores;
 
       if (stores.isNotEmpty) {
-        // Default ke store pertama
         _activeStoreID =
             int.tryParse(stores.first['id']?.toString() ?? '') ?? 0;
 
-        final orgData = await StoreService.getOrganisasiId(_activeStoreID);
-        _organisasiID = orgData['organisasi_id'] ?? 0;
-        _isFnB = orgData['is_fnb'] == true;
+        try {
+          final orgData = await StoreService.getOrganisasiId(_activeStoreID);
+          _organisasiID = orgData['organisasi_id'] ?? 0;
+          _isFnB = orgData['is_fnb'] == true;
+        } catch (_) {
+          final localCfg =
+              await MasterSyncService.getLocalStoreConfig(_activeStoreID);
+          if (localCfg != null) {
+            _organisasiID = (localCfg['organisasi_id'] as num?)?.toInt() ?? 0;
+            _isFnB = ((localCfg['is_fnb'] as num?)?.toInt() ?? 0) == 1;
+          }
+        }
       }
 
       // 2. Cek shift aktif user — override activeStoreID & organisasiID
       //    untuk keperluan FILTER INVOICE saja.
-      final shiftData = await ShiftService.cekShiftUser(userId: _userID);
-      if (!ShiftService.isShiftUserCheckFailed(shiftData) &&
-          shiftData['has_shift'] == true) {
-        _activeStoreID = shiftData['store_id'] ?? _activeStoreID;
-        _organisasiID = shiftData['organisasi_id'] ?? _organisasiID;
-        _isFnB = shiftData['is_fnb'] == true;
-      }
+      try {
+        final shiftData = await ShiftService.cekShiftUser(userId: _userID);
+        if (!ShiftService.isShiftUserCheckFailed(shiftData) &&
+            shiftData['has_shift'] == true) {
+          _activeStoreID = shiftData['store_id'] ?? _activeStoreID;
+          _organisasiID = shiftData['organisasi_id'] ?? _organisasiID;
+          _isFnB = shiftData['is_fnb'] == true;
+        }
+      } catch (_) {}
 
       await _loadInvoices();
       if (mounted) setState(() => _isLoading = false);
@@ -203,17 +233,127 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     }
   }
 
+  /// F2-1 Hybrid Loader: gabungkan `local_invoices` SQLite + API `getInvoiceList`
+  /// dengan deduplikasi by `server_kode` / `printed_kode`, sehingga tetap bisa
+  /// dibuka & reprint saat offline.
+  Future<List<Map<String, dynamic>>> _loadLocalInvoicesForRange(
+    String dateFrom,
+    String dateTo,
+  ) async {
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return const [];
+      final session = await SessionService.getSession();
+      final kasirNama = (session['nama'] ?? '').toString();
+
+      final storeNameById = <int, String>{
+        for (final s in _storeOptions)
+          (int.tryParse(s['id']?.toString() ?? '') ?? 0):
+              (s['nama'] ?? '').toString(),
+      };
+
+      final rows = await db.rawQuery('''
+        SELECT * FROM local_invoices
+        WHERE substr(device_created_at, 1, 10) >= ?
+          AND substr(device_created_at, 1, 10) <= ?
+        ORDER BY device_created_at_ms DESC
+        LIMIT 200
+      ''', [dateFrom, dateTo]);
+
+      return rows.map((r) {
+        final localId = (r['local_id'] as num?)?.toInt() ?? 0;
+        final srvId = (r['server_invoice_id'] as num?)?.toInt() ?? 0;
+        final printed = (r['printed_kode'] ?? '').toString();
+        final serverKode = (r['server_kode'] ?? '').toString().trim();
+        final displayKode = serverKode.isNotEmpty ? serverKode : printed;
+        final stId = (r['store_id'] as num?)?.toInt() ?? 0;
+        final syncStatus = (r['sync_status'] ?? 'pending').toString();
+        final createdStr = (r['device_created_at'] ?? '').toString();
+        final tgl = createdStr.length >= 10 ? createdStr.substring(0, 10) : dateFrom;
+
+        return <String, dynamic>{
+          'id': srvId,
+          'local_id': localId,
+          'client_tx_uuid': (r['client_tx_uuid'] ?? '').toString(),
+          'is_local_only': srvId <= 0,
+          'sync_status': syncStatus,
+          'printed_kode': printed,
+          'server_kode': serverKode,
+          'kode': displayKode,
+          'tanggal': tgl,
+          'created_date': createdStr,
+          'store_id': stId,
+          'store': storeNameById[stId] ?? 'Outlet #$stId',
+          'channel_id': (r['sales_tipe_id'] as num?)?.toInt() ?? 0,
+          'sales_tipe': (r['sales_tipe_nama'] ?? '').toString(),
+          'cara_bayar': (r['cara_bayar_nama'] ?? '').toString(),
+          'dim_bp_id': (r['member_id'] as num?)?.toInt() ?? 0,
+          'member': (r['member_nama'] ?? '').toString(),
+          'member_email': (r['member_email'] ?? '').toString(),
+          'kasir': kasirNama,
+          'gross': (r['gross'] as num?)?.toDouble() ?? 0.0,
+          'diskon': (r['diskon'] as num?)?.toDouble() ?? 0.0,
+          'ongkir': (r['ongkir'] as num?)?.toDouble() ?? 0.0,
+          'total': (r['total'] as num?)?.toDouble() ?? 0.0,
+          'bayar': (r['nominal_bayar'] as num?)?.toDouble() ?? 0.0,
+          'kembalian': (r['kembalian'] as num?)?.toDouble() ?? 0.0,
+          'voucher_kode': (r['voucher_kode'] ?? '').toString(),
+          'keterangan': (r['keterangan'] ?? '').toString(),
+          'point_earned': (r['server_earn_points'] as num?)?.toInt() ??
+              (r['estimated_earn_points'] as num?)?.toInt() ??
+              0,
+          'point_redeemed': (r['redeem_points'] as num?)?.toInt() ?? 0,
+          'status': '',
+        };
+      }).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> _loadInvoices() async {
     final dateFrom = _dateFrom.toIso8601String().substring(0, 10);
     final dateTo = _dateTo.toIso8601String().substring(0, 10);
 
-    final invoices = await OrderService.getInvoices(
-      userId: _userID,
-      organisasiId: _organisasiID,
-      storeId: _activeStoreID,
-      dateFrom: dateFrom,
-      dateTo: dateTo,
-    );
+    List<Map<String, dynamic>> cloudInvoices = [];
+    try {
+      cloudInvoices = await OrderService.getInvoices(
+        userId: _userID,
+        organisasiId: _organisasiID,
+        storeId: _activeStoreID,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+      );
+    } catch (_) {}
+
+    final localInvoices = await _loadLocalInvoicesForRange(dateFrom, dateTo);
+
+    // Dedup: bila kode invoice lokal sudah ada di cloudInvoices, pertahankan
+    // baris cloud (lengkap dengan status void/dll) sambil menempelkan sync_status
+    // bila ada warning/rename. Baris lokal yang belum ada di cloud ditaruh di atas.
+    final cloudByKode = <String, Map<String, dynamic>>{};
+    for (final c in cloudInvoices) {
+      final k = (c['kode'] ?? '').toString().trim();
+      if (k.isNotEmpty) cloudByKode[k] = c;
+    }
+
+    final merged = <Map<String, dynamic>>[];
+    for (final loc in localInvoices) {
+      final srvKode = (loc['server_kode'] ?? '').toString().trim();
+      final prtKode = (loc['printed_kode'] ?? '').toString().trim();
+      final match = cloudByKode[srvKode] ?? cloudByKode[prtKode];
+      if (match != null) {
+        if ((loc['sync_status'] ?? '') == 'synced_with_warning') {
+          match['sync_status'] = 'synced_with_warning';
+        }
+        match['local_id'] = loc['local_id'];
+        match['client_tx_uuid'] = loc['client_tx_uuid'];
+      } else {
+        merged.add(loc);
+      }
+    }
+    merged.addAll(cloudInvoices);
+    final invoices = merged;
 
     if (!mounted) return;
 
@@ -524,22 +664,57 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
 
       // 2. Ambil store_id dari invoice — ini yang BENAR untuk header struk
       final invoiceStoreId = invoice['store_id'] as int? ?? _activeStoreID;
+      final isLocalOnly =
+          invoice['is_local_only'] == true || ((invoice['id'] as int?) ?? 0) <= 0;
+      final localId = (invoice['local_id'] as num?)?.toInt() ?? 0;
 
-      // 3. Fetch items, copyCount, dan store data secara paralel
-      final results = await Future.wait([
-        _fetchItems(invoice['id'] as int),
-        _trackPrint(invoice['kode']),
-        _fetchStoreData(invoiceStoreId),
-      ]);
+      late List<Map<String, dynamic>> items;
+      late String keteranganTrx;
+      late double detailOngkir;
+      Map<String, dynamic>? loyaltySummary;
+      late int copyCount;
+      late Map<String, dynamic> storeData;
 
-      final fetchResult = results[0] as Map<String, dynamic>;
-      final items = fetchResult['items'] as List<Map<String, dynamic>>;
-      final keteranganTrx = fetchResult['keterangan'] as String;
-      final detailOngkir = (fetchResult['ongkir'] as num?)?.toDouble() ??
-          (invoice['ongkir'] as num?)?.toDouble() ??
-          0;
-      final loyaltySummary =
-          fetchResult['loyalty_summary'] as Map<String, dynamic>?;
+      if (isLocalOnly && localId > 0) {
+        // Reprint 100% offline dari SQLite lokal
+        items = await OfflineCheckoutService.getLocalInvoiceItems(localId);
+        keteranganTrx = (invoice['keterangan'] ?? '').toString();
+        detailOngkir = (invoice['ongkir'] as num?)?.toDouble() ?? 0;
+        copyCount = 2;
+        storeData =
+            (await MasterSyncService.getLocalStoreConfig(invoiceStoreId)) ??
+                await _fetchStoreData(invoiceStoreId);
+        unawaited(OfflineCheckoutService.enqueuePrintLog(
+          localInvoiceId: localId,
+          clientTxUuid: (invoice['client_tx_uuid'] ?? '').toString(),
+          storeId: invoiceStoreId,
+          organisasiId: _organisasiID,
+          userId: _userID,
+          printType: (printCustomer && printKitchen)
+              ? 'both'
+              : (printKitchen ? 'kitchen' : 'customer'),
+        ));
+      } else {
+        // 3. Fetch items, copyCount, dan store data secara paralel (jalur cloud)
+        final results = await Future.wait([
+          _fetchItems(invoice['id'] as int),
+          _trackPrint(invoice['kode']),
+          _fetchStoreData(invoiceStoreId),
+        ]);
+
+        final fetchResult = results[0] as Map<String, dynamic>;
+        items = fetchResult['items'] as List<Map<String, dynamic>>;
+        keteranganTrx = fetchResult['keterangan'] as String;
+        detailOngkir = (fetchResult['ongkir'] as num?)?.toDouble() ??
+            (invoice['ongkir'] as num?)?.toDouble() ??
+            0;
+        loyaltySummary =
+            fetchResult['loyalty_summary'] as Map<String, dynamic>?;
+        final rawCount = results[1] as int;
+        copyCount = rawCount < 2 ? 2 : rawCount;
+        storeData = results[2] as Map<String, dynamic>;
+      }
+
       final showLoyalty = loyaltySummary != null &&
           (loyaltySummary['show_loyalty'] == true ||
               loyaltySummary['show_loyalty'] == 1);
@@ -554,14 +729,7 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       final loyaltyStatusNote =
           (loyaltySummary?['status_note'] ?? '').toString().trim();
 
-      // Print dari invoice list SELALU reprint — pastikan ribbon muncul.
-      // trackPrint sudah increment di server; kalau first print POS tidak
-      // track, offset +1 agar copyCount minimal 2 (ribbon selalu tampil).
-      final rawCount = results[1] as int;
-      final copyCount = rawCount < 2 ? 2 : rawCount;
-
       // 4. Store data dari invoice — BUKAN dari shift user
-      final storeData = results[2] as Map<String, dynamic>;
       final storeName = invoice['store']?.toString() ?? '';
       final storeAddress = storeData['alamat']?.toString() ?? '';
       final storeNpwp = storeData['npwp']?.toString() ?? '';
@@ -682,6 +850,11 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
         invoice['has_member_email'] == 1 ||
         memberEmailMasked.isNotEmpty;
 
+    final localId = (invoice['local_id'] as num?)?.toInt() ?? 0;
+    final txUuid = (invoice['client_tx_uuid'] ?? '').toString();
+    final isUnsyncedLocal = invoice['is_local_only'] == true ||
+        ((invoice['id'] as int?) ?? 0) <= 0;
+
     final sentTo = await showSendInvoiceEmailDialog(
       context: context,
       invoiceNumber: kode,
@@ -692,12 +865,18 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       initialEmail: memberId > 0 ? '' : rawMemberEmail,
       memberEmailMasked: memberEmailMasked,
       hasMemberEmail: hasMemberEmail,
+      localInvoiceId: localId,
+      clientTxUuid: txUuid,
+      isPendingOffline: isUnsyncedLocal,
     );
 
     if (sentTo != null && mounted) {
+      final msg = sentTo.startsWith('queued:')
+          ? 'Email invoice $kode masuk antrean (${sentTo.substring(7)}) — otomatis terkirim setelah sync'
+          : 'Invoice $kode berhasil dikirim ke $sentTo';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Invoice $kode berhasil dikirim ke $sentTo'),
+          content: Text(msg),
           backgroundColor: Colors.green,
         ),
       );
@@ -1879,6 +2058,9 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     // Invoice yang sedang menunggu approval void — tetap dihitung sebagai
     // transaksi valid, hanya tombol void diganti badge keterangan.
     final isPendingVoid = (inv['status'] ?? '').toString() == 'REQ VO';
+    final syncStatus = (inv['sync_status'] ?? '').toString();
+    final isUnsyncedLocal =
+        inv['is_local_only'] == true || ((inv['id'] as int?) ?? 0) <= 0;
     final pointEarned = (inv['point_earned'] as num?)?.toInt() ?? 0;
     final pointRedeemed = (inv['point_redeemed'] as num?)?.toInt() ?? 0;
 
@@ -1917,6 +2099,10 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                         fontWeight: FontWeight.bold,
                         fontSize: 13,
                         color: Color(0xFF1D273B))),
+                if (syncStatus.isNotEmpty && syncStatus != 'synced') ...[
+                  const SizedBox(height: 3),
+                  _buildSyncStatusPill(syncStatus),
+                ],
                 const SizedBox(height: 2),
                 Text(inv['store'] ?? '',
                     style: TextStyle(
@@ -2085,11 +2271,57 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           else
             _squareIconButton(
               icon: Icons.cancel_outlined,
-              tooltip: 'Request Void',
+              tooltip: isUnsyncedLocal
+                  ? 'Menunggu sync ke server sebelum bisa di-void'
+                  : 'Request Void',
               iconColor: Colors.red,
+              enabled: !isUnsyncedLocal,
               onPressed: () => _requestVoid(inv),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildSyncStatusPill(String syncStatus) {
+    String label;
+    Color bg;
+    Color fg;
+    switch (syncStatus) {
+      case 'synced_with_warning':
+        label = 'Warning / Renamed';
+        bg = Colors.amber.shade50;
+        fg = Colors.amber.shade900;
+        break;
+      case 'quarantined':
+        label = 'Karantina (Menunggu SPV)';
+        bg = Colors.deepPurple.shade50;
+        fg = Colors.deepPurple.shade800;
+        break;
+      case 'quarantined_rejected':
+        label = 'Ditolak Karantina';
+        bg = Colors.red.shade50;
+        fg = Colors.red.shade800;
+        break;
+      case 'failed_manual':
+        label = 'Gagal Sync';
+        bg = Colors.red.shade50;
+        fg = Colors.red.shade800;
+        break;
+      default:
+        label = 'Menunggu Sync';
+        bg = Colors.orange.shade50;
+        fg = Colors.orange.shade900;
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: fg),
       ),
     );
   }

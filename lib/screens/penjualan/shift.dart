@@ -384,6 +384,79 @@ extension PenjualanShiftX on _PenjualanScreenState {
 
     final state = ref.read(penjualanProvider);
 
+    // F2-1 Guard Tutup Shift: coba Sync Sekarang otomatis sebelum tutup shift.
+    // Bila masih ada transaksi lokal belum sync, tampilkan warning tegas dengan
+    // opsi "Batal / Tunggu Sinyal" vs "Tetap Tutup".
+    int unsyncedBefore =
+        await SyncEngine.instance.getUnsyncedCount(storeId: state.storeID);
+    if (unsyncedBefore > 0 && mounted) {
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => const PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                CircularProgressIndicator(),
+                SizedBox(width: 16),
+                Expanded(
+                  child: Text('Menyinkronkan transaksi offline sebelum tutup shift...'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      try {
+        await SyncEngine.instance.syncNow();
+      } finally {
+        if (mounted) Navigator.pop(context);
+      }
+      if (!mounted) return;
+      unsyncedBefore =
+          await SyncEngine.instance.getUnsyncedCount(storeId: state.storeID);
+      if (unsyncedBefore > 0) {
+        if (!mounted) return;
+        final proceedWithPending = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Colors.orange),
+                SizedBox(width: 8),
+                Expanded(child: Text('Transaksi Offline Belum Tersinkronisasi')),
+              ],
+            ),
+            content: Text(
+              'Masih ada $unsyncedBefore transaksi offline yang belum terkirim ke server.\n\n'
+              'Jika Anda tetap menutup shift sekarang, angka total tutup shift di server belum mencakup transaksi yang masih di antrean lokal. '
+              'Disarankan tunggu sinyal dan sinkronkan dulu.',
+            ),
+            actions: [
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1D273B),
+                ),
+                child: const Text(
+                  'Batal / Tunggu Sinyal',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: TextButton.styleFrom(foregroundColor: Colors.red),
+                child: const Text('Tetap Tutup'),
+              ),
+            ],
+          ),
+        );
+        if (proceedWithPending != true || !mounted) return;
+      }
+    }
+
     final rekap = await ShiftService.getRekapShift(
       token: _token,
       shiftID: _shiftID,
@@ -397,26 +470,55 @@ extension PenjualanShiftX on _PenjualanScreenState {
     final modalKasir = (rekap['modal_kasir'] as num).toDouble();
     final totalSales = (rekap['total_sales'] as num).toDouble();
     final jumlahInv = rekap['jumlah_invoice'] as int;
+    final otherDevices = (rekap['other_devices'] is List)
+        ? (rekap['other_devices'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
 
     final confirm = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('Tutup Shift'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _rekapRow('Buka Shift', openShift.toString().substring(0, 16)),
-            const Divider(),
-            _rekapRow('Modal Kasir', 'Rp ${CurrencyFormat.format(modalKasir)}'),
-            _rekapRow('Jumlah Invoice', '$jumlahInv transaksi'),
-            _rekapRow('Total Sales', 'Rp ${CurrencyFormat.format(totalSales)}'),
-            const Divider(),
-            const SizedBox(height: 8),
-            const Text(
-              'Yakin ingin menutup shift?',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _rekapRow('Buka Shift', openShift.toString().substring(0, 16)),
+              const Divider(),
+              _rekapRow('Modal Kasir', 'Rp ${CurrencyFormat.format(modalKasir)}'),
+              _rekapRow('Jumlah Invoice', '$jumlahInv transaksi'),
+              _rekapRow('Total Sales', 'Rp ${CurrencyFormat.format(totalSales)}'),
+              if (otherDevices.isNotEmpty) ...[
+                const Divider(),
+                Text(
+                  'Perangkat lain di outlet ini (pastikan sudah sync):',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.orange.shade900,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ...otherDevices.map((d) => Text(
+                      '• Dev ${d['device_code'] ?? '-'} (${d['device_name'] ?? 'Tablet'}) — aktif: ${d['last_seen_at'] ?? '-'}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.grey.shade700,
+                      ),
+                    )),
+              ],
+              const Divider(),
+              const SizedBox(height: 8),
+              const Text(
+                'Yakin ingin menutup shift?',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(

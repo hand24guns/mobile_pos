@@ -530,6 +530,7 @@ extension PenjualanDataX on _PenjualanScreenState {
     try {
       // 1. Tampilkan segera dari cache lokal jika perangkat sudah pernah terdaftar
       final cached = await DeviceConfigService.getCachedConfig(storeID);
+      final cachedHasSnap = await MasterSyncService.hasLocalSnapshot(storeID);
       if (mounted &&
           _activeStoreID == storeID &&
           cached != null &&
@@ -539,6 +540,9 @@ extension PenjualanDataX on _PenjualanScreenState {
               deviceCode: cached.deviceCode,
               offlineFirstEnabled: cached.offlineFirstEnabled,
             );
+        if (cached.offlineFirstEnabled && cachedHasSnap) {
+          _setState(() => _hasLocalSnapshotReady = true);
+        }
       }
 
       // 2. Registrasi / sinkronisasi status terbaru dari server
@@ -556,13 +560,49 @@ extension PenjualanDataX on _PenjualanScreenState {
 
         // 3. Hangatkan snapshot master di background khusus bila outlet diaktifkan
         if (reg.offlineFirstEnabled && !reg.unsupportedByServer) {
-          await MasterSyncService.syncSnapshot(
+          final syncRes = await MasterSyncService.syncSnapshot(
             storeId: storeID,
             organisasiId: organisasiID,
             minInterval: const Duration(minutes: 5),
           );
+          final hasSnapNow =
+              syncRes.success || await MasterSyncService.hasLocalSnapshot(storeID);
+          if (!mounted || _activeStoreID != storeID) return;
+
+          if (hasSnapNow) {
+            await LocalCartRepository.clearCart(storeID);
+            final previewNo =
+                await LocalInvoiceNumberGenerator.previewNextNumber(
+              storeId: storeID,
+            );
+            if (!mounted || _activeStoreID != storeID) return;
+
+            _setState(() => _hasLocalSnapshotReady = true);
+            final st = ref.read(penjualanProvider);
+            if (previewNo != null &&
+                previewNo.isNotEmpty &&
+                st.items.isEmpty &&
+                st.returSource.isEmpty &&
+                _activePendingOrderID == null) {
+              ref.read(penjualanProvider.notifier).setInitialData(
+                    number: previewNo,
+                    storeID: st.storeID,
+                    storeName: st.storeName,
+                    organisasiID: st.organisasiID,
+                    salesTipeID: st.salesTipeID,
+                  );
+            }
+            // Pastikan outbox lokal selalu ikut tersapu bila ada antrean tertunda
+            unawaited(SyncEngine.instance.triggerSync());
+          }
+        } else {
+          if (mounted) _setState(() => _hasLocalSnapshotReady = false);
+          // Remote kill-switch: walau offline_first_enabled=0, tetap habiskan
+          // antrean lokal yang mungkin masih tersisa!
+          unawaited(SyncEngine.instance.triggerSync());
         }
       } else if (reg.unsupportedByServer || reg.errorCode == 'DEVICE_INACTIVE') {
+        if (mounted) _setState(() => _hasLocalSnapshotReady = false);
         ref.read(penjualanProvider.notifier).setDeviceConfig(
               deviceCode: '',
               offlineFirstEnabled: false,
@@ -574,6 +614,37 @@ extension PenjualanDataX on _PenjualanScreenState {
   }
 
   Future<void> _logout() async {
+    // F2-1 Guard Logout: beri peringatan bila masih ada transaksi offline belum sync.
+    // Outbox SQLite TIDAK dihapus agar sinkronisasi otomatis dilanjutkan setelah login ulang.
+    final unsynced = await SyncEngine.instance.getUnsyncedCount();
+    if (unsynced > 0 && mounted) {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Ada Transaksi Belum Tersinkronisasi'),
+          content: Text(
+            'Masih terdapat $unsynced transaksi offline di antrean lokal yang belum terkirim ke server.\n\n'
+            'Data transaksi lokal TIDAK akan dihapus jika Anda logout dan akan otomatis dilanjutkan setelah login kembali. Yakin ingin logout?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              child: const Text(
+                'Tetap Logout',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true || !mounted) return;
+    }
+
     ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
     await SessionService.clearSession();
     if (mounted) {

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'local/clock_service.dart';
 import 'local/local_database.dart';
+import 'local/sync_engine.dart';
 import 'services/api_service.dart';
 import 'services/connectivity_service.dart';
 import 'screens/splash_screen.dart';
@@ -20,6 +21,7 @@ void main() async {
     await LocalDatabase.instance.ensureInitialized();
     await ClockService.instance.init();
     await ConnectivityService.instance.init();
+    await SyncEngine.instance.start();
   } catch (e) {
     debugPrint('[main] Offline foundation init skipped: $e');
   }

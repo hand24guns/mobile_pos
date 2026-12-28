@@ -47,7 +47,7 @@ void main() {
       options: OpenDatabaseOptions(
         version: LocalDatabase.schemaVersion,
         onConfigure: LocalDatabase.configureDatabase,
-        onCreate: (database, version) => LocalDatabase.createSchemaV1(database),
+        onCreate: (database, version) => LocalDatabase.createLatestSchema(database),
       ),
     );
     LocalDatabase.instance.setTestDatabase(db);

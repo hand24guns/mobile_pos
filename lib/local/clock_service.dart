@@ -15,6 +15,9 @@ class ClockStatus {
   final DateTime effectiveNow;
   final DateTime effectiveWib;
   final bool usedHighWaterMark;
+  final bool jumpedBackward;
+  final bool jumpedForward;
+  final bool unreasonableDeviceYear;
   final String message;
 
   const ClockStatus({
@@ -25,11 +28,26 @@ class ClockStatus {
     required this.effectiveNow,
     required this.effectiveWib,
     required this.usedHighWaterMark,
+    this.jumpedBackward = false,
+    this.jumpedForward = false,
+    this.unreasonableDeviceYear = false,
     required this.message,
   });
 
   bool get hasWarning => level != ClockWarningLevel.none;
   bool get isSevere => level == ClockWarningLevel.severe;
+}
+
+class OfflineClockGateResult {
+  final bool allowed;
+  final String? blockReason;
+  final ClockStatus status;
+
+  const OfflineClockGateResult({
+    required this.allowed,
+    required this.status,
+    this.blockReason,
+  });
 }
 
 /// Proteksi jam perangkat (Clock Skew) untuk penomoran invoice & timestamp offline.
@@ -45,8 +63,12 @@ class ClockService {
 
   static const int driftThresholdMs = 5 * 60 * 1000; // 5 menit
   static const int backwardToleranceMs = 60 * 1000; // toleransi jitter 1 menit
+  static const int forwardJumpThresholdMs = 24 * 60 * 60 * 1000; // lompat maju > 24 jam tanpa sync
   static const int minValidYear = 2024;
   static const int maxValidYear = 2100;
+  // Rentang epoch ms valid untuk server_time (2024-01-01T00:00:00Z s/d 2100-01-01T00:00:00Z)
+  static const int minValidServerEpochMs = 1704067200000;
+  static const int maxValidServerEpochMs = 4102444800000;
   static const Duration wibOffset = Duration(hours: 7);
 
   static const String _metaOffsetMs = 'clock_offset_ms';
@@ -58,6 +80,7 @@ class ClockService {
   int _clockOffsetMs = 0;
   int? _lastKnownServerTimeMs;
   int? _lastSyncedDeviceMs;
+  String? _lastAuditSignature;
 
   bool get hasSynced => _hasSynced;
   int get clockOffsetMs => _clockOffsetMs;
@@ -110,11 +133,22 @@ class ClockService {
       serverTimeIso: serverTimeIso,
     );
     if (resolvedServerMs == null) {
+      if (serverTimeMs != null ||
+          (serverTimeIso != null && serverTimeIso.trim().isNotEmpty)) {
+        await recordAuditEvent(
+          eventType: 'REJECTED_SERVER_TIME',
+          deviceMs: (deviceNow ?? DateTime.now()).millisecondsSinceEpoch,
+          effectiveMs: effectiveNow(deviceNow: deviceNow).millisecondsSinceEpoch,
+          detail:
+              'server_time di luar rentang valid ($minValidYear-$maxValidYear): ms=$serverTimeMs iso=$serverTimeIso',
+        );
+      }
       return evaluateStatus(deviceNow: deviceNow);
     }
 
     final now = deviceNow ?? DateTime.now();
     final deviceMs = now.millisecondsSinceEpoch;
+    final prevHighWater = _lastKnownServerTimeMs;
 
     _clockOffsetMs = resolvedServerMs - deviceMs;
     _lastSyncedDeviceMs = deviceMs;
@@ -123,6 +157,18 @@ class ClockService {
     if (_lastKnownServerTimeMs == null ||
         resolvedServerMs > _lastKnownServerTimeMs!) {
       _lastKnownServerTimeMs = resolvedServerMs;
+    } else if (_lastKnownServerTimeMs! - resolvedServerMs >
+        backwardToleranceMs) {
+      // Server time lebih mundur dari high-water mark sebelumnya (mis. HWM pernah teracuni
+      // atau jam server dikoreksi): lakukan pemulihan high-water mark yang teraudit.
+      _lastKnownServerTimeMs = resolvedServerMs;
+      await recordAuditEvent(
+        eventType: 'HIGH_WATER_RECOVERED',
+        deviceMs: deviceMs,
+        effectiveMs: resolvedServerMs,
+        detail:
+            'High-water mark dipulihkan dari $prevHighWater ke waktu server terverifikasi $resolvedServerMs',
+      );
     }
 
     // Persist best-effort ke SQLite
@@ -154,6 +200,17 @@ class ClockService {
     int candidateMs = _hasSynced ? (deviceMs + _clockOffsetMs) : deviceMs;
     bool usedHighWaterMark = false;
     bool jumpedBackward = false;
+    bool jumpedForward = false;
+
+    // Deteksi lompatan wall-clock maju ekstrem sejak sync server terakhir
+    if (_hasSynced && _lastSyncedDeviceMs != null) {
+      final elapsedDeviceMs = deviceMs - _lastSyncedDeviceMs!;
+      if (elapsedDeviceMs > forwardJumpThresholdMs) {
+        jumpedForward = true;
+      } else if (elapsedDeviceMs < -backwardToleranceMs) {
+        jumpedBackward = true;
+      }
+    }
 
     if (_lastKnownServerTimeMs != null &&
         candidateMs < _lastKnownServerTimeMs!) {
@@ -181,7 +238,10 @@ class ClockService {
     ClockWarningLevel level = ClockWarningLevel.none;
     String message = '';
 
-    if (unreasonableDeviceYear || jumpedBackward || differentCalendarDay) {
+    if (unreasonableDeviceYear ||
+        jumpedBackward ||
+        jumpedForward ||
+        differentCalendarDay) {
       level = ClockWarningLevel.severe;
       if (unreasonableDeviceYear) {
         message =
@@ -193,6 +253,10 @@ class ClockService {
             'Jam perangkat terdeteksi mundur dari waktu server terakhir. '
             'Aplikasi menahan tanggal transaksi ke ${formatWibDateTimeSql(effectiveInstant)} WIB. '
             'Segera perbaiki jam tablet di Pengaturan Android.';
+      } else if (jumpedForward) {
+        message =
+            'Jam perangkat terdeteksi melompat maju >24 jam sejak sinkronisasi terakhir. '
+            'Periksa pengaturan Tanggal & Waktu tablet dan sinkronkan ulang ke server.';
       } else {
         message =
             'Tanggal perangkat berbeda hari dengan server. '
@@ -216,14 +280,89 @@ class ClockService {
       effectiveNow: effectiveInstant,
       effectiveWib: effectiveWib,
       usedHighWaterMark: usedHighWaterMark,
+      jumpedBackward: jumpedBackward,
+      jumpedForward: jumpedForward,
+      unreasonableDeviceYear: unreasonableDeviceYear,
       message: message,
     );
   }
 
+  /// Keputusan F2-1 #9:
+  /// - Tetap izinkan checkout offline memakai waktu terkoreksi + peringatan keras + audit flag.
+  /// - Blokir checkout offline HANYA jika ClockService belum pernah sync waktu server sama sekali
+  ///   DAN tahun perangkat tidak wajar (< 2024 atau > 2100).
+  OfflineClockGateResult canAllowOfflineCheckout({DateTime? deviceNow}) {
+    final status = evaluateStatus(deviceNow: deviceNow);
+    if (!status.hasSynced && status.unreasonableDeviceYear) {
+      return OfflineClockGateResult(
+        allowed: false,
+        status: status,
+        blockReason:
+            'Tanggal perangkat tidak valid (${formatWibDateSql(toWibDateTime(deviceNow ?? DateTime.now()))}) '
+            'dan belum pernah tersinkronisasi dengan waktu server. '
+            'Perbaiki jam tablet atau hubungkan ke internet terlebih dahulu sebelum checkout offline.',
+      );
+    }
+    return OfflineClockGateResult(
+      allowed: true,
+      status: status,
+    );
+  }
+
+  /// Susun payload audit clock skew untuk dikirim bersama transaksi offline.
+  Map<String, dynamic>? buildAuditPayload({DateTime? deviceNow}) {
+    final now = deviceNow ?? DateTime.now();
+    final status = evaluateStatus(deviceNow: now);
+    if (!status.hasWarning && !status.usedHighWaterMark) {
+      return null;
+    }
+    return {
+      'level': status.level.name,
+      'is_severe': status.isSevere,
+      'has_synced': status.hasSynced,
+      'offset_ms': status.offsetMs,
+      'used_high_water_mark': status.usedHighWaterMark,
+      'jumped_backward': status.jumpedBackward,
+      'jumped_forward': status.jumpedForward,
+      'unreasonable_device_year': status.unreasonableDeviceYear,
+      'device_time_wib': formatWibDateTimeSql(now),
+      'effective_time_wib': formatWibDateTimeSql(status.effectiveNow),
+      'message': status.message,
+    };
+  }
+
+  /// Catat anomali jam / pemulihan high-water mark ke `local_clock_audit_log`.
+  Future<void> recordAuditEvent({
+    required String eventType,
+    required int deviceMs,
+    required int effectiveMs,
+    required String detail,
+  }) async {
+    try {
+      final sig = '$eventType|${effectiveMs ~/ 60000}|$detail';
+      if (_lastAuditSignature == sig) return;
+      _lastAuditSignature = sig;
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return;
+      await db.insert('local_clock_audit_log', {
+        'event_type': eventType,
+        'device_ms': deviceMs,
+        'effective_ms': effectiveMs,
+        'offset_ms': _clockOffsetMs,
+        'high_water_ms': _lastKnownServerTimeMs,
+        'detail': detail,
+        'created_at': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (_) {}
+  }
+
   /// Parsing `server_time_ms` atau fallback ISO-8601 `server_time` dari API.
+  /// F2-1 Hardening: Validasi ketat rentang 2024-01-01 .. 2100-01-01 agar nilai
+  /// rusak tidak meracuni clock_offset_ms maupun high-water mark.
   static int? parseServerTimeMs({int? serverTimeMs, String? serverTimeIso}) {
-    if (serverTimeMs != null && serverTimeMs > 1577836800000) {
-      // > 2020-01-01T00:00:00Z
+    if (serverTimeMs != null &&
+        serverTimeMs >= minValidServerEpochMs &&
+        serverTimeMs <= maxValidServerEpochMs) {
       return serverTimeMs;
     }
     final raw = serverTimeIso?.trim() ?? '';
@@ -231,7 +370,9 @@ class ClockService {
     final parsed = DateTime.tryParse(raw);
     if (parsed == null) return null;
     final ms = parsed.millisecondsSinceEpoch;
-    return ms > 1577836800000 ? ms : null;
+    return (ms >= minValidServerEpochMs && ms <= maxValidServerEpochMs)
+        ? ms
+        : null;
   }
 
   /// Konversi instant [DateTime] ke komponen wall-clock WIB (`Asia/Jakarta`, UTC+7).
@@ -276,5 +417,6 @@ class ClockService {
     _clockOffsetMs = 0;
     _lastKnownServerTimeMs = null;
     _lastSyncedDeviceMs = null;
+    _lastAuditSignature = null;
   }
 }
