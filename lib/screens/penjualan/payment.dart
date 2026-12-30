@@ -366,6 +366,10 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           ongkir: ongkir,
           redeemPoints: redeemPoints,
           clientTxUuid: txUuid,
+          returApproveOver48h: _returApproveOver48h,
+          returApproverUsername: _returApproverUsername,
+          returApproverPassword: _returApproverPassword,
+          returApprovalReason: _returApprovalReason,
         );
       } finally {
         if (mounted) Navigator.pop(context); // pastikan loading selalu tertutup
@@ -1693,6 +1697,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       _activePendingLabel = '';
     }
     _clearKemasanState();
+    _clearReturApprovalState();
     ref.read(penjualanProvider.notifier).setReturSource('');
     _memberController.clear();
     _nominalController.clear();

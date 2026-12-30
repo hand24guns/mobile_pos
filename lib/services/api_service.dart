@@ -142,7 +142,15 @@ class ApiService {
 
   /// Instance Dio terkonfigurasi dengan BaseOptions, HTTPS Guard, Auth Interceptor,
   /// 401 Unauthorized Interceptor, dan Debug Logger.
-  static Dio getDio({String? token}) {
+  ///
+  /// E3: Set [autoLogoutOn401] ke `false` untuk proses background (mis. SyncEngine,
+  /// MasterSyncService, DeviceConfigService) agar 401 dari sync latar TIDAK menendang
+  /// kasir ke LoginScreen di tengah shift; worker background yang akan mem-pause antrean
+  /// dan menampilkan banner login ulang sambil mempertahankan cart & outbox.
+  static Dio getDio({
+    String? token,
+    bool autoLogoutOn401 = true,
+  }) {
     assertHttpsUrl(baseUrl);
 
     final headers = <String, dynamic>{
@@ -191,8 +199,8 @@ class ApiService {
           return handler.next(options);
         },
         onError: (DioException error, handler) async {
-          // Tangani 401 Unauthorized
-          if (error.response?.statusCode == 401) {
+          // Tangani 401 Unauthorized hanya untuk request foreground (autoLogoutOn401 == true)
+          if (autoLogoutOn401 && error.response?.statusCode == 401) {
             final path = error.requestOptions.path;
             final isLoginEndpoint =
                 path.contains('/auth/login') || path.contains('auth.php');

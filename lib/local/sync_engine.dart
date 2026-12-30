@@ -170,7 +170,7 @@ class SyncEngine {
         if (_authRequired && !ignoreBackoff) break;
         if (ignoreBackoff) _authRequired = false;
 
-        final dio = dioOverride ?? ApiService.getDio();
+        final dio = dioOverride ?? ApiService.getDio(autoLogoutOn401: false);
         await _processInvoiceBatch(dio, ignoreBackoff: ignoreBackoff);
         if (_authRequired) break;
 

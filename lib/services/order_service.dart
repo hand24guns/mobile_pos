@@ -231,6 +231,10 @@ class OrderService {
     double ongkir = 0, // ongkos kirim (0 = tanpa ongkir)
     int redeemPoints = 0, // jumlah poin loyalty yang diredeem
     String? clientTxUuid, // F1-2: idempotency key per transaksi
+    bool returApproveOver48h = false, // D2: approval atasan retur > 48 jam
+    String returApproverUsername = '',
+    String returApproverPassword = '',
+    String returApprovalReason = '',
     Dio? dioOverride,
   }) async {
     final dio = dioOverride ?? ApiService.getDio();
@@ -255,6 +259,13 @@ class OrderService {
       'ongkir': ongkir,
       'redeem_points': redeemPoints,
       if (normalizedUuid.isNotEmpty) 'client_tx_uuid': normalizedUuid,
+      if (returApproveOver48h) 'approve_over_48h': '1',
+      if (returApproverUsername.trim().isNotEmpty)
+        'approver_username': returApproverUsername.trim(),
+      if (returApproverPassword.isNotEmpty)
+        'approver_password': returApproverPassword,
+      if (returApprovalReason.trim().isNotEmpty)
+        'approval_reason': returApprovalReason.trim(),
     };
 
     try {

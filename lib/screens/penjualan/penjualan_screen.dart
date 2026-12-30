@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:dio/dio.dart';
 import '../../providers/penjualan_provider.dart';
 import '../../services/session_service.dart';
+import '../../services/auth_service.dart';
 import '../../services/shift_service.dart';
 import '../../services/store_service.dart';
 import '../../services/order_service.dart';
@@ -101,6 +102,159 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // Track pending order yang sedang di-retrieve (null = transaksi baru)
   int? _activePendingOrderID;
   String _activePendingLabel = '';
+
+  // ── D2: State sementara persetujuan atasan untuk retur > 48 jam ──
+  // Hanya berlaku untuk transaksi retur aktif saat ini dan dibersihkan saat
+  // reset transaksi / batal retur / retrieve pending.
+  bool _returApproveOver48h = false;
+  String _returApproverUsername = '';
+  String _returApproverPassword = '';
+  String _returApprovalReason = '';
+
+  void _clearReturApprovalState() {
+    _returApproveOver48h = false;
+    _returApproverUsername = '';
+    _returApproverPassword = '';
+    _returApprovalReason = '';
+  }
+
+  /// E3: Dialog login ulang inline saat 401 terjadi di background sync.
+  /// Kasir tetap berada di layar POS, keranjang & antrean outbox tetap utuh;
+  /// setelah login berhasil, token diperbarui & SyncEngine otomatis lanjut.
+  Future<void> _showInlineReloginDialog() async {
+    final session = await SessionService.getSession();
+    final initialUsername = (session['username'] ?? '').toString().trim();
+    if (!mounted) return;
+
+    final userCtrl = TextEditingController(text: initialUsername);
+    final passCtrl = TextEditingController();
+    String? errorMsg;
+    bool submitting = false;
+
+    try {
+      final success = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlgState) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.lock_reset_rounded, color: Color(0xFF1D273B)),
+                SizedBox(width: 8),
+                Expanded(child: Text('Perbarui Sesi Login')),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Sesi login Anda telah berakhir saat sinkronisasi latar. '
+                    'Keranjang dan antrean offline tetap aman. Login ulang untuk melanjutkan sinkronisasi.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: userCtrl,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: 'Username',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: passCtrl,
+                    enabled: !submitting,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (errorMsg != null && errorMsg!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorMsg!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Nanti'),
+              ),
+              ElevatedButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final u = userCtrl.text.trim();
+                        final p = passCtrl.text;
+                        if (u.isEmpty || p.isEmpty) {
+                          setDlgState(() {
+                            errorMsg = 'Username dan password wajib diisi.';
+                          });
+                          return;
+                        }
+                        setDlgState(() {
+                          submitting = true;
+                          errorMsg = null;
+                        });
+                        final res = await AuthService.login(u, p);
+                        if (!ctx.mounted) return;
+                        if (res['success'] == true) {
+                          final freshToken =
+                              (await SessionService.getToken()) ?? '';
+                          if (freshToken.isNotEmpty) {
+                            _token = freshToken;
+                          }
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } else {
+                          setDlgState(() {
+                            submitting = false;
+                            errorMsg = res['message']?.toString() ??
+                                'Login ulang gagal.';
+                          });
+                        }
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1D273B),
+                ),
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Text(
+                        'Login Ulang',
+                        style: TextStyle(color: Colors.white),
+                      ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      if (success == true && mounted) {
+        _showSuccessToast(
+          'Sesi diperbarui. Sinkronisasi antrean dilanjutkan otomatis.',
+        );
+      }
+    } finally {
+      userCtrl.dispose();
+      passCtrl.dispose();
+    }
+  }
 
   // Untuk inline notes per item: key = item index, value = controller
   final Map<int, TextEditingController> _itemNotesControllers = {};
@@ -650,6 +804,43 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
                         onPressed: () => setState(() {}),
                         child: Text('Cek Ulang', style: TextStyle(color: fg)),
                       ),
+                  ],
+                );
+              },
+            ),
+            // ── E3: Banner non-destruktif saat token expired di background sync ──
+            Consumer(
+              builder: (context, ref, _) {
+                final syncAsync = ref.watch(syncQueueSummaryProvider);
+                final syncSummary =
+                    syncAsync.valueOrNull ?? SyncEngine.instance.latestSummary;
+                if (!syncSummary.authRequired) {
+                  return const SizedBox.shrink();
+                }
+                return MaterialBanner(
+                  backgroundColor: Colors.red.shade50,
+                  leading: Icon(
+                    Icons.lock_clock_outlined,
+                    color: Colors.red.shade800,
+                  ),
+                  content: Text(
+                    'Sesi berakhir saat sinkronisasi latar. Keranjang & antrean offline tetap aman — silakan login ulang pada momen aman.',
+                    style: TextStyle(
+                      color: Colors.red.shade900,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: _showInlineReloginDialog,
+                      child: Text(
+                        'Login Ulang',
+                        style: TextStyle(
+                          color: Colors.red.shade900,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
                   ],
                 );
               },

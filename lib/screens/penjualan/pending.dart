@@ -470,6 +470,7 @@ extension PenjualanPendingX on _PenjualanScreenState {
     }
 
     _keteranganController.text = restoredKeterangan;
+    _clearReturApprovalState();
     ref.read(penjualanProvider.notifier).setReturSource('');
     ref.read(penjualanProvider.notifier).setRedeemPoints(restoredRedeemPoints);
     ref.read(penjualanProvider.notifier).updateItems(loadedItems);

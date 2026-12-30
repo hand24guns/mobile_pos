@@ -57,12 +57,26 @@ extension PenjualanCartX on _PenjualanScreenState {
   }
 
   Future<void> _updateQty(int index, int qty) async {
-    if (qty <= 0) {
+    final currentState = ref.read(penjualanProvider);
+    final currentItem =
+        (index >= 0 && index < currentState.items.length)
+            ? currentState.items[index]
+            : null;
+    final isReturRow = currentItem != null && currentItem.qty < 0;
+
+    if (isReturRow) {
+      if (qty >= 0) {
+        await _removeItem(index);
+        return;
+      }
+    } else if (qty <= 0) {
       await _removeItem(index);
       return;
     }
+
     await _runCartMutation(() async {
       final state = ref.read(penjualanProvider);
+      if (index < 0 || index >= state.items.length) return;
       final item = state.items[index];
 
       if (_isOfflineFirstMode) {
@@ -103,6 +117,7 @@ extension PenjualanCartX on _PenjualanScreenState {
         organisasiId: state.organisasiID,
         storeId: state.storeID,
         salesTipeId: state.salesTipeID,
+        returSource: state.returSource,
       );
 
       if (resMap['success'] != true) {
@@ -556,6 +571,476 @@ extension PenjualanCartX on _PenjualanScreenState {
     );
   }
 
+  /// D2: Dialog persetujuan atasan untuk retur > 48 jam.
+  /// Mengembalikan map `{approve_over_48h, approver_username, approver_password, approval_reason}`
+  /// bila user mengonfirmasi, atau `null` bila dibatalkan.
+  Future<Map<String, dynamic>?> _showReturOver48hApprovalDialog({
+    required String returNumber,
+    required double hoursElapsed,
+    required bool canSelfApprove,
+    String? initialError,
+  }) async {
+    final userCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final reasonCtrl = TextEditingController();
+    String? errText = initialError;
+
+    try {
+      return await showDialog<Map<String, dynamic>>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlgState) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.verified_user_outlined, color: Colors.orange),
+                SizedBox(width: 8),
+                Expanded(child: Text('Persetujuan Retur > 48 Jam')),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Invoice $returNumber sudah melewati batas 48 jam '
+                    '(${hoursElapsed.toStringAsFixed(1)} jam).\n'
+                    '${canSelfApprove ? "Akun Anda memiliki izin approval. Isi alasan wajib untuk melanjutkan." : "Diperlukan kredensial atasan/supervisor berizin approval beserta alasan wajib."}',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  if (!canSelfApprove) ...[
+                    TextField(
+                      controller: userCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Username Atasan / Supervisor',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: passCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Password Atasan / Supervisor',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  TextField(
+                    controller: reasonCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'Alasan Pengecualian (wajib, min 5 karakter)',
+                      hintText: 'Contoh: Produk cacat / transaksi offline terlambat sync',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (errText != null && errText!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errText!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  final reason = reasonCtrl.text.trim();
+                  if (reason.length < 5) {
+                    setDlgState(() {
+                      errText = 'Alasan pengecualian minimal 5 karakter.';
+                    });
+                    return;
+                  }
+                  if (!canSelfApprove &&
+                      (userCtrl.text.trim().isEmpty || passCtrl.text.isEmpty)) {
+                    setDlgState(() {
+                      errText = 'Username dan password atasan wajib diisi.';
+                    });
+                    return;
+                  }
+                  Navigator.pop(ctx, {
+                    'approve_over_48h': canSelfApprove,
+                    'approver_username': userCtrl.text.trim(),
+                    'approver_password': passCtrl.text,
+                    'approval_reason': reason,
+                  });
+                },
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.orange.shade800),
+                child: const Text(
+                  'Setujui & Lanjutkan',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      userCtrl.dispose();
+      passCtrl.dispose();
+      reasonCtrl.dispose();
+    }
+  }
+
+  /// D3: Minta keputusan kasir bila keranjang aktif tidak kosong sebelum memuat retur.
+  /// Return: `'replace'` | `'save_pending'` | `'cancel'`.
+  Future<String> _confirmOverwriteCartForRetur(String returNumber) async {
+    final choice = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: Colors.orange),
+            SizedBox(width: 8),
+            Expanded(child: Text('Keranjang Aktif Masih Terisi')),
+          ],
+        ),
+        content: Text(
+          'Memuat retur invoice $returNumber akan mengganti seluruh item yang ada di keranjang aktif saat ini.\n\n'
+          'Apakah Anda ingin menyimpan keranjang ke Pending terlebih dahulu, atau membuangnya dan lanjut retur?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Batal'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, 'save_pending'),
+            child: const Text('Simpan Pending Dulu'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, 'replace'),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            child: const Text(
+              'Buang & Lanjut Retur',
+              style: TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+    return choice ?? 'cancel';
+  }
+
+  /// D1: Sheet pemilihan item & qty retur parsial (0..qty_remaining) beserta
+  /// estimasi refund real-time sebelum kasir memuat retur ke keranjang.
+  Future<List<Map<String, dynamic>>?> _showReturItemSelectionSheet({
+    required String returNumber,
+    required List<Map<String, dynamic>> availableItems,
+  }) async {
+    // Default pilih seluruh sisa qty agar retur penuh cukup 1 tap;
+    // tersedia tombol Kosongkan & stepper per item untuk retur parsial.
+    final selectedQty = <String, int>{};
+    for (final it in availableItems) {
+      final key = (it['row_key'] ?? '').toString();
+      final rem = (it['qty_remaining'] as num?)?.toInt() ?? 0;
+      if (key.isNotEmpty && rem > 0) {
+        selectedQty[key] = rem;
+      }
+    }
+
+    return showModalBottomSheet<List<Map<String, dynamic>>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          double totalRefund = 0;
+          int totalChosenQty = 0;
+          for (final it in availableItems) {
+            final key = (it['row_key'] ?? '').toString();
+            final qty = selectedQty[key] ?? 0;
+            final unitRefund = (it['unit_refund'] as num?)?.toDouble() ?? 0.0;
+            final isFree = ((it['is_free'] as num?)?.toInt() ?? 0) == 1;
+            totalChosenQty += qty;
+            if (!isFree) {
+              totalRefund += unitRefund * qty;
+            }
+          }
+
+          return SafeArea(
+            child: SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.72,
+              child: Column(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF1D273B),
+                      borderRadius: BorderRadius.vertical(
+                        top: Radius.circular(16),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.assignment_return_outlined,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Pilih Item & Qty Retur',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              Text(
+                                'Invoice asal: $returNumber',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            setSheetState(() {
+                              for (final it in availableItems) {
+                                final key = (it['row_key'] ?? '').toString();
+                                final rem =
+                                    (it['qty_remaining'] as num?)?.toInt() ?? 0;
+                                selectedQty[key] = rem;
+                              }
+                            });
+                          },
+                          child: const Text(
+                            'Pilih Semua',
+                            style: TextStyle(color: Colors.amberAccent),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            setSheetState(() {
+                              for (final key in selectedQty.keys) {
+                                selectedQty[key] = 0;
+                              }
+                            });
+                          },
+                          child: const Text(
+                            'Reset',
+                            style: TextStyle(color: Colors.white70),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: availableItems.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (_, idx) {
+                        final it = availableItems[idx];
+                        final key = (it['row_key'] ?? '').toString();
+                        final nama = (it['nama'] ?? '').toString();
+                        final kode = (it['kode'] ?? '').toString();
+                        final qtyAsal = (it['qty_asal'] as num?)?.toInt() ?? 0;
+                        final qtyRet =
+                            (it['qty_returned'] as num?)?.toInt() ?? 0;
+                        final qtyRem =
+                            (it['qty_remaining'] as num?)?.toInt() ?? 0;
+                        final unitRefund =
+                            (it['unit_refund'] as num?)?.toDouble() ?? 0.0;
+                        final isFree =
+                            ((it['is_free'] as num?)?.toInt() ?? 0) == 1;
+                        final chosen = selectedQty[key] ?? 0;
+
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      nama,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '$kode · ${isFree ? "GRATIS" : "Refund/unit: Rp ${CurrencyFormat.format(unitRefund)}"}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                    Text(
+                                      qtyRet > 0
+                                          ? 'Asal: $qtyAsal · Sudah diretur: $qtyRet · Sisa: $qtyRem'
+                                          : 'Qty asal: $qtyAsal · Sisa dapat diretur: $qtyRem',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: qtyRem > 0
+                                            ? Colors.blueGrey
+                                            : Colors.red,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.remove_circle_outline,
+                                    ),
+                                    onPressed: chosen > 0
+                                        ? () => setSheetState(
+                                            () => selectedQty[key] = chosen - 1,
+                                          )
+                                        : null,
+                                  ),
+                                  SizedBox(
+                                    width: 32,
+                                    child: Text(
+                                      '$chosen',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 15,
+                                        color: chosen > 0
+                                            ? Colors.red.shade700
+                                            : Colors.grey,
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.add_circle_outline),
+                                    onPressed: chosen < qtyRem
+                                        ? () => setSheetState(
+                                            () => selectedQty[key] = chosen + 1,
+                                          )
+                                        : null,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade100,
+                      border: Border(
+                        top: BorderSide(color: Colors.grey.shade300),
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              'Total Qty Diretur: $totalChosenQty',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              'Estimasi Refund: Rp ${CurrencyFormat.format(totalRefund)}',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                                color: Colors.red.shade700,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text('Batal'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              flex: 2,
+                              child: ElevatedButton(
+                                onPressed: totalChosenQty > 0
+                                    ? () {
+                                        final chosenList =
+                                            <Map<String, dynamic>>[];
+                                        for (final it in availableItems) {
+                                          final key =
+                                              (it['row_key'] ?? '').toString();
+                                          final qty = selectedQty[key] ?? 0;
+                                          if (qty > 0) {
+                                            chosenList.add({
+                                              'row_key': key,
+                                              'dim_produk_id':
+                                                  it['dim_produk_id'],
+                                              'qty': qty,
+                                              'packages_notes':
+                                                  it['packages_notes'] ?? '',
+                                              'is_free': it['is_free'] ?? 0,
+                                            });
+                                          }
+                                        }
+                                        Navigator.pop(ctx, chosenList);
+                                      }
+                                    : null,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.red.shade700,
+                                ),
+                                child: const Text(
+                                  'Muat ke Keranjang Retur',
+                                  style: TextStyle(color: Colors.white),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // NOTE: cekRetur sengaja di luar _runCartMutation — itu cuma validasi
   // read-only, belum menyentuh temp_invoice, jadi kasir masih bebas
   // ngetik ulang nomor retur tanpa kena lock. Lock baru mulai begitu
@@ -565,11 +1050,48 @@ extension PenjualanCartX on _PenjualanScreenState {
   Future<void> _prosesRetur(String returNumber) async {
     final state = ref.read(penjualanProvider);
 
-    final cekRes = await CartService.checkReturn(
+    bool approveOver48h = false;
+    String approverUsername = '';
+    String approverPassword = '';
+    String approvalReason = '';
+
+    var cekRes = await CartService.checkReturn(
       nomorInvoice: returNumber,
       storeId: state.storeID,
       organisasiId: state.organisasiID,
     );
+
+    // D2: Jika melewati 48 jam dan server meminta approval atasan, buka jalur approval
+    while (cekRes['success'] != true &&
+        cekRes['requires_approval'] == true &&
+        mounted) {
+      final hours = (cekRes['hours_elapsed'] as num?)?.toDouble() ?? 48.0;
+      final canSelf = cekRes['can_self_approve'] == true;
+      final appr = await _showReturOver48hApprovalDialog(
+        returNumber: returNumber,
+        hoursElapsed: hours,
+        canSelfApprove: canSelf,
+        initialError: (approverUsername.isNotEmpty || approvalReason.isNotEmpty)
+            ? cekRes['message']?.toString()
+            : null,
+      );
+      if (appr == null) return; // kasir membatalkan approval
+
+      approveOver48h = appr['approve_over_48h'] == true;
+      approverUsername = (appr['approver_username'] ?? '').toString();
+      approverPassword = (appr['approver_password'] ?? '').toString();
+      approvalReason = (appr['approval_reason'] ?? '').toString();
+
+      cekRes = await CartService.checkReturn(
+        nomorInvoice: returNumber,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        approveOver48h: approveOver48h,
+        approverUsername: approverUsername,
+        approverPassword: approverPassword,
+        approvalReason: approvalReason,
+      );
+    }
 
     if (cekRes['success'] != true) {
       await _showErrorAlert(
@@ -577,6 +1099,39 @@ extension PenjualanCartX on _PenjualanScreenState {
         title: 'Retur Tidak Valid',
       );
       return;
+    }
+
+    if (!mounted) return;
+
+    // D3: Bila keranjang aktif tidak kosong, minta konfirmasi kasir sebelum menimpa cart
+    final latestBeforeLoad = ref.read(penjualanProvider);
+    if (latestBeforeLoad.items.isNotEmpty) {
+      final decision = await _confirmOverwriteCartForRetur(returNumber);
+      if (decision == 'cancel') return;
+      if (decision == 'save_pending') {
+        _showPendingDialog();
+        return;
+      }
+    }
+
+    // D1: Pilih item & qty retur parsial bila server mengembalikan daftar item
+    List<Map<String, dynamic>>? selectedReturItems;
+    final rawItems = cekRes['items'];
+    if (rawItems is List && rawItems.isNotEmpty) {
+      final parsedItems = rawItems
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((it) => ((it['qty_remaining'] as num?)?.toInt() ?? 0) > 0)
+          .toList();
+      if (parsedItems.isNotEmpty && mounted) {
+        selectedReturItems = await _showReturItemSelectionSheet(
+          returNumber: returNumber,
+          availableItems: parsedItems,
+        );
+        if (selectedReturItems == null || selectedReturItems.isEmpty) {
+          return; // dibatalkan kasir; keranjang aktif tidak disentuh
+        }
+      }
     }
 
     await _runCartMutation(() async {
@@ -587,12 +1142,23 @@ extension PenjualanCartX on _PenjualanScreenState {
         organisasiId: state.organisasiID,
         deviceToken: _deviceToken,
         salesTipeId: state.salesTipeID,
+        returItems: selectedReturItems,
+        approveOver48h: approveOver48h,
+        approverUsername: approverUsername,
+        approverPassword: approverPassword,
+        approvalReason: approvalReason,
       );
 
       if (loadRes['success'] == true) {
         final notifier = ref.read(penjualanProvider.notifier);
         notifier.setReturSource(returNumber);
         notifier.setRedeemPoints(0);
+
+        // Simpan informasi approval > 48 jam agar ikut dikirim saat prosesBayar
+        _returApproveOver48h = approveOver48h;
+        _returApproverUsername = approverUsername;
+        _returApproverPassword = approverPassword;
+        _returApprovalReason = approvalReason;
 
         // Auto-set member invoice asal bila ada agar reversal loyalty konsisten;
         // jika invoice asal tidak punya member, bersihkan member sebelumnya.
@@ -628,7 +1194,11 @@ extension PenjualanCartX on _PenjualanScreenState {
         await _refreshFromApi();
 
         // Beri info bila transaksi asal punya mutasi poin
+        final estRefund = (loadRes['estimated_refund'] as num?)?.toDouble();
         String returMsg = 'Mode retur aktif — $returNumber';
+        if (estRefund != null && estRefund > 0) {
+          returMsg += ' · Refund Rp ${CurrencyFormat.format(estRefund)}';
+        }
         final rawLoyaltyOrig = loadRes['loyalty_orig'];
         if (rawLoyaltyOrig is Map) {
           final origEarn =
@@ -638,12 +1208,10 @@ extension PenjualanCartX on _PenjualanScreenState {
           if (origEarn > 0 || origRedeem > 0) {
             final parts = <String>[];
             if (origEarn > 0) {
-              parts.add('tarik earn ${CurrencyFormat.format(origEarn)} pt');
+              parts.add('tarik earn proporsional');
             }
             if (origRedeem > 0) {
-              parts.add(
-                'kembalikan redeem ${CurrencyFormat.format(origRedeem)} pt',
-              );
+              parts.add('kembalikan redeem proporsional');
             }
             returMsg += ' (${parts.join(', ')} saat bayar)';
           }

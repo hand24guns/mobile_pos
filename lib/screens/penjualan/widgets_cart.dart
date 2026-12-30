@@ -179,6 +179,27 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                           ),
                         ),
                       ),
+                    if (item.qty < 0)
+                      Container(
+                        margin: const EdgeInsets.only(left: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.red.shade300),
+                        ),
+                        child: Text(
+                          'RETUR',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.red.shade800,
+                          ),
+                        ),
+                      ),
                     _buildDiskonSourceBadge(item),
                   ],
                   ),
@@ -216,13 +237,21 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                         minWidth: 32,
                         minHeight: 32,
                       ),
+                      // D1: untuk item retur (qty < 0), tombol '-' mengurangi
+                      // jumlah yang diretur (mis. -3 -> -2; -1 -> 0 hapus item)
                       onPressed: item.isFree
                           ? null
-                          : () => _updateQty(i, item.qty - 1),
+                          : () => _updateQty(
+                                i,
+                                item.qty < 0 ? item.qty + 1 : item.qty - 1,
+                              ),
                     ),
                     Text(
-                      '${item.qty}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                      item.qty < 0 ? '${item.qty}' : '${item.qty}',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: item.qty < 0 ? Colors.red.shade700 : null,
+                      ),
                     ),
                     IconButton(
                       icon: const Icon(Icons.add_circle_outline, size: 22),
@@ -231,9 +260,14 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                         minWidth: 32,
                         minHeight: 32,
                       ),
+                      // D1: untuk item retur (qty < 0), tombol '+' menambah
+                      // jumlah yang diretur (mis. -2 -> -3; server jaga <= sisa)
                       onPressed: item.isFree
                           ? null
-                          : () => _updateQty(i, item.qty + 1),
+                          : () => _updateQty(
+                                i,
+                                item.qty < 0 ? item.qty - 1 : item.qty + 1,
+                              ),
                     ),
                     const Spacer(),
                     Text(
@@ -524,6 +558,27 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                             ),
                           ),
                         ),
+                      if (item.qty < 0)
+                        Container(
+                          margin: const EdgeInsets.only(left: 4),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: Colors.red.shade300),
+                          ),
+                          child: Text(
+                            'RETUR',
+                            style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.red.shade800,
+                            ),
+                          ),
+                        ),
                       _buildDiskonSourceBadge(item, compact: true),
                     ],
                   ),
@@ -541,11 +596,17 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                       ),
                       onPressed: item.isFree
                           ? null
-                          : () => _updateQty(i, item.qty - 1),
+                          : () => _updateQty(
+                                i,
+                                item.qty < 0 ? item.qty + 1 : item.qty - 1,
+                              ),
                     ),
                     Text(
                       '${item.qty}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: item.qty < 0 ? Colors.red.shade700 : null,
+                      ),
                     ),
                     IconButton(
                       icon: const Icon(Icons.add_circle_outline, size: 20),
@@ -556,7 +617,10 @@ extension PenjualanCartWidgetsX on _PenjualanScreenState {
                       ),
                       onPressed: item.isFree
                           ? null
-                          : () => _updateQty(i, item.qty + 1),
+                          : () => _updateQty(
+                                i,
+                                item.qty < 0 ? item.qty - 1 : item.qty + 1,
+                              ),
                     ),
                     const Spacer(),
                     Text(

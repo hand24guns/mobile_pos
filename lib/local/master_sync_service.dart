@@ -147,7 +147,7 @@ class MasterSyncService {
     final scopedUrl = (baseUrlOverride ?? ApiService.baseUrl).trim();
     final deviceToken =
         (deviceTokenOverride ?? await _safeGetDeviceToken()).trim();
-    final dio = dioOverride ?? ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio(autoLogoutOn401: false);
 
     // ── 1. Fetch halaman 1 (seluruh master + member halaman 1) ──
     Map<String, dynamic> page1;

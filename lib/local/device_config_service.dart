@@ -197,7 +197,7 @@ class DeviceConfigService {
 
     Map<String, dynamic> data;
     try {
-      final dio = dioOverride ?? ApiService.getDio();
+      final dio = dioOverride ?? ApiService.getDio(autoLogoutOn401: false);
       final response = await dio.post(
         '/penjualan.php',
         data: FormData.fromMap({
@@ -387,7 +387,7 @@ class DeviceConfigService {
 
     Map<String, dynamic> data;
     try {
-      final dio = dioOverride ?? ApiService.getDio();
+      final dio = dioOverride ?? ApiService.getDio(autoLogoutOn401: false);
       final response = await dio.post(
         '/penjualan.php',
         data: FormData.fromMap({
@@ -738,7 +738,7 @@ class DeviceConfigService {
           ? dateYmd.trim()
           : ClockService.formatWibDateYmd(ClockService.instance.effectiveNow());
 
-      final dio = dioOverride ?? ApiService.getDio();
+      final dio = dioOverride ?? ApiService.getDio(autoLogoutOn401: false);
       final response = await dio.post(
         '/penjualan.php',
         data: FormData.fromMap({

@@ -355,7 +355,7 @@ class CartService {
   }
 
   // ============================================================
-  // UPDATE QTY ITEM
+  // UPDATE QTY ITEM (D1: mendukung qty negatif untuk retur parsial)
   // RPC: POST /penjualan.php (action: updateQty)
   // ============================================================
   static Future<Map<String, dynamic>> updateQty({
@@ -368,8 +368,10 @@ class CartService {
     required int organisasiId,
     required int storeId,
     required int salesTipeId,
+    String returSource = '',
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -387,11 +389,18 @@ class CartService {
           'organisasi_id': organisasiId,
           'store_id': storeId,
           'salestipe_id': salesTipeId,
+          if (returSource.trim().isNotEmpty) 'retur_source': returSource.trim(),
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      final parsed = _parseData(e.response?.data);
+      if (parsed.isNotEmpty) {
+        return {...parsed, 'success': false};
+      }
+      return {'success': false, 'message': 'Gagal mengubah qty item'};
     } catch (_) {
-      return {'success': false};
+      return {'success': false, 'message': 'Gagal mengubah qty item'};
     }
 
     return _parseData(responseData);
@@ -584,15 +593,20 @@ class CartService {
   }
 
   // ============================================================
-  // CEK RETUR
+  // CEK RETUR (D1: sisa item kumulatif + D2: approval atasan > 48 jam)
   // RPC: POST /penjualan.php (action: cekRetur)
   // ============================================================
   static Future<Map<String, dynamic>> checkReturn({
     required String nomorInvoice,
     int storeId = 0,
     int organisasiId = 0,
+    bool approveOver48h = false,
+    String approverUsername = '',
+    String approverPassword = '',
+    String approvalReason = '',
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -604,9 +618,22 @@ class CartService {
           'retur_number': nomorInvoice,
           if (storeId > 0) 'store_id': storeId,
           if (organisasiId > 0) 'organisasi_id': organisasiId,
+          if (approveOver48h) 'approve_over_48h': '1',
+          if (approverUsername.trim().isNotEmpty)
+            'approver_username': approverUsername.trim(),
+          if (approverPassword.isNotEmpty)
+            'approver_password': approverPassword,
+          if (approvalReason.trim().isNotEmpty)
+            'approval_reason': approvalReason.trim(),
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      final parsed = _parseData(e.response?.data);
+      if (parsed.isNotEmpty) {
+        return {...parsed, 'success': false};
+      }
+      return {'success': false, 'message': 'Gagal cek retur'};
     } catch (_) {
       return {'success': false, 'message': 'Gagal cek retur'};
     }
@@ -615,7 +642,7 @@ class CartService {
   }
 
   // ============================================================
-  // LOAD RETUR (Muat item retur ke dalam transaksi aktif)
+  // LOAD RETUR (Muat item retur parsial/penuh ke transaksi aktif — D1/D2/D3)
   // RPC: POST /penjualan.php (action: loadRetur)
   // ============================================================
   static Future<Map<String, dynamic>> loadReturn({
@@ -625,17 +652,31 @@ class CartService {
     required int storeId,
     required String deviceToken,
     required int salesTipeId,
+    List<Map<String, dynamic>>? returItems,
+    bool approveOver48h = false,
+    String approverUsername = '',
+    String approverPassword = '',
+    String approvalReason = '',
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
-    final payload = {
+    final payload = <String, dynamic>{
       'nomor_invoice': nomorInvoice,
       'number': number,
       'organisasi_id': organisasiId,
       'store_id': storeId,
       'device_token': deviceToken,
       'salestipe_id': salesTipeId,
+      if (returItems != null && returItems.isNotEmpty)
+        'retur_items': jsonEncode(returItems),
+      if (approveOver48h) 'approve_over_48h': '1',
+      if (approverUsername.trim().isNotEmpty)
+        'approver_username': approverUsername.trim(),
+      if (approverPassword.isNotEmpty) 'approver_password': approverPassword,
+      if (approvalReason.trim().isNotEmpty)
+        'approval_reason': approvalReason.trim(),
     };
 
     try {
@@ -647,6 +688,12 @@ class CartService {
         }),
       );
       responseData = res.data;
+    } on DioException catch (e) {
+      final parsed = _parseData(e.response?.data);
+      if (parsed.isNotEmpty) {
+        return {...parsed, 'success': false};
+      }
+      return {'success': false, 'message': 'Gagal memuat item retur'};
     } catch (_) {
       return {'success': false, 'message': 'Gagal memuat item retur'};
     }
