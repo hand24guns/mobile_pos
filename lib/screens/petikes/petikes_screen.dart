@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../services/petty_cash_service.dart';
+import '../../services/session_service.dart';
 import '../../services/store_service.dart';
 import 'petikes_entry_screen.dart';
 
@@ -23,14 +24,32 @@ const Color _expenseBlueText = Color(0xFF2872D8);
 const Color _expenseBlueBg = Color(0xFFEAF2FD);
 
 class KasKecilScreen extends StatefulWidget {
-  // Sama seperti LaporanScreen/PengaturanScreen: outlets datang dari
-  // session login (HomeScreen._outlets), bukan di-fetch ulang lewat
-  // getStores() di sini. Kasir dengan akses 1 store otomatis cuma
-  // lihat store itu; role dengan akses banyak store bisa pilih lewat
-  // dropdown filter.
+  // Daftar dim_divisi_id yang boleh diakses user dari session login
+  // (HomeScreen._outlets). Nama toko di-resolve lewat StoreService.getStores
+  // (sesuai organisasi/akses user) agar dropdown menampilkan nama toko,
+  // bukan kode "Store {dim_divisi_id}".
   final List<int> outlets;
 
-  const KasKecilScreen({super.key, required this.outlets});
+  // Hook opsional untuk pengujian terisolasi (tanpa HTTP/SQLite nyata).
+  final Future<List<Map<String, dynamic>>> Function()? loadStoresOverride;
+  final Future<Map<int, String>> Function()? loadLocalStoreNamesOverride;
+  final Future<Map<String, dynamic>> Function(int storeId)?
+      resolveOrganisasiIdOverride;
+  final Future<Map<String, dynamic>> Function({
+    required int storeId,
+    required int organisasiId,
+    required String startDate,
+    required String endDate,
+  })? loadPettyCashListOverride;
+
+  const KasKecilScreen({
+    super.key,
+    required this.outlets,
+    this.loadStoresOverride,
+    this.loadLocalStoreNamesOverride,
+    this.resolveOrganisasiIdOverride,
+    this.loadPettyCashListOverride,
+  });
 
   @override
   State<KasKecilScreen> createState() => _KasKecilScreenState();
@@ -39,6 +58,11 @@ class KasKecilScreen extends StatefulWidget {
 class _KasKecilScreenState extends State<KasKecilScreen> {
   int _organisasiID = 0;
   int? _selectedStoreId;
+  int _storeRequestId = 0;
+
+  late List<int> _availableOutlets;
+  Map<int, String> _storeNames = {};
+  bool _isLoadingStores = false;
 
   DateTime _startDate = DateTime.now().subtract(const Duration(days: 7));
   DateTime _endDate = DateTime.now();
@@ -48,37 +72,134 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
   List<Map<String, dynamic>> _dataPerTanggal = [];
   double _saldoTotal = 0;
 
+  static List<int> _dedupeOutlets(List<int> outlets) {
+    final result = <int>[];
+    for (final id in outlets) {
+      if (id > 0 && !result.contains(id)) {
+        result.add(id);
+      }
+    }
+    return result;
+  }
+
   @override
   void initState() {
     super.initState();
-    _selectedStoreId = widget.outlets.length == 1 ? widget.outlets.first : null;
+    _availableOutlets = _dedupeOutlets(widget.outlets);
+    _selectedStoreId =
+        _availableOutlets.length == 1 ? _availableOutlets.first : null;
+    _isLoadingStores = _availableOutlets.isNotEmpty;
     _init();
   }
 
   Future<void> _init() async {
+    final reqId = ++_storeRequestId;
     try {
       if (_selectedStoreId != null) {
-        await _loadOrganisasi(_selectedStoreId!);
-        await _loadData();
+        final initialStoreId = _selectedStoreId!;
+        await Future.wait([
+          _loadStores(),
+          () async {
+            await _loadOrganisasi(initialStoreId, requestId: reqId);
+            await _loadData(requestId: reqId);
+          }(),
+        ]);
+      } else {
+        await _loadStores();
+        if (!mounted || reqId != _storeRequestId) return;
+        if (_availableOutlets.length == 1) {
+          final onlyStore = _availableOutlets.first;
+          setState(() => _selectedStoreId = onlyStore);
+          await _loadOrganisasi(onlyStore, requestId: reqId);
+          await _loadData(requestId: reqId);
+        }
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || reqId != _storeRequestId) return;
       setState(() => _errorMessage = 'Gagal memuat data awal.');
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted && reqId == _storeRequestId) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingStores = false;
+        });
+      }
     }
+  }
+
+  Future<void> _loadStores() async {
+    if (_availableOutlets.isEmpty) {
+      if (mounted) setState(() => _isLoadingStores = false);
+      return;
+    }
+
+    try {
+      List<Map<String, dynamic>> rawStores;
+      if (widget.loadStoresOverride != null) {
+        rawStores = await widget.loadStoresOverride!();
+      } else {
+        final session = await SessionService.getSession();
+        final userId = int.tryParse(session['user_id']?.toString() ?? '');
+        rawStores = await StoreService.getStores(userId: userId);
+      }
+
+      var resolved = StoreService.resolveAccessibleStores(
+        allowedOutlets: widget.outlets,
+        rawStores: rawStores,
+      );
+
+      final hasMissingName = resolved.outlets.any(
+        (id) => (resolved.names[id] ?? '').trim().isEmpty,
+      );
+      if (hasMissingName) {
+        final localNames = widget.loadLocalStoreNamesOverride != null
+            ? await widget.loadLocalStoreNamesOverride!()
+            : await StoreService.getLocalStoreNames();
+        if (localNames.isNotEmpty) {
+          resolved = StoreService.resolveAccessibleStores(
+            allowedOutlets: widget.outlets,
+            rawStores: rawStores,
+            fallbackNames: localNames,
+          );
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _availableOutlets = resolved.outlets;
+        _storeNames = resolved.names;
+        if (_selectedStoreId != null &&
+            !_availableOutlets.contains(_selectedStoreId)) {
+          _selectedStoreId =
+              _availableOutlets.length == 1 ? _availableOutlets.first : null;
+        }
+        _isLoadingStores = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingStores = false);
+    }
+  }
+
+  String _storeLabel(int id) {
+    final nama = (_storeNames[id] ?? '').trim();
+    return nama.isNotEmpty ? nama : 'Store $id';
   }
 
   // organisasi_id tidak tersimpan di session, jadi tetap diambil per
   // store terpilih lewat action getOrganisasiID (MasterHandler.php),
   // sama seperti pola di invoice_list_screen.dart.
-  Future<void> _loadOrganisasi(int storeId) async {
-    final orgData = await StoreService.getOrganisasiId(storeId);
-    _organisasiID = (orgData['organisasi_id'] as int?) ?? 0;
+  Future<void> _loadOrganisasi(int storeId, {int? requestId}) async {
+    final orgData = widget.resolveOrganisasiIdOverride != null
+        ? await widget.resolveOrganisasiIdOverride!(storeId)
+        : await StoreService.getOrganisasiId(storeId);
+    if (requestId != null && requestId != _storeRequestId) return;
+    _organisasiID =
+        int.tryParse('${orgData['organisasi_id'] ?? ''}') ?? 0;
   }
 
   Future<void> _onStoreChanged(int? storeId) async {
     if (storeId == null) return;
+    final reqId = ++_storeRequestId;
     setState(() {
       _selectedStoreId = storeId;
       _isLoading = true;
@@ -86,18 +207,22 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
     });
 
     try {
-      await _loadOrganisasi(storeId);
-      await _loadData();
+      await _loadOrganisasi(storeId, requestId: reqId);
+      if (!mounted || reqId != _storeRequestId) return;
+      await _loadData(requestId: reqId);
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || reqId != _storeRequestId) return;
       setState(() => _errorMessage = 'Gagal memuat data organisasi.');
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted && reqId == _storeRequestId) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
-  Future<void> _loadData() async {
+  Future<void> _loadData({int? requestId}) async {
     if (_selectedStoreId == null) return;
+    final activeReqId = requestId ?? _storeRequestId;
 
     setState(() {
       _isLoading = true;
@@ -105,14 +230,23 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
     });
 
     try {
-      final res = await PettyCashService.getPettyCashList(
-        storeId: _selectedStoreId!,
-        organisasiId: _organisasiID,
-        startDate: DateFormat('yyyy-MM-dd').format(_startDate),
-        endDate: DateFormat('yyyy-MM-dd').format(_endDate),
-      );
+      final startDate = DateFormat('yyyy-MM-dd').format(_startDate);
+      final endDate = DateFormat('yyyy-MM-dd').format(_endDate);
+      final res = widget.loadPettyCashListOverride != null
+          ? await widget.loadPettyCashListOverride!(
+              storeId: _selectedStoreId!,
+              organisasiId: _organisasiID,
+              startDate: startDate,
+              endDate: endDate,
+            )
+          : await PettyCashService.getPettyCashList(
+              storeId: _selectedStoreId!,
+              organisasiId: _organisasiID,
+              startDate: startDate,
+              endDate: endDate,
+            );
 
-      if (!mounted) return;
+      if (!mounted || activeReqId != _storeRequestId) return;
 
       if (res['success'] == true) {
         setState(() {
@@ -125,10 +259,12 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
             res['message']?.toString() ?? 'Gagal memuat data kas kecil.');
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || activeReqId != _storeRequestId) return;
       setState(() => _errorMessage = 'Gagal terhubung ke server.');
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted && activeReqId == _storeRequestId) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
@@ -156,9 +292,10 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
       context,
       MaterialPageRoute(
         builder: (_) => KasKecilEntryScreen(
-          outlets: widget.outlets,
+          outlets: _availableOutlets,
           initialStoreId: _selectedStoreId!,
           organisasiID: _organisasiID,
+          storeNames: Map<int, String>.from(_storeNames),
         ),
       ),
     );
@@ -299,7 +436,7 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (widget.outlets.length > 1) ...[
+                if (_availableOutlets.length > 1) ...[
                   _buildStoreField(),
                   const SizedBox(height: 12),
                 ],
@@ -321,8 +458,18 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
   }
 
   Widget _buildStoreField() {
+    final selected = (_selectedStoreId != null &&
+            _availableOutlets.contains(_selectedStoreId))
+        ? _selectedStoreId
+        : null;
+
     return DropdownButtonFormField<int>(
-      value: _selectedStoreId,
+      initialValue: _isLoadingStores ? null : selected,
+      isExpanded: true,
+      hint: Text(
+        _isLoadingStores ? 'Memuat daftar toko...' : 'Pilih toko',
+        overflow: TextOverflow.ellipsis,
+      ),
       decoration: InputDecoration(
         labelText: 'Store',
         filled: true,
@@ -333,10 +480,20 @@ class _KasKecilScreenState extends State<KasKecilScreen> {
         ),
         isDense: true,
       ),
-      items: widget.outlets
-          .map((o) => DropdownMenuItem(value: o, child: Text('Store $o')))
-          .toList(),
-      onChanged: _onStoreChanged,
+      items: _isLoadingStores
+          ? const []
+          : _availableOutlets
+              .map(
+                (o) => DropdownMenuItem<int>(
+                  value: o,
+                  child: Text(
+                    _storeLabel(o),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+      onChanged: _isLoadingStores ? null : _onStoreChanged,
     );
   }
 

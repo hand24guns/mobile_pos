@@ -313,8 +313,21 @@ class LocalCartRepository {
     };
   }
 
+  /// Normalisasi digit awalan nomor HP Indonesia (`62...` -> `0...`) untuk
+  /// perbandingan prioritas prefix dengan `telp_masked` (F2 Gelombang 2B).
+  static String _normalizePhonePrefixDigits(String raw) {
+    final digits = raw.replaceAll(RegExp(r'\D+'), '');
+    if (digits.startsWith('62') && digits.length >= 3) {
+      return '0${digits.substring(2)}';
+    }
+    return digits;
+  }
+
   /// Cari member dari cache SQLite `local_members` (terindeks nama, telp termasking,
   /// 4 digit terakhir HP `telp_last4`, kode). F2: tidak mengembalikan PII email mentah.
+  /// Gelombang 2B: jika kasir mengetik nomor HP penuh (mis. `081234567890` atau
+  /// `+62 812-3456-7890`), otomatis ekstrak 4 digit terakhir untuk mencocokkan
+  /// `telp_last4` dan prioritaskan hasil yang awalan `telp_masked`-nya cocok.
   static Future<List<Map<String, dynamic>>> searchMembers({
     required int organisasiId,
     required String keyword,
@@ -326,16 +339,31 @@ class LocalCartRepository {
     if (q.isEmpty) return const [];
 
     final like = '%$q%';
+    final hasLetters = RegExp(r'[a-zA-Z]').hasMatch(q);
+    final digitsOnly = q.replaceAll(RegExp(r'\D+'), '');
+    final phoneLast4Query = (!hasLetters && digitsOnly.length >= 4)
+        ? digitsOnly.substring(digitsOnly.length - 4)
+        : '';
+
+    final whereBuffer = StringBuffer(
+      'organisasi_id = ? AND (LOWER(nama) LIKE LOWER(?) OR LOWER(telp) LIKE LOWER(?) OR LOWER(telp_last4) LIKE LOWER(?) OR LOWER(kode) LIKE LOWER(?)',
+    );
+    final whereArgs = <Object?>[organisasiId, like, like, like, like];
+    if (phoneLast4Query.isNotEmpty) {
+      whereBuffer.write(' OR telp_last4 = ?');
+      whereArgs.add(phoneLast4Query);
+    }
+    whereBuffer.write(')');
+
     final rows = await db.query(
       'local_members',
-      where:
-          'organisasi_id = ? AND (LOWER(nama) LIKE LOWER(?) OR LOWER(telp) LIKE LOWER(?) OR LOWER(telp_last4) LIKE LOWER(?) OR LOWER(kode) LIKE LOWER(?))',
-      whereArgs: [organisasiId, like, like, like, like],
+      where: whereBuffer.toString(),
+      whereArgs: whereArgs,
       orderBy: 'nama ASC',
       limit: 50,
     );
 
-    return rows.map((r) {
+    final mapped = rows.map((r) {
       final maskedTelp = LocalDatabase.maskPhone((r['telp'] ?? '').toString());
       final storedMaskedEmail = (r['email_masked'] ?? '').toString().trim();
       final legacyEmail = (r['email'] ?? '').toString().trim();
@@ -362,6 +390,37 @@ class LocalCartRepository {
         'loyalty_active': loyaltyActive,
       };
     }).toList();
+
+    // Bila input berupa nomor HP panjang (>= 7 digit tanpa huruf), prioritaskan
+    // kandidat yang awalan terlihat di `telp_masked` cocok dengan nomor input.
+    if (phoneLast4Query.isNotEmpty && digitsOnly.length >= 7 && mapped.length > 1) {
+      final normQueryDigits = _normalizePhonePrefixDigits(digitsOnly);
+
+      int rankMember(Map<String, dynamic> m) {
+        final last4 = (m['telp_last4'] ?? '').toString();
+        final masked = (m['telp_masked'] ?? '').toString();
+        final starIdx = masked.indexOf('*');
+        final visiblePrefix = starIdx > 0 ? masked.substring(0, starIdx) : masked;
+        final normPrefix = _normalizePhonePrefixDigits(visiblePrefix);
+        final prefixMatches = normPrefix.length >= 2 &&
+            normQueryDigits.startsWith(normPrefix);
+        if (last4 == phoneLast4Query && prefixMatches) return 0;
+        if (last4 == phoneLast4Query) return 1;
+        return 2;
+      }
+
+      mapped.sort((a, b) {
+        final ra = rankMember(a);
+        final rb = rankMember(b);
+        if (ra != rb) return ra.compareTo(rb);
+        return (a['nama'] ?? '')
+            .toString()
+            .toLowerCase()
+            .compareTo((b['nama'] ?? '').toString().toLowerCase());
+      });
+    }
+
+    return mapped;
   }
 
   // ============================================================

@@ -39,7 +39,9 @@ class KasKecilEntryScreen extends StatefulWidget {
   // 'getStores' (sama seperti pola di ItemTerjualReportScreen).
   final Map<int, String> storeNames;
 
-  // Hook opsional untuk pengujian terisolasi (tanpa HTTP nyata).
+  // Hook opsional untuk pengujian terisolasi (tanpa HTTP/SQLite nyata).
+  final Future<List<Map<String, dynamic>>> Function()? loadStoresOverride;
+  final Future<Map<int, String>> Function()? loadLocalStoreNamesOverride;
   final Future<Map<String, dynamic>> Function(int storeId)?
       resolveOrganisasiIdOverride;
   final Future<List<Map<String, dynamic>>> Function(int organisasiId)?
@@ -65,6 +67,8 @@ class KasKecilEntryScreen extends StatefulWidget {
     required this.initialStoreId,
     required this.organisasiID,
     this.storeNames = const {},
+    this.loadStoresOverride,
+    this.loadLocalStoreNamesOverride,
     this.resolveOrganisasiIdOverride,
     this.loadOpexOverride,
     this.loadNumberOverride,
@@ -78,6 +82,7 @@ class KasKecilEntryScreen extends StatefulWidget {
 class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
   late int _selectedStoreId;
   late int _organisasiID;
+  late List<int> _availableOutlets;
   int _storeSwitchRequestId = 0;
   DateTime _tanggal = DateTime.now();
   String? _tipe; // 'masuk' atau 'keluar'
@@ -90,14 +95,42 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
   final List<XFile> _images = [];
 
   bool _isLoadingOpex = true;
+  bool _isLoadingStores = false;
   bool _isLoadingNumber = false;
   bool _isSaving = false;
+
+  static List<int> _dedupeOutlets(List<int> outlets, {int? ensureInclude}) {
+    final result = <int>[];
+    for (final id in outlets) {
+      if (id > 0 && !result.contains(id)) {
+        result.add(id);
+      }
+    }
+    if (ensureInclude != null &&
+        ensureInclude > 0 &&
+        !result.contains(ensureInclude)) {
+      result.insert(0, ensureInclude);
+    }
+    return result;
+  }
 
   @override
   void initState() {
     super.initState();
     _selectedStoreId = widget.initialStoreId;
     _organisasiID = widget.organisasiID;
+    _availableOutlets = _dedupeOutlets(
+      widget.outlets,
+      ensureInclude: _selectedStoreId,
+    );
+    _storeNames = {
+      for (final entry in widget.storeNames.entries)
+        if (entry.value.trim().isNotEmpty) entry.key: entry.value.trim(),
+    };
+    final hasAllStoreNames = _availableOutlets.every(
+      (id) => (_storeNames[id] ?? '').isNotEmpty,
+    );
+    _isLoadingStores = !hasAllStoreNames;
     _init();
   }
 
@@ -112,10 +145,8 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
 
   Future<void> _init() async {
     final futures = <Future<void>>[_loadOpex()];
-    if (widget.storeNames.isEmpty) {
-      final session = await SessionService.getSession();
-      final userId = int.tryParse('${session['user_id'] ?? ''}');
-      futures.add(_loadStoreNames(userId));
+    if (_isLoadingStores) {
+      futures.add(_loadStoreNames());
     }
     await Future.wait(futures);
   }
@@ -124,20 +155,60 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
   // (MasterHandler.php) mengembalikan {id, nama} untuk semua outlet
   // yang bisa diakses user, dipakai supaya header tampilkan nama store
   // (bukan ID mentah).
-  Future<void> _loadStoreNames(int? userId) async {
+  Future<void> _loadStoreNames() async {
     try {
-      final list = await StoreService.getStores(userId: userId);
+      List<Map<String, dynamic>> list;
+      if (widget.loadStoresOverride != null) {
+        list = await widget.loadStoresOverride!();
+      } else {
+        final session = await SessionService.getSession();
+        final userId = int.tryParse('${session['user_id'] ?? ''}');
+        list = await StoreService.getStores(userId: userId);
+      }
+
+      var resolved = StoreService.resolveAccessibleStores(
+        allowedOutlets: _availableOutlets,
+        rawStores: list,
+        fallbackNames: _storeNames,
+      );
+
+      final missingName = resolved.outlets.any(
+        (id) => (resolved.names[id] ?? '').trim().isEmpty,
+      );
+      if (missingName) {
+        final localNames = widget.loadLocalStoreNamesOverride != null
+            ? await widget.loadLocalStoreNamesOverride!()
+            : await StoreService.getLocalStoreNames();
+        if (localNames.isNotEmpty) {
+          resolved = StoreService.resolveAccessibleStores(
+            allowedOutlets: _availableOutlets,
+            rawStores: list,
+            fallbackNames: {
+              ...localNames,
+              ..._storeNames,
+            },
+          );
+        }
+      }
+
       if (!mounted) return;
+      final nextOutlets = List<int>.from(resolved.outlets);
+      if (_selectedStoreId > 0 && !nextOutlets.contains(_selectedStoreId)) {
+        nextOutlets.insert(0, _selectedStoreId);
+      }
       setState(() {
+        _availableOutlets = nextOutlets;
         _storeNames = {
-          for (final s in list)
-            if (s['id'] != null)
-              (s['id'] is int ? s['id'] as int : int.parse('${s['id']}')):
-                  '${s['nama']}',
+          ..._storeNames,
+          ...resolved.names,
         };
       });
     } catch (_) {
       // gagal ambil nama store — header fallback tampilkan "Store {id}"
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingStores = false);
+      }
     }
   }
 
@@ -417,8 +488,10 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
     }
   }
 
-  String _storeLabel(int id) =>
-      widget.storeNames[id] ?? _storeNames[id] ?? 'Store $id';
+  String _storeLabel(int id) {
+    final nama = (_storeNames[id] ?? widget.storeNames[id] ?? '').trim();
+    return nama.isNotEmpty ? nama : 'Store $id';
+  }
 
   void _showSnack(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -433,7 +506,7 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
         foregroundColor: Colors.white,
         title: const Text('Input Kas Kecil'),
       ),
-      body: _isLoadingOpex
+      body: (_isLoadingOpex || _isLoadingStores)
           ? const Center(child: CircularProgressIndicator())
           : ListView(
               padding: const EdgeInsets.fromLTRB(14, 14, 14, 100),
@@ -453,8 +526,12 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
             height: 46,
             child: ElevatedButton.icon(
               style: ElevatedButton.styleFrom(backgroundColor: _blue),
-              onPressed:
-                  (_isSaving || _isLoadingOpex || _isLoadingNumber) ? null : _submit,
+              onPressed: (_isSaving ||
+                      _isLoadingOpex ||
+                      _isLoadingStores ||
+                      _isLoadingNumber)
+                  ? null
+                  : _submit,
               icon: _isSaving
                   ? const SizedBox(
                       width: 16,
@@ -484,17 +561,17 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
-                  child: widget.outlets.length > 1
+                  child: _availableOutlets.length > 1
                       ? DropdownButtonFormField<int>(
-                          value: _selectedStoreId,
+                          initialValue: _selectedStoreId,
                           isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Store',
                             border: OutlineInputBorder(),
                             isDense: true,
                           ),
-                          items: widget.outlets
-                              .map((o) => DropdownMenuItem(
+                          items: _availableOutlets
+                              .map((o) => DropdownMenuItem<int>(
                                     value: o,
                                     child: Text(_storeLabel(o),
                                         overflow: TextOverflow.ellipsis),
@@ -541,7 +618,7 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
               children: [
                 Expanded(
                   child: DropdownButtonFormField<String>(
-                    value: _tipe,
+                    initialValue: _tipe,
                     isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Tipe Kas',

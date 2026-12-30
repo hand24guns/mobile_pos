@@ -215,6 +215,12 @@ class _OfflineQuarantineScreenState extends State<OfflineQuarantineScreen> {
                             color: Colors.orange.shade800,
                           ),
                           _MiniMetric(
+                            label: 'Discount Drift',
+                            value:
+                                '${_reportSummary['discount_drift_count'] ?? 0}',
+                            color: Colors.amber.shade900,
+                          ),
+                          _MiniMetric(
                             label: 'Renamed (-R)',
                             value: '${_reportSummary['renamed_count'] ?? 0}',
                             color: Colors.blue.shade700,

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import '../local/local_database.dart';
 import 'api_service.dart';
 
 class StoreService {
@@ -201,6 +202,93 @@ class StoreService {
     return _parseResponse(responseData);
   }
 
+  // ── Helper parsing store id & nama ─────────────────────────
+  /// Ekstrak store ID (`id` / `dim_divisi_id` / `store_id`) secara aman.
+  static int? parseStoreId(Map<String, dynamic> store) {
+    final raw = store['id'] ?? store['dim_divisi_id'] ?? store['store_id'];
+    final id = int.tryParse(raw?.toString().trim() ?? '');
+    return (id != null && id > 0) ? id : null;
+  }
+
+  /// Ekstrak nama toko (`nama` / `store_name` / `name`) tanpa fallback kode.
+  static String parseStoreName(Map<String, dynamic> store) {
+    final raw = store['nama'] ?? store['store_name'] ?? store['name'] ?? '';
+    return raw.toString().trim();
+  }
+
+  /// Ambil cache nama toko (`store_id -> nama`) dari SQLite `local_stores`
+  /// sebagai fallback bila `getStores` sedang tidak dapat diakses / offline.
+  static Future<Map<int, String>> getLocalStoreNames() async {
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return const {};
+      final rows = await db.query('local_stores', columns: ['store_id', 'nama']);
+      final map = <int, String>{};
+      for (final row in rows) {
+        final id = int.tryParse(row['store_id']?.toString() ?? '');
+        final nama = (row['nama'] ?? '').toString().trim();
+        if (id != null && id > 0 && nama.isNotEmpty) {
+          map[id] = nama;
+        }
+      }
+      return map;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Memetakan hasil [getStores] menjadi daftar outlet valid & map `id -> nama`,
+  /// ter-filter ketat sesuai [allowedOutlets] dari session (fail-closed bila
+  /// [allowedOutlets] kosong).
+  ///
+  /// Jika [rawStores] berisi store yang cocok dengan [allowedOutlets], daftar
+  /// outlet mengikuti hasil server (sesuai organisasi & status aktif user)
+  /// sehingga ID store non-aktif / di luar organisasi tidak muncul sebagai kode.
+  /// Jika [rawStores] kosong/gagal, daftar [allowedOutlets] dipertahankan dan
+  /// nama tetap dilengkapi dari [fallbackNames] bila tersedia.
+  static ({List<int> outlets, Map<int, String> names}) resolveAccessibleStores({
+    required List<int> allowedOutlets,
+    required List<Map<String, dynamic>> rawStores,
+    Map<int, String> fallbackNames = const {},
+  }) {
+    final uniqueAllowed = <int>[];
+    for (final id in allowedOutlets) {
+      if (id > 0 && !uniqueAllowed.contains(id)) {
+        uniqueAllowed.add(id);
+      }
+    }
+    if (uniqueAllowed.isEmpty) {
+      return (outlets: const <int>[], names: const <int, String>{});
+    }
+    final allowedSet = uniqueAllowed.toSet();
+
+    final matchedOutlets = <int>[];
+    final names = <int, String>{};
+
+    for (final s in rawStores) {
+      final id = parseStoreId(s);
+      if (id == null || !allowedSet.contains(id)) continue;
+      if (!matchedOutlets.contains(id)) {
+        matchedOutlets.add(id);
+      }
+      final nama = parseStoreName(s);
+      if (nama.isNotEmpty) {
+        names[id] = nama;
+      }
+    }
+
+    for (final entry in fallbackNames.entries) {
+      final trimmed = entry.value.trim();
+      if (trimmed.isEmpty || !allowedSet.contains(entry.key)) continue;
+      names.putIfAbsent(entry.key, () => trimmed);
+    }
+
+    final resolvedOutlets =
+        matchedOutlets.isNotEmpty ? matchedOutlets : uniqueAllowed;
+
+    return (outlets: resolvedOutlets, names: names);
+  }
+
   // ── Helper parsing zona ID nullable ────────────────────────
   static int? _parseNullableZonaId(dynamic raw) {
     final parsed = int.tryParse(raw?.toString() ?? '');
@@ -211,13 +299,18 @@ class StoreService {
   static Map<String, dynamic> _parseResponse(dynamic rawData) {
     if (rawData is Map<String, dynamic>) {
       return rawData;
+    } else if (rawData is Map) {
+      return Map<String, dynamic>.from(rawData);
     } else if (rawData is String && rawData.trim().isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawData);
-        if (decoded is Map<String, dynamic>) {
-          return decoded;
-        }
-      } catch (_) {}
+      final jsonStart = rawData.indexOf('{');
+      if (jsonStart >= 0) {
+        try {
+          final decoded = jsonDecode(rawData.substring(jsonStart));
+          if (decoded is Map) {
+            return Map<String, dynamic>.from(decoded);
+          }
+        } catch (_) {}
+      }
     }
     return {};
   }

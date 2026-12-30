@@ -231,7 +231,9 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
           );
     if (data.isEmpty) {
       await _showWarningAlert(
-        'Member "$val" tidak ditemukan.',
+        _isOfflineFirstMode
+            ? 'Member "$val" tidak ditemukan di cache lokal.\nCoba cari dengan nama, kode, atau 4 digit terakhir nomor HP.'
+            : 'Member "$val" tidak ditemukan.',
         title: 'Member Tidak Ditemukan',
       );
       return;
@@ -674,7 +676,9 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                 child: TextField(
                   controller: _memberController,
                   decoration: inputDeco.copyWith(
-                    hintText: 'Member (opsional)',
+                    hintText: _isOfflineFirstMode
+                        ? 'Member (nama / kode / 4 digit HP)'
+                        : 'Member (opsional)',
                     prefixIcon: state.memberID != null
                         ? IconButton(
                             icon: const Icon(
@@ -881,7 +885,9 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
                   controller: _memberController,
                   style: TextStyle(fontSize: fontSize),
                   decoration: inputDeco.copyWith(
-                    hintText: 'Member',
+                    hintText: _isOfflineFirstMode
+                        ? 'Member (nama/4 digit HP)'
+                        : 'Member',
                     prefixIcon: state.memberID != null
                         ? IconButton(
                             icon: Icon(Icons.close,
