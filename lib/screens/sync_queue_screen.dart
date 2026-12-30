@@ -4,6 +4,7 @@ import 'package:share_plus/share_plus.dart';
 import '../local/clock_service.dart';
 import '../local/device_config_service.dart';
 import '../local/local_database.dart';
+import '../local/local_invoice_number_generator.dart';
 import '../local/master_sync_service.dart';
 import '../local/sync_engine.dart';
 import '../services/connectivity_service.dart';
@@ -40,6 +41,8 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
   SyncQueueSummary _summary = const SyncQueueSummary();
   LocalDeviceConfig? _deviceConfig;
   int? _lastSnapshotAtMs;
+  SnapshotAgeStatus? _snapshotAgeStatus;
+  SeriesLeaseStatus? _leaseStatus;
   List<Map<String, dynamic>> _localInvoices = [];
   String _statusFilter = 'all'; // all | pending | warning | quarantined | failed | synced
 
@@ -70,6 +73,11 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
             await DeviceConfigService.getCachedConfig(widget.storeId!);
         _lastSnapshotAtMs =
             await MasterSyncService.getLastSnapshotAt(widget.storeId!);
+        _snapshotAgeStatus =
+            await MasterSyncService.getSnapshotAgeStatus(widget.storeId!);
+        _leaseStatus = await LocalInvoiceNumberGenerator.getLeaseStatus(
+          storeId: widget.storeId!,
+        );
       }
 
       final db = await LocalDatabase.instance.ensureInitialized();
@@ -165,6 +173,44 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
       jsonStr,
       subject: 'Backup Antrean Offline POS (${DateTime.now().toIso8601String()})',
     );
+  }
+
+  Future<void> _handleTopUpLease() async {
+    final sid = widget.storeId ?? _deviceConfig?.storeId ?? 0;
+    if (sid <= 0) return;
+    final renewed = await DeviceConfigService.reserveSeriesBlockIfNeeded(
+      storeId: sid,
+      currentSeries: _leaseStatus?.lastSeries ?? 0,
+      dateYmd: _leaseStatus?.dateYmd,
+      forceNew: true,
+    );
+    await _loadAll();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          renewed != null && renewed.seriesEnd > 0
+              ? 'Blok nomor baru diterima (${renewed.seriesStart}–${renewed.seriesEnd}).'
+              : 'Gagal meminta blok nomor baru. Pastikan koneksi internet aktif.',
+        ),
+        backgroundColor: renewed != null ? Colors.green.shade700 : Colors.red,
+      ),
+    );
+  }
+
+  Future<void> _openStoreDevicesSheet() async {
+    final sid = widget.storeId ?? _deviceConfig?.storeId ?? 0;
+    if (sid <= 0) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (_) => _StoreDevicesAdminSheet(storeId: sid),
+    );
+    await _loadAll();
   }
 
   String _formatTs(int? ms) {
@@ -307,13 +353,39 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Snapshot master terakhir: ${_formatTs(_lastSnapshotAtMs)}  •  '
+                      'Snapshot master terakhir: ${_formatTs(_lastSnapshotAtMs)}'
+                      '${_snapshotAgeStatus != null ? " (${_snapshotAgeStatus!.humanAgeLabel})" : ""}  •  '
                       'Jam efektif: ${ClockService.formatWibDateTimeSql(clockStatus.effectiveNow)} WIB',
                       style: TextStyle(
                         fontSize: 12,
-                        color: Colors.grey.shade700,
+                        color: (_snapshotAgeStatus?.isStale ?? false)
+                            ? Colors.orange.shade900
+                            : Colors.grey.shade700,
+                        fontWeight: (_snapshotAgeStatus?.isStale ?? false)
+                            ? FontWeight.w600
+                            : FontWeight.normal,
                       ),
                     ),
+                    if (_leaseStatus != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        _leaseStatus!.hasLease
+                            ? 'Blok nomor seri (${_leaseStatus!.dateYmd}): ${_leaseStatus!.seriesStart}–${_leaseStatus!.seriesEnd} (sisa ${_leaseStatus!.remaining})'
+                            : 'Blok nomor seri (${_leaseStatus!.dateYmd}): belum tersedia',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: _leaseStatus!.isExhausted
+                              ? Colors.red.shade700
+                              : (_leaseStatus!.isLow
+                                  ? Colors.orange.shade900
+                                  : Colors.grey.shade700),
+                          fontWeight:
+                              (_leaseStatus!.isLow || _leaseStatus!.isExhausted)
+                                  ? FontWeight.w600
+                                  : FontWeight.normal,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     Wrap(
                       spacing: 8,
@@ -352,6 +424,25 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                                 : const Icon(Icons.cloud_download_outlined,
                                     size: 18),
                             label: const Text('Refresh Master'),
+                          ),
+                        if ((widget.storeId ?? _deviceConfig?.storeId ?? 0) > 0 &&
+                            (_leaseStatus?.isLow == true ||
+                                _leaseStatus?.isExhausted == true))
+                          OutlinedButton.icon(
+                            onPressed: _handleTopUpLease,
+                            icon: const Icon(
+                              Icons.confirmation_number_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('Minta Blok Nomor'),
+                          ),
+                        if (_canReviewQuarantine &&
+                            (widget.storeId ?? _deviceConfig?.storeId ?? 0) > 0)
+                          OutlinedButton.icon(
+                            onPressed: _openStoreDevicesSheet,
+                            icon: const Icon(Icons.devices_other_rounded,
+                                size: 18),
+                            label: const Text('Kelola Perangkat'),
                           ),
                       ],
                     ),
@@ -674,6 +765,271 @@ class _StatChip extends StatelessWidget {
             fontSize: 12,
             fontWeight: FontWeight.w600,
             color: selected ? Colors.white : color,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// F3 Admin Sheet: Daftar perangkat terdaftar (slot A–Z) untuk outlet
+/// dan tombol melepas slot perangkat mati dengan alasan audit wajib.
+class _StoreDevicesAdminSheet extends StatefulWidget {
+  final int storeId;
+
+  const _StoreDevicesAdminSheet({required this.storeId});
+
+  @override
+  State<_StoreDevicesAdminSheet> createState() =>
+      _StoreDevicesAdminSheetState();
+}
+
+class _StoreDevicesAdminSheetState extends State<_StoreDevicesAdminSheet> {
+  bool _loading = true;
+  String? _error;
+  List<Map<String, dynamic>> _devices = [];
+  Map<String, dynamic> _slotSummary = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final res = await DeviceConfigService.getStoreDevices(
+      storeId: widget.storeId,
+    );
+    if (!mounted) return;
+    if (res['success'] == true) {
+      _devices = (res['devices'] is List)
+          ? (res['devices'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : [];
+      _slotSummary = (res['slot_summary'] is Map)
+          ? Map<String, dynamic>.from(res['slot_summary'] as Map)
+          : {};
+    } else {
+      _error = res['message']?.toString() ?? 'Gagal memuat daftar perangkat.';
+    }
+    setState(() => _loading = false);
+  }
+
+  Future<void> _confirmRelease(Map<String, dynamic> dev) async {
+    final devId = (dev['device_id'] as num?)?.toInt() ?? 0;
+    final devCode = (dev['device_code'] ?? '').toString();
+    final devName = (dev['device_name'] ?? '').toString();
+    if (devId <= 0) return;
+
+    final reasonCtrl = TextEditingController();
+    String? errMsg;
+    bool submitting = false;
+
+    try {
+      final done = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlg) => AlertDialog(
+            title: Text('Lepas Slot Dev $devCode'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Perangkat: Dev $devCode${devName.isNotEmpty ? " ($devName)" : ""}\n'
+                  'Melepas slot akan membebaskan kode huruf $devCode agar dapat dipakai tablet pengganti (jejak audit tetap tersimpan permanen).',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: reasonCtrl,
+                  enabled: !submitting,
+                  maxLines: 2,
+                  decoration: InputDecoration(
+                    labelText: 'Alasan pelepasan slot (wajib)',
+                    hintText: 'Mis. tablet rusak permanen / diganti baru',
+                    border: const OutlineInputBorder(),
+                    errorText: errMsg,
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final reason = reasonCtrl.text.trim();
+                        if (reason.length < 3) {
+                          setDlg(() {
+                            errMsg = 'Alasan wajib diisi minimal 3 karakter.';
+                          });
+                          return;
+                        }
+                        setDlg(() {
+                          submitting = true;
+                          errMsg = null;
+                        });
+                        final res =
+                            await DeviceConfigService.releaseDeviceSlot(
+                          deviceId: devId,
+                          storeId: widget.storeId,
+                          reason: reason,
+                        );
+                        if (!ctx.mounted) return;
+                        if (res['success'] == true) {
+                          Navigator.pop(ctx, true);
+                        } else {
+                          setDlg(() {
+                            submitting = false;
+                            errMsg = res['message']?.toString() ??
+                                'Gagal melepas slot perangkat.';
+                          });
+                        }
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.red.shade700,
+                  foregroundColor: Colors.white,
+                ),
+                child: const Text('Lepas Slot'),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      if (done == true && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Slot Dev $devCode berhasil dilepas.'),
+            backgroundColor: Colors.green.shade700,
+          ),
+        );
+        await _load();
+      }
+    } finally {
+      reasonCtrl.dispose();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final used = _slotSummary['used_slots'] ?? _devices.length;
+    final maxSlots = _slotSummary['max_slots'] ?? 26;
+
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.8,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.devices_other_rounded,
+                      color: Color(0xFF1D273B)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Perangkat Outlet (Slot $used/$maxSlots)',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh),
+                    onPressed: _loading ? null : _load,
+                  ),
+                ],
+              ),
+              const Divider(),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(color: Colors.red),
+                    textAlign: TextAlign.center,
+                  ),
+                )
+              else if (_devices.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(
+                    child: Text('Belum ada perangkat terdaftar di outlet ini.'),
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _devices.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final d = _devices[i];
+                      final code = (d['device_code'] ?? '').toString();
+                      final name = (d['device_name'] ?? '').toString();
+                      final lastSeen = (d['last_seen_at'] ?? '-').toString();
+                      final isOff = (d['offline_first_enabled'] == 1);
+                      final regBy = (d['registered_by_nama'] ?? '').toString();
+                      return ListTile(
+                        dense: true,
+                        leading: CircleAvatar(
+                          backgroundColor: const Color(0xFF1D273B),
+                          foregroundColor: Colors.white,
+                          child: Text(code),
+                        ),
+                        title: Text(
+                          'Dev $code${name.isNotEmpty ? " • $name" : ""}',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13.5,
+                          ),
+                        ),
+                        subtitle: Text(
+                          'Terakhir aktif: $lastSeen • ${isOff ? "Offline-First" : "Online"}'
+                          '${regBy.isNotEmpty ? "\nDidaftarkan: $regBy" : ""}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        trailing: OutlinedButton(
+                          onPressed: () => _confirmRelease(d),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.red.shade700,
+                            side: BorderSide(color: Colors.red.shade300),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          child: const Text(
+                            'Lepas Slot',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
           ),
         ),
       ),

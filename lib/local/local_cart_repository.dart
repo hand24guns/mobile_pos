@@ -21,6 +21,8 @@ class LocalCartSnapshot {
   final String memberNama;
   final String memberTelp;
   final String memberEmail;
+  final bool memberHasTelp;
+  final bool memberHasEmail;
   final double memberDiskonGrupBp;
   final int memberActivePoint;
   final String activeVoucher;
@@ -42,6 +44,8 @@ class LocalCartSnapshot {
     required this.memberNama,
     required this.memberTelp,
     required this.memberEmail,
+    this.memberHasTelp = false,
+    this.memberHasEmail = false,
     required this.memberDiskonGrupBp,
     required this.memberActivePoint,
     required this.activeVoucher,
@@ -309,7 +313,8 @@ class LocalCartRepository {
     };
   }
 
-  /// Cari member dari cache SQLite `local_members` (terindeks nama, telp, kode).
+  /// Cari member dari cache SQLite `local_members` (terindeks nama, telp termasking,
+  /// 4 digit terakhir HP `telp_last4`, kode). F2: tidak mengembalikan PII email mentah.
   static Future<List<Map<String, dynamic>>> searchMembers({
     required int organisasiId,
     required String keyword,
@@ -324,21 +329,34 @@ class LocalCartRepository {
     final rows = await db.query(
       'local_members',
       where:
-          'organisasi_id = ? AND (LOWER(nama) LIKE LOWER(?) OR LOWER(telp) LIKE LOWER(?) OR LOWER(kode) LIKE LOWER(?))',
-      whereArgs: [organisasiId, like, like, like],
+          'organisasi_id = ? AND (LOWER(nama) LIKE LOWER(?) OR LOWER(telp) LIKE LOWER(?) OR LOWER(telp_last4) LIKE LOWER(?) OR LOWER(kode) LIKE LOWER(?))',
+      whereArgs: [organisasiId, like, like, like, like],
       orderBy: 'nama ASC',
       limit: 50,
     );
 
     return rows.map((r) {
-      final rawEmail = (r['email'] ?? '').toString().trim();
+      final maskedTelp = LocalDatabase.maskPhone((r['telp'] ?? '').toString());
+      final storedMaskedEmail = (r['email_masked'] ?? '').toString().trim();
+      final legacyEmail = (r['email'] ?? '').toString().trim();
+      final maskedEmail = storedMaskedEmail.isNotEmpty
+          ? storedMaskedEmail
+          : LocalDatabase.maskEmail(legacyEmail);
+      final hasEmail =
+          _asInt(r['has_email']) == 1 || maskedEmail.isNotEmpty;
+      final hasTelp =
+          _asInt(r['has_telp']) == 1 || maskedTelp.isNotEmpty;
       return {
         'dim_bp_id': _asInt(r['dim_bp_id']),
         'kode': (r['kode'] ?? '').toString(),
         'nama': (r['nama'] ?? '').toString(),
-        'telp': (r['telp'] ?? '').toString(),
-        'email': rawEmail,
-        'email_masked': _maskEmail(rawEmail),
+        'telp': maskedTelp,
+        'telp_masked': maskedTelp,
+        'telp_last4': (r['telp_last4'] ?? '').toString(),
+        'has_telp': hasTelp,
+        'email': '', // F2: jangan pernah ekspos email mentah dari cache lokal
+        'email_masked': maskedEmail,
+        'has_email': hasEmail,
         'diskon_grupbp': _asDouble(r['diskon_grupbp']),
         'point': _asInt(r['active_point']),
         'loyalty_active': loyaltyActive,
@@ -1094,8 +1112,10 @@ class LocalCartRepository {
 
     double diskonGrup = diskonGrupBpOverride ?? 0;
     int activePoint = activePointOverride ?? 0;
-    String resolvedTelp = telp;
-    String resolvedEmail = email;
+    String resolvedTelp = LocalDatabase.maskPhone(telp);
+    String resolvedEmail = LocalDatabase.maskEmail(email);
+    bool hasTelp = telp.trim().isNotEmpty;
+    bool hasEmail = email.trim().isNotEmpty;
 
     if (memberId != null && memberId > 0) {
       final mRows = await db.query(
@@ -1108,10 +1128,16 @@ class LocalCartRepository {
         final m = mRows.first;
         diskonGrup = diskonGrupBpOverride ?? _asDouble(m['diskon_grupbp']);
         activePoint = activePointOverride ?? _asInt(m['active_point']);
-        if (resolvedTelp.isEmpty) resolvedTelp = (m['telp'] ?? '').toString();
-        if (resolvedEmail.isEmpty) {
-          resolvedEmail = (m['email'] ?? '').toString();
-        }
+        final mTelp = LocalDatabase.maskPhone((m['telp'] ?? '').toString());
+        final mEmailMasked = (m['email_masked'] ?? '').toString().trim();
+        final mEmailLegacy = (m['email'] ?? '').toString().trim();
+        final mEmail = mEmailMasked.isNotEmpty
+            ? mEmailMasked
+            : LocalDatabase.maskEmail(mEmailLegacy);
+        if (resolvedTelp.isEmpty) resolvedTelp = mTelp;
+        if (resolvedEmail.isEmpty) resolvedEmail = mEmail;
+        if (_asInt(m['has_telp']) == 1 || mTelp.isNotEmpty) hasTelp = true;
+        if (_asInt(m['has_email']) == 1 || mEmail.isNotEmpty) hasEmail = true;
       }
     }
 
@@ -1129,6 +1155,8 @@ class LocalCartRepository {
           'member_nama': memberId != null ? nama : '',
           'member_telp': memberId != null ? resolvedTelp : '',
           'member_email': memberId != null ? resolvedEmail : '',
+          'member_has_telp': (memberId != null && hasTelp) ? 1 : 0,
+          'member_has_email': (memberId != null && hasEmail) ? 1 : 0,
           'member_diskon_grupbp': memberId != null ? diskonGrup : 0.0,
           'member_active_point': memberId != null ? activePoint : 0,
           'redeem_points': 0,
@@ -1534,6 +1562,13 @@ class LocalCartRepository {
 
     final kemasan = await _resolveKemasanState(db, storeId, rawItems);
 
+    final metaTelp = (meta['member_telp'] ?? '').toString();
+    final metaEmail = (meta['member_email'] ?? '').toString();
+    final metaHasTelp =
+        _asInt(meta['member_has_telp']) == 1 || metaTelp.trim().isNotEmpty;
+    final metaHasEmail =
+        _asInt(meta['member_has_email']) == 1 || metaEmail.trim().isNotEmpty;
+
     return LocalCartSnapshot(
       items: cartItems,
       produkIdByRowId: produkIdByRowId,
@@ -1542,8 +1577,10 @@ class LocalCartRepository {
       salesTipeId: _asInt(meta['sales_tipe_id']),
       memberId: memberId,
       memberNama: (meta['member_nama'] ?? '').toString(),
-      memberTelp: (meta['member_telp'] ?? '').toString(),
-      memberEmail: (meta['member_email'] ?? '').toString(),
+      memberTelp: metaTelp,
+      memberEmail: metaEmail,
+      memberHasTelp: metaHasTelp,
+      memberHasEmail: metaHasEmail,
       memberDiskonGrupBp: _asDouble(meta['member_diskon_grupbp']),
       memberActivePoint: memberActivePts,
       activeVoucher: activeVoucher,
@@ -1583,6 +1620,8 @@ class LocalCartRepository {
         'member_nama': '',
         'member_telp': '',
         'member_email': '',
+        'member_has_telp': 0,
+        'member_has_email': 0,
         'member_diskon_grupbp': 0.0,
         'member_active_point': 0,
         'voucher_kode': '',
@@ -1790,17 +1829,6 @@ class LocalCartRepository {
         boxNamesById: boxNames,
       ),
     );
-  }
-
-  static String _maskEmail(String email) {
-    final trimmed = email.trim();
-    if (trimmed.isEmpty) return '';
-    final at = trimmed.indexOf('@');
-    if (at <= 1) return '***';
-    final local = trimmed.substring(0, at);
-    final domain = trimmed.substring(at);
-    final visible = local.length <= 2 ? local.substring(0, 1) : local.substring(0, 2);
-    return '$visible***$domain';
   }
 
   static int _asInt(dynamic v) =>

@@ -14,6 +14,28 @@ import '../utils/product_image_cache.dart';
 import 'clock_service.dart';
 import 'local_database.dart';
 
+class SnapshotAgeStatus {
+  final int? syncedAtMs;
+  final Duration? age;
+  final Duration ttl;
+  final bool isMissing;
+  final bool isStale;
+  final bool isAging;
+  final String humanAgeLabel;
+  final String warningMessage;
+
+  const SnapshotAgeStatus({
+    required this.syncedAtMs,
+    required this.age,
+    required this.ttl,
+    required this.isMissing,
+    required this.isStale,
+    required this.isAging,
+    required this.humanAgeLabel,
+    required this.warningMessage,
+  });
+}
+
 class MasterSyncResult {
   final bool success;
   final bool unsupportedByServer;
@@ -53,7 +75,105 @@ class MasterSyncService {
   static const int maxPrewarmImages = 200;
   static const int prewarmBatchConcurrency = 4;
 
+  /// F1: TTL snapshot master lokal default (24 jam). Melewati TTL menampilkan
+  /// penanda umur untuk kasir & memaksa refresh saat online tanpa mengunci
+  /// transaksi offline pada outlet yang jarang online.
+  static const Duration defaultSnapshotTtl = Duration(hours: 24);
+  static const Duration warningSnapshotAge = Duration(hours: 12);
+
   static final Map<int, Future<MasterSyncResult>> _inFlightByStore = {};
+
+  /// F1: Evaluasi umur snapshot master lokal untuk [storeId] terhadap [ttl].
+  static Future<SnapshotAgeStatus> getSnapshotAgeStatus(
+    int storeId, {
+    Duration ttl = defaultSnapshotTtl,
+    Duration warningThreshold = warningSnapshotAge,
+    DateTime? now,
+  }) async {
+    final syncedAtMs = await getLastSnapshotAt(storeId);
+    if (syncedAtMs == null || syncedAtMs <= 0) {
+      return SnapshotAgeStatus(
+        syncedAtMs: null,
+        age: null,
+        ttl: ttl,
+        isMissing: true,
+        isStale: true,
+        isAging: true,
+        humanAgeLabel: 'Belum tersinkron',
+        warningMessage:
+            'Master data lokal belum tersedia. Hubungkan internet untuk mengunduh katalog.',
+      );
+    }
+
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final diffMs = (nowMs - syncedAtMs).clamp(0, 1 << 62);
+    final age = Duration(milliseconds: diffMs);
+    final isStale = age >= ttl;
+    final isAging = !isStale && age >= warningThreshold;
+
+    String label;
+    if (age.inMinutes < 1) {
+      label = 'Baru saja';
+    } else if (age.inHours < 1) {
+      label = '${age.inMinutes} mnt lalu';
+    } else if (age.inHours < 48) {
+      label = '${age.inHours} jam lalu';
+    } else {
+      label = '${age.inDays} hari lalu';
+    }
+
+    String msg = '';
+    if (isStale) {
+      msg =
+          'Katalog master lokal sudah berusia $label (melewati batas ${ttl.inHours} jam). Hubungkan internet & refresh agar harga/promo terbaru.';
+    } else if (isAging) {
+      msg =
+          'Katalog master lokal terakhir diperbarui $label. Disarankan refresh saat online.';
+    }
+
+    return SnapshotAgeStatus(
+      syncedAtMs: syncedAtMs,
+      age: age,
+      ttl: ttl,
+      isMissing: false,
+      isStale: isStale,
+      isAging: isAging,
+      humanAgeLabel: label,
+      warningMessage: msg,
+    );
+  }
+
+  /// Hitung jumlah produk lokal tersimpan untuk [storeId] (F1 empty-catalog guard).
+  static Future<int> getLocalProductCount(int storeId) async {
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return 0;
+      final rows = await db.rawQuery(
+        'SELECT COUNT(*) AS cnt FROM local_products WHERE store_id = ?',
+        [storeId],
+      );
+      return (rows.first['cnt'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// F2: Bersihkan cache member lokal (dipanggil saat logout / purge TTL).
+  static Future<void> clearLocalMemberCache({int? organisasiId}) async {
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return;
+      if (organisasiId != null && organisasiId > 0) {
+        await db.delete(
+          'local_members',
+          where: 'organisasi_id = ?',
+          whereArgs: [organisasiId],
+        );
+      } else {
+        await db.delete('local_members');
+      }
+    } catch (_) {}
+  }
 
   /// Fetch `getOfflineSnapshot` (termasuk seluruh halaman member), replace
   /// atomik dalam 1 SQLite transaction, cache logo toko, dan pre-warm gambar.
@@ -134,7 +254,10 @@ class MasterSyncService {
       final lastSyncedAt = await getLastSnapshotAt(storeId);
       if (lastSyncedAt != null && lastSyncedAt > 0) {
         final ageMs = DateTime.now().millisecondsSinceEpoch - lastSyncedAt;
-        if (ageMs >= 0 && ageMs < minInterval.inMilliseconds) {
+        // F1: Jika umur snapshot sudah melewati TTL (default 24 jam), paksa refresh
+        // walaupun minInterval diberikan.
+        final isPastTtl = ageMs >= defaultSnapshotTtl.inMilliseconds;
+        if (!isPastTtl && ageMs >= 0 && ageMs < minInterval.inMilliseconds) {
           return MasterSyncResult(
             success: true,
             skippedBecauseFresh: true,
@@ -217,11 +340,16 @@ class MasterSyncService {
       );
     }
 
-    // F2-5: Validasi skema & snapshot_hash halaman 1 SEBELUM lanjut/replace SQLite
+    // F1 + F2-5: Hitung katalog produk lokal yang sudah ada agar snapshot produk
+    // kosong dari server bermasalah tidak pernah menimpa katalog lokal berisi.
+    final existingLocalProducts = await getLocalProductCount(storeId);
+
+    // F2-5 + F1: Validasi skema, snapshot_hash, & empty-catalog guard SEBELUM replace SQLite
     final schemaError = validateSnapshotPage1(
       page1: page1,
       expectedStoreId: storeId,
       expectedOrganisasiId: organisasiId,
+      existingLocalProductCount: existingLocalProducts,
     );
     if (schemaError != null) {
       return MasterSyncResult(
@@ -679,7 +807,7 @@ class MasterSyncService {
           );
         }
 
-        // Members (scoped per organisasi_id)
+        // Members (scoped per organisasi_id — F2: hanya simpan PII termasking, nol plaintext)
         if (effectiveOrgId > 0) {
           batch.delete(
             'local_members',
@@ -689,6 +817,27 @@ class MasterSyncService {
           for (final m in allMembers) {
             final bpId = _parseInt(m['dim_bp_id'], 0);
             if (bpId <= 0) continue;
+            final rawTelp =
+                (m['telp_masked'] ?? m['telp'] ?? '').toString().trim();
+            final rawEmail = (m['email'] ?? '').toString().trim();
+            final rawEmailMasked = (m['email_masked'] ?? '').toString().trim();
+            final maskedTelp = LocalDatabase.maskPhone(rawTelp);
+            final maskedEmail = rawEmailMasked.isNotEmpty
+                ? rawEmailMasked
+                : LocalDatabase.maskEmail(rawEmail);
+            final rawLast4 = (m['telp_last4'] ?? '').toString().trim();
+            final last4 = rawLast4.isNotEmpty
+                ? rawLast4
+                : LocalDatabase.extractPhoneLast4(
+                    (m['telp'] ?? '').toString(),
+                  );
+            final hasEmail = _parseBool(m['has_email']) ||
+                rawEmail.isNotEmpty ||
+                maskedEmail.isNotEmpty;
+            final hasTelp = _parseBool(m['has_telp']) ||
+                rawTelp.isNotEmpty ||
+                maskedTelp.isNotEmpty;
+
             batch.insert(
               'local_members',
               {
@@ -696,10 +845,15 @@ class MasterSyncService {
                 'dim_bp_id': bpId,
                 'kode': (m['kode'] ?? '').toString(),
                 'nama': (m['nama'] ?? '').toString(),
-                'telp': (m['telp'] ?? '').toString(),
-                'email': (m['email'] ?? '').toString(),
+                'telp': maskedTelp,
+                'email': '', // F2: Dilarang simpan email mentah di SQLite
+                'email_masked': maskedEmail,
+                'has_email': hasEmail ? 1 : 0,
+                'has_telp': hasTelp ? 1 : 0,
+                'telp_last4': last4,
                 'diskon_grupbp': _parseDouble(m['diskon_grupbp']),
                 'active_point': _parseInt(m['active_point'], 0),
+                'synced_at': nowMs,
               },
               conflictAlgorithm: ConflictAlgorithm.replace,
             );
@@ -851,7 +1005,7 @@ class MasterSyncService {
   }
 
   /// Upsert 1 member baru ke `local_members` setelah dibuat online
-  /// agar langsung tersedia di pencarian offline.
+  /// agar langsung tersedia di pencarian offline (F2: selalu termasking).
   static Future<void> upsertLocalMember({
     required int organisasiId,
     required int dimBpId,
@@ -866,6 +1020,8 @@ class MasterSyncService {
     try {
       final db = await LocalDatabase.instance.ensureInitialized();
       if (db == null) return;
+      final cleanTelp = telp.trim();
+      final cleanEmail = email.trim();
       await db.insert(
         'local_members',
         {
@@ -873,10 +1029,15 @@ class MasterSyncService {
           'dim_bp_id': dimBpId,
           'kode': kode,
           'nama': nama,
-          'telp': telp,
-          'email': email,
+          'telp': LocalDatabase.maskPhone(cleanTelp),
+          'email': '',
+          'email_masked': LocalDatabase.maskEmail(cleanEmail),
+          'has_email': cleanEmail.isNotEmpty ? 1 : 0,
+          'has_telp': cleanTelp.isNotEmpty ? 1 : 0,
+          'telp_last4': LocalDatabase.extractPhoneLast4(cleanTelp),
           'diskon_grupbp': diskonGrupBp,
           'active_point': activePoint,
+          'synced_at': DateTime.now().millisecondsSinceEpoch,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -969,12 +1130,13 @@ class MasterSyncService {
     return double.tryParse((v?.toString() ?? '').replaceAll(',', '')) ?? 0.0;
   }
 
-  /// F2-5: Validasi skema dasar & snapshot_hash pada halaman pertama snapshot
-  /// sebelum memproses pagination atau mengganti data lokal SQLite.
+  /// F2-5 + F1: Validasi skema dasar, snapshot_hash, dan proteksi produk kosong
+  /// pada halaman pertama snapshot sebelum mengganti data lokal SQLite.
   static String? validateSnapshotPage1({
     required Map<String, dynamic> page1,
     required int expectedStoreId,
     required int expectedOrganisasiId,
+    int existingLocalProductCount = 0,
   }) {
     final storeRaw = page1['store'];
     if (storeRaw is! Map) {
@@ -1033,8 +1195,22 @@ class MasterSyncService {
       return 'Snapshot tidak lengkap: daftar channel atau cara bayar kosong.';
     }
 
+    // F1: Tolak snapshot produk kosong agar tidak mengosongkan katalog lokal.
+    // Hanya boleh kosong bila katalog lokal juga kosong DAN server mengonfirmasi
+    // `catalog_empty_confirmed == true`.
+    final productsList = _asMapList(page1['products']);
+    if (productsList.isEmpty) {
+      final confirmedEmpty = _parseBool(page1['catalog_empty_confirmed']);
+      if (existingLocalProductCount > 0) {
+        return 'Snapshot ditolak: daftar produk kosong tidak boleh menimpa $existingLocalProductCount produk lokal.';
+      }
+      if (!confirmedEmpty) {
+        return 'Snapshot ditolak: daftar produk kosong tanpa konfirmasi server.';
+      }
+    }
+
     // Tolak nilai harga/qty negatif pada master
-    for (final prod in _asMapList(page1['products'])) {
+    for (final prod in productsList) {
       final hpj = _parseDouble(prod['hpj']);
       if (hpj.isNaN || hpj.isInfinite || hpj < 0) {
         return 'Skema snapshot tidak valid: harga produk negatif/NaN.';

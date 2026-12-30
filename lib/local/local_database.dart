@@ -13,7 +13,7 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   static const String dbFileName = 'mobile_pos_offline.db';
-  static const int schemaVersion = 2;
+  static const int schemaVersion = 3;
 
   Database? _db;
   Future<Database?>? _initFuture;
@@ -56,10 +56,14 @@ class LocalDatabase {
         onCreate: (Database db, int version) async {
           await createSchemaV1(db);
           await upgradeV1ToV2(db);
+          await upgradeV2ToV3(db);
         },
         onUpgrade: (Database db, int oldVersion, int newVersion) async {
           if (oldVersion < 2) {
             await upgradeV1ToV2(db);
+          }
+          if (oldVersion < 3) {
+            await upgradeV2ToV3(db);
           }
         },
       );
@@ -676,10 +680,293 @@ class LocalDatabase {
     await batch.commit(noResult: true);
   }
 
-  /// Helper untuk inisialisasi schema penuh (v1 + v2) di unit test (`sqflite_common_ffi`).
+  /// Helper masking email (parity backend `posMaskEmail` — F2).
+  static String maskEmail(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty || !clean.contains('@')) return '';
+    if (clean.contains('***')) return clean;
+    final idx = clean.indexOf('@');
+    final local = clean.substring(0, idx).trim();
+    final domain = clean.substring(idx + 1).trim();
+    if (local.isEmpty || domain.isEmpty) return '';
+    final maskedLocal = local.length <= 1
+        ? '*'
+        : (local.length == 2
+            ? '${local[0]}*'
+            : '${local[0]}***${local[local.length - 1]}');
+    final dotPos = domain.lastIndexOf('.');
+    String maskedDom;
+    if (dotPos > 0) {
+      final domName = domain.substring(0, dotPos);
+      final domTld = domain.substring(dotPos);
+      maskedDom =
+          '${domName.length <= 1 ? '*' : '${domName[0]}***'}$domTld';
+    } else {
+      maskedDom = domain.length <= 1 ? '*' : '${domain[0]}***';
+    }
+    return '$maskedLocal@$maskedDom';
+  }
+
+  /// Helper masking nomor telepon / WA (parity backend `posMaskPhone` — F2).
+  static String maskPhone(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return '';
+    if (clean.contains('*')) return clean;
+    final len = clean.length;
+    if (len <= 4) return '*' * len;
+    if (len <= 7) {
+      return '${clean.substring(0, 2)}${'*' * (len - 4)}${clean.substring(len - 2)}';
+    }
+    final stars = (len - 7).clamp(1, 5);
+    return '${clean.substring(0, 4)}${'*' * stars}${clean.substring(len - 3)}';
+  }
+
+  /// Ambil 4 digit terakhir nomor HP untuk pencarian offline terbatas (F2).
+  static String extractPhoneLast4(String raw) {
+    final digits = raw.replaceAll(RegExp(r'\D+'), '');
+    if (digits.length < 4) return '';
+    return digits.substring(digits.length - 4);
+  }
+
+  /// Migrasi aditif & idempoten v2 -> v3 (Fase 2.5 Gelombang 2 — F2 & C4):
+  /// - F2: Tambah kolom metadata masking (`email_masked`, `has_email`, `has_telp`,
+  ///   `telp_last4`, `synced_at`) pada `local_members` + `member_has_telp` /
+  ///   `member_has_email` pada `local_cart_meta`, dan BERSIHKAN/MASKING seluruh
+  ///   PII member mentah lama yang tersisa di SQLite perangkat!
+  /// - C4: Tambah tabel `local_strict_pending` untuk persistensi UUID & payload
+  ///   transaksi strict online (voucher/redeem) sebelum dikirim ke server.
+  static Future<void> upgradeV2ToV3(Database db) async {
+    await _addColumnIfMissing(
+      db,
+      'local_members',
+      'email_masked',
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_members',
+      'has_email',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_members',
+      'has_telp',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_members',
+      'telp_last4',
+      "TEXT NOT NULL DEFAULT ''",
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_members',
+      'synced_at',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_cart_meta',
+      'member_has_telp',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'local_cart_meta',
+      'member_has_email',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+
+    final ddlBatch = db.batch();
+    ddlBatch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_local_members_last4 ON local_members (organisasi_id, telp_last4)',
+    );
+    ddlBatch.execute('''
+      CREATE TABLE IF NOT EXISTS local_strict_pending (
+        client_tx_uuid TEXT PRIMARY KEY,
+        base_url TEXT NOT NULL DEFAULT '',
+        store_id INTEGER NOT NULL,
+        organisasi_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        shift_id INTEGER NOT NULL DEFAULT 0,
+        printed_kode TEXT NOT NULL,
+        sales_tipe_id INTEGER NOT NULL DEFAULT 0,
+        sales_tipe_nama TEXT NOT NULL DEFAULT '',
+        cara_bayar_id INTEGER NOT NULL DEFAULT 0,
+        cara_bayar_nama TEXT NOT NULL DEFAULT '',
+        voucher_kode TEXT NOT NULL DEFAULT '',
+        redeem_points INTEGER NOT NULL DEFAULT 0,
+        ongkir REAL NOT NULL DEFAULT 0,
+        total REAL NOT NULL DEFAULT 0,
+        nominal_bayar REAL NOT NULL DEFAULT 0,
+        is_cash INTEGER NOT NULL DEFAULT 0,
+        keterangan TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'sending',
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    ddlBatch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_local_strict_pending_store ON local_strict_pending (base_url, store_id, status)',
+    );
+    await ddlBatch.commit(noResult: true);
+
+    // F2 Scrub: Bersihkan PII mentah dari cache lokal perangkat saat upgrade
+    await scrubLegacyMemberPii(db);
+  }
+
+  /// F2: Hapus/masking seluruh email & nomor HP mentah yang mungkin tersimpan
+  /// pada cache perangkat versi lama (`local_members`, `local_cart_meta`,
+  /// `local_invoices`, `local_notification_queue`). Aman & idempoten.
+  static Future<void> scrubLegacyMemberPii(Database db) async {
+    try {
+      final memberRows = await db.query(
+        'local_members',
+        columns: [
+          'organisasi_id',
+          'dim_bp_id',
+          'telp',
+          'email',
+          'email_masked',
+          'has_email',
+          'has_telp',
+          'telp_last4',
+        ],
+      );
+      if (memberRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final r in memberRows) {
+          final rawTelp = (r['telp'] ?? '').toString().trim();
+          final rawEmail = (r['email'] ?? '').toString().trim();
+          final existingEmailMasked =
+              (r['email_masked'] ?? '').toString().trim();
+          final existingLast4 = (r['telp_last4'] ?? '').toString().trim();
+          final existingHasEmail = ((r['has_email'] as num?)?.toInt() ?? 0) == 1;
+          final existingHasTelp = ((r['has_telp'] as num?)?.toInt() ?? 0) == 1;
+
+          final needsScrub = rawEmail.isNotEmpty ||
+              (rawTelp.isNotEmpty && !rawTelp.contains('*'));
+          if (!needsScrub) continue;
+
+          final maskedTelp = maskPhone(rawTelp);
+          final maskedEmail = existingEmailMasked.isNotEmpty
+              ? existingEmailMasked
+              : maskEmail(rawEmail);
+          final last4 = existingLast4.isNotEmpty
+              ? existingLast4
+              : extractPhoneLast4(rawTelp);
+          final hasEmail =
+              (existingHasEmail || rawEmail.isNotEmpty || maskedEmail.isNotEmpty)
+                  ? 1
+                  : 0;
+          final hasTelp =
+              (existingHasTelp || rawTelp.isNotEmpty || maskedTelp.isNotEmpty)
+                  ? 1
+                  : 0;
+
+          batch.update(
+            'local_members',
+            {
+              'telp': maskedTelp,
+              'email': '',
+              'email_masked': maskedEmail,
+              'has_email': hasEmail,
+              'has_telp': hasTelp,
+              'telp_last4': last4,
+            },
+            where: 'organisasi_id = ? AND dim_bp_id = ?',
+            whereArgs: [r['organisasi_id'], r['dim_bp_id']],
+          );
+        }
+        await batch.commit(noResult: true);
+      }
+
+      // Scrub local_cart_meta
+      final cartMetaRows = await db.query(
+        'local_cart_meta',
+        columns: [
+          'store_id',
+          'member_telp',
+          'member_email',
+          'member_has_telp',
+          'member_has_email',
+        ],
+      );
+      if (cartMetaRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final r in cartMetaRows) {
+          final rawTelp = (r['member_telp'] ?? '').toString().trim();
+          final rawEmail = (r['member_email'] ?? '').toString().trim();
+          final hasEmail =
+              ((r['member_has_email'] as num?)?.toInt() ?? 0) == 1 ||
+                  rawEmail.isNotEmpty;
+          final hasTelp =
+              ((r['member_has_telp'] as num?)?.toInt() ?? 0) == 1 ||
+                  rawTelp.isNotEmpty;
+          final maskedTelp = maskPhone(rawTelp);
+          final maskedEmail = maskEmail(rawEmail);
+          if (maskedTelp != rawTelp || maskedEmail != rawEmail) {
+            batch.update(
+              'local_cart_meta',
+              {
+                'member_telp': maskedTelp,
+                'member_email': maskedEmail,
+                'member_has_telp': hasTelp ? 1 : 0,
+                'member_has_email': hasEmail ? 1 : 0,
+              },
+              where: 'store_id = ?',
+              whereArgs: [r['store_id']],
+            );
+          }
+        }
+        await batch.commit(noResult: true);
+      }
+
+      // Scrub local_invoices member_telp / member_email
+      final invRows = await db.query(
+        'local_invoices',
+        columns: ['local_id', 'member_telp', 'member_email'],
+        where: "member_telp <> '' OR member_email <> ''",
+      );
+      if (invRows.isNotEmpty) {
+        final batch = db.batch();
+        for (final r in invRows) {
+          final rawTelp = (r['member_telp'] ?? '').toString().trim();
+          final rawEmail = (r['member_email'] ?? '').toString().trim();
+          final maskedTelp = maskPhone(rawTelp);
+          final maskedEmail = maskEmail(rawEmail);
+          if (maskedTelp != rawTelp || maskedEmail != rawEmail) {
+            batch.update(
+              'local_invoices',
+              {
+                'member_telp': maskedTelp,
+                'member_email': maskedEmail,
+              },
+              where: 'local_id = ?',
+              whereArgs: [r['local_id']],
+            );
+          }
+        }
+        await batch.commit(noResult: true);
+      }
+
+      // Scrub recipient plaintext pada antrean WA/email_auto (kirimWA/kirimEmail pakai member_id)
+      await db.rawUpdate(
+        "UPDATE local_notification_queue SET recipient = '' WHERE channel IN ('wa', 'email_auto') AND recipient <> ''",
+      );
+    } catch (e) {
+      debugPrint('[LocalDatabase] scrubLegacyMemberPii skipped: $e');
+    }
+  }
+
+  /// Helper untuk inisialisasi schema penuh (v1 + v2 + v3) di unit test (`sqflite_common_ffi`).
   static Future<void> createLatestSchema(Database db) async {
     await createSchemaV1(db);
     await upgradeV1ToV2(db);
+    await upgradeV2ToV3(db);
   }
 
   /// Helper key-value untuk `local_app_meta` (aman dipanggil walau DB belum siap).

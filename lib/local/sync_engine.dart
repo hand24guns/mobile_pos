@@ -162,6 +162,10 @@ class SyncEngine {
     }
 
     _isRunning = true;
+    // C7: Karena _isRunning memegang single-flight mutex, setiap baris yang
+    // masih berstatus 'syncing' di awal siklus adalah sisa tertinggal (mis. dari
+    // update versi lama / gangguan) -> pulihkan segera tanpa tunggu restart.
+    await recoverStuckSyncing();
     await refreshSummary();
 
     try {
@@ -597,12 +601,32 @@ class SyncEngine {
           .toList();
 
       final doneMs = DateTime.now().millisecondsSinceEpoch;
+      final handledUuids = <String>{};
+
+      // C7: Pemetaan hasil batch WAJIB murni berdasarkan client_tx_uuid (TANPA
+      // fallback indeks agar tidak pernah salah menandai baris transaksi lain).
       for (var i = 0; i < results.length; i++) {
         final itemRes = results[i];
-        final uuid = (itemRes['client_tx_uuid'] ?? '').toString();
-        final row = rowByUuid[uuid] ??
-            (i < dueRows.length ? dueRows[i] : null);
-        if (row == null) continue;
+        final uuid = (itemRes['client_tx_uuid'] ?? '').toString().trim();
+        if (uuid.isEmpty) {
+          debugPrint(
+            '[SyncEngine] Abaikan hasil batch indeks $i tanpa client_tx_uuid.',
+          );
+          continue;
+        }
+        final row = rowByUuid[uuid];
+        if (row == null) {
+          debugPrint(
+            '[SyncEngine] Abaikan hasil batch dengan UUID tak dikenal: $uuid',
+          );
+          continue;
+        }
+        if (!handledUuids.add(uuid)) {
+          debugPrint(
+            '[SyncEngine] Abaikan hasil batch duplikat untuk UUID: $uuid',
+          );
+          continue;
+        }
 
         final qId = (row['queue_id'] as num).toInt();
         final invId = (row['local_invoice_id'] as num).toInt();
@@ -744,7 +768,51 @@ class SyncEngine {
         }
       }
 
-      if (dueRows.length < maxBatchSize) break;
+      // C7: Pulihkan SEGERA setiap baris yang dikirim dalam batch namun TIDAK
+      // mendapat hasil dari server — kembalikan dari 'syncing' ke 'failed_retryable'
+      // dengan backoff agar ikut terupload pada siklus berikutnya (tanpa tunggu restart).
+      final missingRows = rowByUuid.entries
+          .where((e) => !handledUuids.contains(e.key))
+          .map((e) => e.value)
+          .toList();
+      if (missingRows.isNotEmpty) {
+        await db.transaction((txn) async {
+          for (final row in missingRows) {
+            final qId = (row['queue_id'] as num).toInt();
+            final invId = (row['local_invoice_id'] as num).toInt();
+            final prevRetries = (row['retry_count'] as num?)?.toInt() ?? 0;
+            final nextRetry = _computeNextRetryMs(prevRetries + 1);
+            const missingErr =
+                'Respons batch server tidak menyertakan transaksi ini; dijadwalkan ulang otomatis.';
+            await txn.update(
+              'local_sync_queue',
+              {
+                'status': 'failed_retryable',
+                'retry_count': prevRetries + 1,
+                'next_retry_at': nextRetry,
+                'last_error': missingErr,
+                'updated_at': doneMs,
+              },
+              where: 'id = ?',
+              whereArgs: [qId],
+            );
+            await txn.update(
+              'local_invoices',
+              {
+                'sync_status': 'failed_retryable',
+                'retry_count': prevRetries + 1,
+                'next_retry_at': nextRetry,
+                'last_error': missingErr,
+                'updated_at': doneMs,
+              },
+              where: 'local_id = ?',
+              whereArgs: [invId],
+            );
+          }
+        });
+      }
+
+      if (dueRows.length < maxBatchSize || missingRows.isNotEmpty) break;
     }
   }
 
@@ -835,7 +903,12 @@ class SyncEngine {
         if (ok) {
           await db.update(
             'local_notification_queue',
-            {'status': 'sent', 'last_error': null, 'updated_at': doneMs},
+            {
+              'status': 'sent',
+              'recipient': '', // F2: bersihkan PII penerima setelah terkirim
+              'last_error': null,
+              'updated_at': doneMs,
+            },
             where: 'id = ?',
             whereArgs: [nId],
           );

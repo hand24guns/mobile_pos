@@ -90,6 +90,26 @@ Future<void> _seedStoreMaster(Database db) async {
     'last_registered_at': nowMs,
   });
 
+  // C8: Seed lease blok nomor seri aktif untuk tanggal efektif hari ini & tanggal mock server test (261228)
+  final todayYmd = ClockService.formatWibDateYmd(
+    ClockService.instance.effectiveNow(),
+  );
+  for (final ymd in {todayYmd, '261228'}) {
+    await LocalInvoiceNumberGenerator.saveSeriesLease(
+      db: db,
+      storeId: 62,
+      baseUrl: 'https://pos.aibipi.com/api',
+      lease: SeriesLeaseInfo(
+        leaseId: 1,
+        dateYmd: ymd,
+        deviceCode: 'A',
+        seriesStart: 1,
+        seriesEnd: 50,
+        blockSize: 50,
+      ),
+    );
+  }
+
   await db.insert('local_store_config', {
     'store_id': 62,
     'organisasi_id': 76,

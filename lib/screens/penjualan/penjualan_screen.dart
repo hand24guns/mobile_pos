@@ -279,12 +279,17 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   // gagal → tampilkan layar retry, BUKAN Scaffold kosong yang menipu.
   bool _loadError = false;
 
-  // ── Offline-First Dual-Mode state (Fase 2B / F2-1) ─────────────
+  // ── Offline-First Dual-Mode state (Fase 2B / F2-1 + Gelombang 2) ─────────────
   // Aktif HANYA ketika `offline_first_enabled == true` dari server DAN
   // SQLite + master snapshot lokal siap, serta bukan transaksi retur / pending online.
   bool _hasLocalSnapshotReady = false;
   bool _clockBannerDismissed = false;
+  bool _snapshotBannerDismissed = false;
+  bool _deviceApprovalBannerDismissed = false;
   String _strictPendingPrintedKode = '';
+  SeriesLeaseStatus? _leaseStatus;
+  SnapshotAgeStatus? _snapshotAgeStatus;
+  String? _deviceApprovalRequiredMsg;
 
   bool get _isOfflineFirstMode {
     final st = ref.read(penjualanProvider);
@@ -845,6 +850,123 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
                 );
               },
             ),
+            // ── F1: Banner umur snapshot master lokal bila melewati TTL ──
+            if (_isOfflineFirstMode &&
+                !_snapshotBannerDismissed &&
+                _snapshotAgeStatus != null &&
+                _snapshotAgeStatus!.isStale)
+              MaterialBanner(
+                backgroundColor: Colors.amber.shade50,
+                leading: Icon(
+                  Icons.update_rounded,
+                  color: Colors.amber.shade900,
+                ),
+                content: Text(
+                  _snapshotAgeStatus!.warningMessage,
+                  style: TextStyle(
+                    color: Colors.amber.shade900,
+                    fontSize: 12.5,
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: _handleManualMasterRefresh,
+                    child: Text(
+                      'Refresh Master',
+                      style: TextStyle(
+                        color: Colors.amber.shade900,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _snapshotBannerDismissed = true),
+                    child: Text(
+                      'Tutup',
+                      style: TextStyle(color: Colors.amber.shade900),
+                    ),
+                  ),
+                ],
+              ),
+            // ── C8: Banner peringatan sisa / habis blok lease nomor seri offline ──
+            if (_isOfflineFirstMode &&
+                _leaseStatus != null &&
+                (_leaseStatus!.isLow || _leaseStatus!.isExhausted))
+              MaterialBanner(
+                backgroundColor: _leaseStatus!.isExhausted
+                    ? Colors.red.shade50
+                    : Colors.orange.shade50,
+                leading: Icon(
+                  _leaseStatus!.isExhausted
+                      ? Icons.block_rounded
+                      : Icons.confirmation_number_outlined,
+                  color: _leaseStatus!.isExhausted
+                      ? Colors.red.shade800
+                      : Colors.orange.shade900,
+                ),
+                content: Text(
+                  _leaseStatus!.warningMessage,
+                  style: TextStyle(
+                    color: _leaseStatus!.isExhausted
+                        ? Colors.red.shade900
+                        : Colors.orange.shade900,
+                    fontSize: 12.5,
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: _handleManualLeaseTopUp,
+                    child: Text(
+                      'Minta Blok Nomor',
+                      style: TextStyle(
+                        color: _leaseStatus!.isExhausted
+                            ? Colors.red.shade900
+                            : Colors.orange.shade900,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            // ── F3: Banner persetujuan admin untuk registrasi perangkat baru ──
+            if (!_deviceApprovalBannerDismissed &&
+                _deviceApprovalRequiredMsg != null &&
+                _deviceApprovalRequiredMsg!.isNotEmpty)
+              MaterialBanner(
+                backgroundColor: Colors.blue.shade50,
+                leading: Icon(
+                  Icons.verified_user_outlined,
+                  color: Colors.blue.shade800,
+                ),
+                content: Text(
+                  _deviceApprovalRequiredMsg!,
+                  style: TextStyle(
+                    color: Colors.blue.shade900,
+                    fontSize: 12.5,
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: _showDeviceRegistrationApprovalDialog,
+                    child: Text(
+                      'Persetujuan Admin',
+                      style: TextStyle(
+                        color: Colors.blue.shade900,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        setState(() => _deviceApprovalBannerDismissed = true),
+                    child: Text(
+                      'Nanti',
+                      style: TextStyle(color: Colors.blue.shade900),
+                    ),
+                  ),
+                ],
+              ),
             // ── F2: Banner kunci keranjang pasca-ambigu (non-dismissible) ──
             if (_isCartLockedByUnverifiedCheckout)
               UnverifiedCheckoutLockBanner(

@@ -40,6 +40,58 @@ class SeriesLeaseInfo {
   }
 }
 
+/// C8: Exception batas keras ketika blok nomor seri offline pada perangkat
+/// sudah habis atau belum tersedia untuk tanggal transaksi aktif.
+class SeriesLeaseExhaustedException implements Exception {
+  final int storeId;
+  final String dateYmd;
+  final String deviceCode;
+  final int lastSeries;
+  final int leaseEnd;
+  final bool hasLease;
+  final String message;
+
+  const SeriesLeaseExhaustedException({
+    required this.storeId,
+    required this.dateYmd,
+    required this.deviceCode,
+    required this.lastSeries,
+    required this.leaseEnd,
+    required this.hasLease,
+    required this.message,
+  });
+
+  @override
+  String toString() => 'SeriesLeaseExhaustedException: $message';
+}
+
+/// C8: Status sisa blok lease nomor seri offline untuk peringatan proaktif kasir.
+class SeriesLeaseStatus {
+  final bool hasLease;
+  final String dateYmd;
+  final String deviceCode;
+  final int seriesStart;
+  final int seriesEnd;
+  final int lastSeries;
+  final int remaining;
+  final bool isLow;
+  final bool isExhausted;
+  final String warningMessage;
+
+  const SeriesLeaseStatus({
+    required this.hasLease,
+    required this.dateYmd,
+    required this.deviceCode,
+    required this.seriesStart,
+    required this.seriesEnd,
+    required this.lastSeries,
+    required this.remaining,
+    required this.isLow,
+    required this.isExhausted,
+    required this.warningMessage,
+  });
+}
+
 class AllocatedInvoiceNumber {
   final String number;
   final String storeKode;
@@ -47,6 +99,7 @@ class AllocatedInvoiceNumber {
   final String deviceCode;
   final int series;
   final int leaseEnd;
+  final int remainingInLease;
   final bool needsLeaseTopUp;
 
   const AllocatedInvoiceNumber({
@@ -56,6 +109,7 @@ class AllocatedInvoiceNumber {
     required this.deviceCode,
     required this.series,
     this.leaseEnd = 0,
+    this.remainingInLease = 0,
     this.needsLeaseTopUp = false,
   });
 }
@@ -273,13 +327,108 @@ class LocalInvoiceNumberGenerator {
     );
   }
 
+  /// C8: Evaluasi status sisa blok lease nomor seri offline untuk [storeId]
+  /// agar kasir menerima peringatan jelas sebelum blok benar-benar habis.
+  static Future<SeriesLeaseStatus?> getLeaseStatus({
+    required int storeId,
+    DateTime? effectiveNow,
+    String? baseUrl,
+    DatabaseExecutor? dbOverride,
+  }) async {
+    final db = dbOverride ?? await LocalDatabase.instance.ensureInitialized();
+    if (db == null) return null;
+
+    final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
+    final cfgRows = await db.query(
+      'local_device_config',
+      columns: ['device_code'],
+      where: 'base_url = ? AND store_id = ?',
+      whereArgs: [scopedUrl, storeId],
+      limit: 1,
+    );
+    if (cfgRows.isEmpty) return null;
+    final deviceCode =
+        (cfgRows.first['device_code'] ?? '').toString().trim().toUpperCase();
+    if (deviceCode.isEmpty) return null;
+
+    final instant = effectiveNow ?? ClockService.instance.effectiveNow();
+    final dateYmd = ClockService.formatWibDateYmd(instant);
+
+    final counterRows = await db.query(
+      'local_device_counters',
+      columns: ['last_series'],
+      where:
+          'base_url = ? AND store_id = ? AND date_ymd = ? AND device_code = ?',
+      whereArgs: [scopedUrl, storeId, dateYmd, deviceCode],
+      limit: 1,
+    );
+    final lastSeries = counterRows.isNotEmpty
+        ? ((counterRows.first['last_series'] as num?)?.toInt() ?? 0)
+        : 0;
+
+    final lease = await getSeriesLease(
+      db: db,
+      storeId: storeId,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      baseUrl: scopedUrl,
+    );
+
+    if (lease == null || lease.seriesEnd <= 0) {
+      return SeriesLeaseStatus(
+        hasLease: false,
+        dateYmd: dateYmd,
+        deviceCode: deviceCode,
+        seriesStart: 0,
+        seriesEnd: 0,
+        lastSeries: lastSeries,
+        remaining: 0,
+        isLow: true,
+        isExhausted: true,
+        warningMessage:
+            'Blok nomor invoice offline untuk hari ini ($dateYmd) belum tersedia. Hubungkan internet untuk meminta blok nomor baru.',
+      );
+    }
+
+    final remaining = lease.remainingAfter(lastSeries);
+    final isExhausted = remaining <= 0;
+    final isLow = !isExhausted && remaining <= leaseTopUpThreshold;
+
+    String msg = '';
+    if (isExhausted) {
+      msg =
+          'Blok nomor invoice offline Dev $deviceCode (${lease.seriesStart}–${lease.seriesEnd}) sudah habis. Hubungkan internet lalu tekan "Minta Blok Nomor".';
+    } else if (isLow) {
+      msg =
+          'Sisa blok nomor invoice offline Dev $deviceCode tinggal $remaining transaksi. Hubungkan internet untuk top-up otomatis.';
+    }
+
+    return SeriesLeaseStatus(
+      hasLease: true,
+      dateYmd: dateYmd,
+      deviceCode: deviceCode,
+      seriesStart: lease.seriesStart,
+      seriesEnd: lease.seriesEnd,
+      lastSeries: lastSeries,
+      remaining: remaining,
+      isLow: isLow,
+      isExhausted: isExhausted,
+      warningMessage: msg,
+    );
+  }
+
   /// Alokasikan nomor invoice berikutnya secara atomik di dalam [Transaction].
   /// Wajib dipanggil di dalam `db.transaction((txn) async { ... })` saat checkout.
+  ///
+  /// C8: Ketika [enforceLeaseHardLimit] = `true` (default), menolak alokasi
+  /// dengan [SeriesLeaseExhaustedException] apabila belum ada lease untuk
+  /// tanggal aktif atau counter telah melampaui `lease.seriesEnd`.
   static Future<AllocatedInvoiceNumber> allocateNextNumberInTx(
     Transaction txn, {
     required int storeId,
     DateTime? effectiveNow,
     String? baseUrl,
+    bool enforceLeaseHardLimit = true,
   }) async {
     final scopedUrl = (baseUrl ?? ApiService.baseUrl).trim();
     final cfgRows = await txn.query(
@@ -326,6 +475,35 @@ class LocalInvoiceNumberGenerator {
       deviceCode: deviceCode,
       baseUrl: scopedUrl,
     );
+
+    if (enforceLeaseHardLimit) {
+      if (lease == null || lease.seriesEnd <= 0) {
+        throw SeriesLeaseExhaustedException(
+          storeId: storeId,
+          dateYmd: dateYmd,
+          deviceCode: deviceCode,
+          lastSeries: currentLast,
+          leaseEnd: 0,
+          hasLease: false,
+          message:
+              'Blok nomor invoice offline untuk Dev $deviceCode tanggal $dateYmd belum tersedia. Hubungkan internet untuk meminta blok nomor baru.',
+        );
+      }
+      final candidateSeries = math.max(currentLast, lease.seriesStart - 1) + 1;
+      if (candidateSeries > lease.seriesEnd) {
+        throw SeriesLeaseExhaustedException(
+          storeId: storeId,
+          dateYmd: dateYmd,
+          deviceCode: deviceCode,
+          lastSeries: currentLast,
+          leaseEnd: lease.seriesEnd,
+          hasLease: true,
+          message:
+              'Blok nomor invoice offline Dev $deviceCode (${lease.seriesStart}–${lease.seriesEnd}) sudah habis. Hubungkan internet untuk meminta blok nomor baru.',
+        );
+      }
+    }
+
     final effectiveLast =
         lease != null ? math.max(currentLast, lease.seriesStart - 1) : currentLast;
     final nextSeries = effectiveLast + 1;
@@ -351,8 +529,10 @@ class LocalInvoiceNumberGenerator {
     );
 
     final leaseEnd = lease?.seriesEnd ?? 0;
+    final remainingAfter =
+        leaseEnd > 0 ? math.max(0, leaseEnd - nextSeries) : 0;
     final needsTopUp =
-        leaseEnd == 0 || (leaseEnd - nextSeries) < leaseTopUpThreshold;
+        leaseEnd == 0 || remainingAfter < leaseTopUpThreshold;
 
     return AllocatedInvoiceNumber(
       number: number,
@@ -361,6 +541,7 @@ class LocalInvoiceNumberGenerator {
       deviceCode: deviceCode,
       series: nextSeries,
       leaseEnd: leaseEnd,
+      remainingInLease: remainingAfter,
       needsLeaseTopUp: needsTopUp,
     );
   }

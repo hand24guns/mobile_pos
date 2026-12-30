@@ -37,6 +37,8 @@ class PendingCheckoutRecord {
   final double ongkir;
   final int caraBayarId;
   final String voucher;
+  final int redeemPoints;
+  final bool isStrictOffline;
   final String updatedAt;
 
   const PendingCheckoutRecord({
@@ -49,6 +51,8 @@ class PendingCheckoutRecord {
     this.ongkir = 0,
     this.caraBayarId = 0,
     this.voucher = '',
+    this.redeemPoints = 0,
+    this.isStrictOffline = false,
     required this.updatedAt,
   });
 
@@ -76,6 +80,8 @@ class PendingCheckoutRecord {
     double? ongkir,
     int? caraBayarId,
     String? voucher,
+    int? redeemPoints,
+    bool? isStrictOffline,
     String? updatedAt,
   }) {
     return PendingCheckoutRecord(
@@ -88,6 +94,8 @@ class PendingCheckoutRecord {
       ongkir: ongkir ?? this.ongkir,
       caraBayarId: caraBayarId ?? this.caraBayarId,
       voucher: voucher ?? this.voucher,
+      redeemPoints: redeemPoints ?? this.redeemPoints,
+      isStrictOffline: isStrictOffline ?? this.isStrictOffline,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
@@ -102,6 +110,8 @@ class PendingCheckoutRecord {
         'ongkir': ongkir,
         'cara_bayar_id': caraBayarId,
         'voucher': voucher,
+        'redeem_points': redeemPoints,
+        'is_strict_offline': isStrictOffline,
         'updated_at': updatedAt,
       };
 
@@ -119,6 +129,9 @@ class PendingCheckoutRecord {
       ongkir: (json['ongkir'] as num?)?.toDouble() ?? 0,
       caraBayarId: (json['cara_bayar_id'] as num?)?.toInt() ?? 0,
       voucher: (json['voucher'] ?? '').toString(),
+      redeemPoints: (json['redeem_points'] as num?)?.toInt() ?? 0,
+      isStrictOffline: json['is_strict_offline'] == true ||
+          json['is_strict_offline'] == 1,
       updatedAt: (json['updated_at'] ?? '').toString(),
     );
   }

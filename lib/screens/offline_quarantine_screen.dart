@@ -204,6 +204,12 @@ class _OfflineQuarantineScreenState extends State<OfflineQuarantineScreen> {
                             color: Colors.deepPurple,
                           ),
                           _MiniMetric(
+                            label: 'Perlu Rekonsiliasi',
+                            value:
+                                '${_reportSummary['rejected_pending_reconcile'] ?? 0}',
+                            color: Colors.red.shade700,
+                          ),
+                          _MiniMetric(
                             label: 'Price Drift',
                             value: '${_reportSummary['price_drift_count'] ?? 0}',
                             color: Colors.orange.shade800,
@@ -256,6 +262,17 @@ class _OfflineQuarantineScreenState extends State<OfflineQuarantineScreen> {
                     active: _statusFilter == 'approved_as_printed',
                     onTap: () {
                       setState(() => _statusFilter = 'approved_as_printed');
+                      _loadData();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterPill(
+                    label: 'Perlu Rekonsiliasi',
+                    active: _statusFilter == 'rejected_pending_reconcile',
+                    onTap: () {
+                      setState(
+                        () => _statusFilter = 'rejected_pending_reconcile',
+                      );
                       _loadData();
                     },
                   ),
@@ -327,6 +344,14 @@ class _OfflineQuarantineScreenState extends State<OfflineQuarantineScreen> {
                 final srvTotal =
                     (item['server_expected_total'] as num?)?.toDouble() ?? 0;
                 final status = (item['status'] ?? '').toString();
+                final recStatus = (item['reconcile_status'] ?? '').toString();
+                final statusLabel = status == 'pending_review'
+                    ? 'Pending'
+                    : (status == 'rejected'
+                        ? (recStatus == 'reconciled'
+                            ? 'Ditolak (Terekonsiliasi)'
+                            : 'Ditolak (Perlu Rekonsiliasi)')
+                        : status);
 
                 return Card(
                   margin: const EdgeInsets.only(bottom: 8),
@@ -347,7 +372,7 @@ class _OfflineQuarantineScreenState extends State<OfflineQuarantineScreen> {
                           ),
                         ),
                         Text(
-                          status == 'pending_review' ? 'Pending' : status,
+                          statusLabel,
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
@@ -407,13 +432,139 @@ class _QuarantineDetailSheet extends StatefulWidget {
 
 class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
   final TextEditingController _noteCtrl = TextEditingController();
+  final TextEditingController _reconcileNoteCtrl = TextEditingController();
+  // C5: Pemetaan item_index (0-based) -> master product terpilih untuk item tak dikenal
+  final Map<int, Map<String, dynamic>> _selectedProductMappings = {};
   bool _submitting = false;
   String? _error;
+  String? _reconcileError;
 
   @override
   void dispose() {
     _noteCtrl.dispose();
+    _reconcileNoteCtrl.dispose();
     super.dispose();
+  }
+
+  List<Map<String, dynamic>> get _unresolvedItems {
+    final raw = widget.data['unresolved_items'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+
+  Future<void> _pickMasterProductForIndex(int itemIndex) async {
+    final searchCtrl = TextEditingController();
+    List<Map<String, dynamic>> results =
+        await OfflineQuarantineService.searchMasterProducts();
+    if (!mounted) {
+      searchCtrl.dispose();
+      return;
+    }
+
+    try {
+      final picked = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (ctx) {
+          bool loading = false;
+          return StatefulBuilder(
+            builder: (ctx, setDlg) => AlertDialog(
+              title: const Text('Pilih Produk Master'),
+              content: SizedBox(
+                width: 360,
+                height: 360,
+                child: Column(
+                  children: [
+                    TextField(
+                      controller: searchCtrl,
+                      decoration: InputDecoration(
+                        hintText: 'Cari kode atau nama produk...',
+                        isDense: true,
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: const Icon(Icons.search),
+                          onPressed: () async {
+                            setDlg(() => loading = true);
+                            final list = await OfflineQuarantineService
+                                .searchMasterProducts(keyword: searchCtrl.text);
+                            if (ctx.mounted) {
+                              setDlg(() {
+                                results = list;
+                                loading = false;
+                              });
+                            }
+                          },
+                        ),
+                      ),
+                      onSubmitted: (v) async {
+                        setDlg(() => loading = true);
+                        final list = await OfflineQuarantineService
+                            .searchMasterProducts(keyword: v);
+                        if (ctx.mounted) {
+                          setDlg(() {
+                            results = list;
+                            loading = false;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: loading
+                          ? const Center(child: CircularProgressIndicator())
+                          : results.isEmpty
+                              ? const Center(
+                                  child: Text('Produk tidak ditemukan.'),
+                                )
+                              : ListView.separated(
+                                  itemCount: results.length,
+                                  separatorBuilder: (_, __) =>
+                                      const Divider(height: 1),
+                                  itemBuilder: (_, i) {
+                                    final p = results[i];
+                                    return ListTile(
+                                      dense: true,
+                                      title: Text(
+                                        '${p['nama'] ?? '-'}',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 13,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        '${p['kode'] ?? ''} • Rp ${CurrencyFormat.format((p['hpj'] as num?)?.toDouble() ?? 0)}',
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      onTap: () => Navigator.pop(ctx, p),
+                                    );
+                                  },
+                                ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Batal'),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+
+      if (picked != null && mounted) {
+        setState(() {
+          _selectedProductMappings[itemIndex] = picked;
+          _error = null;
+        });
+      }
+    } finally {
+      searchCtrl.dispose();
+    }
   }
 
   Future<void> _submit(String action) async {
@@ -421,6 +572,33 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
     if (note.length < 3) {
       setState(() => _error = 'Catatan audit wajib diisi (minimal 3 karakter).');
       return;
+    }
+
+    final requiresMapping = widget.data['requires_product_mapping'] == true;
+    List<Map<String, dynamic>>? mappings;
+    if (action == 'approve_adjusted' && requiresMapping) {
+      final missing = <int>[];
+      mappings = [];
+      for (final u in _unresolvedItems) {
+        final idx = (u['item_index'] as num?)?.toInt() ?? -1;
+        if (idx < 0) continue;
+        final mapped = _selectedProductMappings[idx];
+        if (mapped == null) {
+          missing.add(idx + 1);
+        } else {
+          mappings.add({
+            'item_index': idx,
+            'target_produk_id': (mapped['dim_produk_id'] as num).toInt(),
+          });
+        }
+      }
+      if (missing.isNotEmpty) {
+        setState(() {
+          _error =
+              'Petakan semua produk tak dikenal ke produk master terlebih dahulu (item ke-${missing.join(', ')}).';
+        });
+        return;
+      }
     }
 
     setState(() {
@@ -433,6 +611,7 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
       quarantineId: qId,
       action: action,
       note: note,
+      productMappings: mappings,
     );
     if (!mounted) return;
 
@@ -452,6 +631,42 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
     }
   }
 
+  Future<void> _submitMarkReconciled() async {
+    final note = _reconcileNoteCtrl.text.trim();
+    if (note.length < 3) {
+      setState(() => _reconcileError =
+          'Catatan tindak lanjut rekonsiliasi wajib diisi (min 3 karakter).');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _reconcileError = null;
+    });
+    final qId = (widget.data['quarantine_id'] as num).toInt();
+    final res = await OfflineQuarantineService.markRejectReconciled(
+      quarantineId: qId,
+      note: note,
+    );
+    if (!mounted) return;
+    if (res['success'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res['message']?.toString() ?? 'Rekonsiliasi manual ditandai selesai.',
+          ),
+          backgroundColor: Colors.green.shade700,
+        ),
+      );
+      Navigator.pop(context, true);
+    } else {
+      setState(() {
+        _submitting = false;
+        _reconcileError =
+            res['message']?.toString() ?? 'Gagal menyimpan rekonsiliasi.';
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final d = widget.data;
@@ -463,6 +678,9 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
     final isPending = d['status'] == 'pending_review';
     final canApprovePrinted = d['can_approve_as_printed'] == true;
     final canApproveAdjusted = d['can_approve_adjusted'] == true;
+    final requiresMapping = d['requires_product_mapping'] == true;
+    final canMarkReconciled = d['can_mark_reconciled'] == true;
+    final unresolved = _unresolvedItems;
 
     return SafeArea(
       child: Padding(
@@ -591,6 +809,80 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
               const Divider(height: 20),
 
               if (isPending) ...[
+                // C5: Pemetaan produk tak dikenal ke produk master sebelum approve_adjusted
+                if (requiresMapping && unresolved.isNotEmpty) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.amber.shade300),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Pemetaan Produk Tak Dikenal ke Master (Wajib untuk Setujui & Koreksi):',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12.5,
+                            color: Colors.amber.shade900,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        ...unresolved.map((u) {
+                          final idx = (u['item_index'] as num?)?.toInt() ?? 0;
+                          final mapped = _selectedProductMappings[idx];
+                          final uLabel =
+                              'Item #${idx + 1}: ${u['kode'] ?? ''} ${u['nama'] ?? ''} (ID #${u['dim_produk_id'] ?? 0})';
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        uLabel,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      Text(
+                                        mapped != null
+                                            ? 'Dipetakan ke: ${mapped['kode']} - ${mapped['nama']} (Rp ${CurrencyFormat.format((mapped['hpj'] as num?)?.toDouble() ?? 0)})'
+                                            : 'Belum dipetakan ke produk master',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: mapped != null
+                                              ? Colors.green.shade800
+                                              : Colors.red.shade700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                OutlinedButton(
+                                  onPressed: _submitting
+                                      ? null
+                                      : () => _pickMasterProductForIndex(idx),
+                                  child: Text(
+                                    mapped != null ? 'Ubah' : 'Pilih Master',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 TextField(
                   controller: _noteCtrl,
                   maxLines: 2,
@@ -612,7 +904,11 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
                       foregroundColor: Colors.white,
                     ),
                     icon: const Icon(Icons.price_check_rounded),
-                    label: const Text('Setujui & Koreksi ke Harga Master'),
+                    label: Text(
+                      requiresMapping
+                          ? 'Petakan Produk & Setujui (Harga Master)'
+                          : 'Setujui & Koreksi ke Harga Master',
+                    ),
                   ),
                 if (canApprovePrinted) ...[
                   const SizedBox(height: 8),
@@ -641,6 +937,87 @@ class _QuarantineDetailSheetState extends State<_QuarantineDetailSheet> {
                   '${d['final_kode'] != null ? '\nNomor Invoice: ${d['final_kode']}' : ''}',
                   style: TextStyle(fontSize: 12.5, color: Colors.grey.shade800),
                 ),
+                if (d['status'] == 'rejected') ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: canMarkReconciled
+                          ? Colors.red.shade50
+                          : Colors.green.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: canMarkReconciled
+                            ? Colors.red.shade200
+                            : Colors.green.shade300,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          canMarkReconciled
+                              ? 'Rekonsiliasi Manual Diperlukan (C5)'
+                              : 'Rekonsiliasi Manual Selesai',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                            color: canMarkReconciled
+                                ? Colors.red.shade900
+                                : Colors.green.shade900,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        if (canMarkReconciled) ...[
+                          Text(
+                            'Transaksi yang ditolak tidak masuk omzet/stok sistem. Pastikan sudah ditindaklanjuti secara manual:\n'
+                            '• Verifikasi uang kas / refund\n'
+                            '• Verifikasi stok fisik / adjustment\n'
+                            '• Arsipkan struk fisik',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.red.shade900,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _reconcileNoteCtrl,
+                            maxLines: 2,
+                            decoration: InputDecoration(
+                              labelText: 'Catatan Tindak Lanjut Rekonsiliasi (wajib)',
+                              hintText:
+                                  'Mis. uang dikembalikan & adjustment stok #ADJ-001 dibuat',
+                              border: const OutlineInputBorder(),
+                              filled: true,
+                              fillColor: Colors.white,
+                              errorText: _reconcileError,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          ElevatedButton.icon(
+                            onPressed:
+                                _submitting ? null : _submitMarkReconciled,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF1D273B),
+                              foregroundColor: Colors.white,
+                            ),
+                            icon: const Icon(Icons.task_alt_rounded),
+                            label: const Text('Tandai Rekonsiliasi Selesai'),
+                          ),
+                        ] else ...[
+                          Text(
+                            'Diselesaikan oleh ${d['reconciler_nama'] ?? '-'} pada ${d['reconciled_at'] ?? '-'}\n'
+                            'Catatan: ${d['reconcile_note'] ?? '-'}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.green.shade900,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
               ],
             ],
           ),

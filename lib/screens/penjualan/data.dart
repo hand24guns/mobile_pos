@@ -467,22 +467,73 @@ extension PenjualanDataX on _PenjualanScreenState {
     required int storeID,
     required int organisasiID,
   }) async {
-    final saved = await PendingCheckoutStore.loadUnverified(
+    PendingCheckoutRecord? saved = await PendingCheckoutStore.loadUnverified(
       storeId: storeID,
       organisasiId: organisasiID,
     );
+    // C4: Cek juga SQLite `local_strict_pending` untuk transaksi strict offline
+    // (voucher/redeem) yang terputus akibat app kill / crash sebelum terkonfirmasi.
+    final strictPending =
+        await OfflineCheckoutService.loadUnverifiedStrictPending(
+      storeId: storeID,
+      organisasiId: organisasiID,
+    );
+    if (saved == null && strictPending != null) {
+      saved = PendingCheckoutRecord(
+        clientTxUuid: strictPending.clientTxUuid,
+        number: strictPending.printedKode,
+        storeId: strictPending.storeId,
+        organisasiId: strictPending.organisasiId,
+        status: strictPending.status == 'ambiguous'
+            ? PendingCheckoutStatus.ambiguous
+            : PendingCheckoutStatus.sending,
+        total: strictPending.total,
+        ongkir: strictPending.ongkir,
+        caraBayarId: strictPending.caraBayarId,
+        voucher: strictPending.voucherKode,
+        redeemPoints: strictPending.redeemPoints,
+        isStrictOffline: true,
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(strictPending.updatedAt)
+            .toIso8601String(),
+      );
+      await PendingCheckoutStore.save(saved);
+    } else if (saved != null &&
+        strictPending != null &&
+        !saved.isStrictOffline &&
+        saved.clientTxUuid == strictPending.clientTxUuid) {
+      saved = saved.copyWith(
+        isStrictOffline: true,
+        redeemPoints: strictPending.redeemPoints,
+        number: strictPending.printedKode.isNotEmpty
+            ? strictPending.printedKode
+            : saved.number,
+      );
+    }
+
     if (saved == null || !mounted) return;
 
     _clientTxUuid = saved.clientTxUuid;
+    if (saved.isStrictOffline && saved.number.isNotEmpty) {
+      _strictPendingPrintedKode = saved.number;
+    }
     _setState(() {
       _pendingCheckoutRecord = saved;
-      _unverifiedCheckoutOngkir = saved.ongkir;
+      _unverifiedCheckoutOngkir = saved!.ongkir;
       _unverifiedCheckoutVoucher = saved.voucher;
       _unverifiedIsStartupRecovery = true;
     });
 
-    // Muat ulang sisa item keranjang di server bila masih ada (kasus belum commit)
-    if (saved.number.isNotEmpty) {
+    // Muat ulang sisa item keranjang bila masih ada (kasus belum commit)
+    if (saved.isStrictOffline) {
+      try {
+        final localSnap = await LocalCartRepository.recalculateAndGetSnapshot(
+          storeId: storeID,
+        );
+        if (localSnap.items.isNotEmpty) {
+          _applyLocalSnapshot(localSnap);
+        }
+      } catch (_) {}
+    } else if (saved.number.isNotEmpty) {
       try {
         final cur = ref.read(penjualanProvider);
         ref.read(penjualanProvider.notifier).setInitialData(
@@ -513,10 +564,228 @@ extension PenjualanDataX on _PenjualanScreenState {
       state: verificationState,
       ongkir: saved.ongkir,
       activeVoucherSnapshot: saved.voucher,
+      isStrictOffline: saved.isStrictOffline,
+      strictRedeemPoints: saved.redeemPoints,
+      strictPrintedKode: saved.isStrictOffline ? saved.number : '',
       initialMessage:
           'Ditemukan transaksi sebelumnya (ID: ${saved.shortId}) yang terputus sebelum statusnya terkonfirmasi di server. Periksa status terlebih dahulu sebelum memulai transaksi baru.',
       isStartupRecovery: true,
     );
+  }
+
+  /// F1 + C8: Perbarui indikator umur snapshot master & sisa blok lease seri lokal.
+  Future<void> _refreshOfflineOperationalStatus(int storeID) async {
+    if (storeID <= 0) return;
+    try {
+      final results = await Future.wait([
+        MasterSyncService.getSnapshotAgeStatus(storeID),
+        LocalInvoiceNumberGenerator.getLeaseStatus(storeId: storeID),
+      ]);
+      if (!mounted || _activeStoreID != storeID) return;
+      _setState(() {
+        _snapshotAgeStatus = results[0] as SnapshotAgeStatus?;
+        _leaseStatus = results[1] as SeriesLeaseStatus?;
+      });
+    } catch (_) {}
+  }
+
+  /// F1: Refresh master data manual dari banner TTL snapshot.
+  Future<void> _handleManualMasterRefresh() async {
+    if (_activeStoreID <= 0) return;
+    final res = await MasterSyncService.syncSnapshot(
+      storeId: _activeStoreID,
+      organisasiId: _activeOrgID,
+    );
+    await _refreshOfflineOperationalStatus(_activeStoreID);
+    if (!mounted) return;
+    if (res.success) {
+      _setState(() => _snapshotBannerDismissed = false);
+      _loadImageProducts(clearExisting: true);
+      _showSuccessToast(
+        'Master data diperbarui (${res.productCount} produk).',
+      );
+    } else {
+      await _showWarningAlert(
+        res.message ?? 'Gagal memperbarui master data dari server.',
+        title: 'Refresh Master Gagal',
+      );
+    }
+  }
+
+  /// C8: Top-up manual blok nomor seri offline ketika sisa menipis atau habis.
+  Future<void> _handleManualLeaseTopUp() async {
+    if (_activeStoreID <= 0) return;
+    final currentLast = _leaseStatus?.lastSeries ?? 0;
+    final dateYmd = _leaseStatus?.dateYmd;
+    final renewed = await DeviceConfigService.reserveSeriesBlockIfNeeded(
+      storeId: _activeStoreID,
+      currentSeries: currentLast,
+      dateYmd: dateYmd,
+      forceNew: true,
+    );
+    await _refreshOfflineOperationalStatus(_activeStoreID);
+    if (!mounted) return;
+    if (renewed != null && renewed.seriesEnd > 0) {
+      _showSuccessToast(
+        'Blok nomor seri baru diterima (${renewed.seriesStart}–${renewed.seriesEnd}).',
+      );
+    } else {
+      await _showWarningAlert(
+        'Gagal meminta blok nomor seri baru. Pastikan koneksi internet aktif lalu coba lagi.',
+        title: 'Top-Up Blok Nomor Gagal',
+      );
+    }
+  }
+
+  /// F3: Dialog persetujuan supervisor/admin untuk mendaftarkan perangkat baru
+  /// ketika user saat ini adalah kasir biasa tanpa izin edit/admin outlet.
+  Future<void> _showDeviceRegistrationApprovalDialog() async {
+    if (_activeStoreID <= 0 || !mounted) return;
+    final userCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final reasonCtrl = TextEditingController(text: 'Aktivasi perangkat POS outlet');
+    String? errMsg;
+    bool submitting = false;
+
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlg) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.verified_user_rounded, color: Color(0xFF1D273B)),
+                SizedBox(width: 8),
+                Expanded(child: Text('Persetujuan Admin Perangkat')),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Pendaftaran perangkat kasir baru memerlukan kredensial admin/supervisor outlet agar slot perangkat tidak disalahgunakan.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: userCtrl,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: 'Username Admin / Supervisor',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: passCtrl,
+                    enabled: !submitting,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Password Admin / Supervisor',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: reasonCtrl,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: 'Alasan / Label Perangkat',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (errMsg != null && errMsg!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errMsg!,
+                      style: const TextStyle(color: Colors.red, fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final u = userCtrl.text.trim();
+                        final p = passCtrl.text;
+                        if (u.isEmpty || p.isEmpty) {
+                          setDlg(() {
+                            errMsg = 'Username dan password atasan wajib diisi.';
+                          });
+                          return;
+                        }
+                        setDlg(() {
+                          submitting = true;
+                          errMsg = null;
+                        });
+                        final reg = await DeviceConfigService.registerDevice(
+                          storeId: _activeStoreID,
+                          organisasiId: _activeOrgID,
+                          approverUsername: u,
+                          approverPassword: p,
+                          approvalReason: reasonCtrl.text.trim(),
+                        );
+                        if (!ctx.mounted) return;
+                        if (reg.registered) {
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } else {
+                          setDlg(() {
+                            submitting = false;
+                            errMsg = reg.message ??
+                                'Persetujuan ditolak. Periksa akun/izin atasan.';
+                          });
+                        }
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1D273B),
+                ),
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Text(
+                        'Setujui & Daftarkan',
+                        style: TextStyle(color: Colors.white),
+                      ),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (ok == true && mounted) {
+        _setState(() {
+          _deviceApprovalRequiredMsg = null;
+          _deviceApprovalBannerDismissed = false;
+        });
+        await _initOfflineFoundation(
+          storeID: _activeStoreID,
+          organisasiID: _activeOrgID,
+        );
+        _showSuccessToast('Perangkat berhasil didaftarkan oleh admin.');
+      }
+    } finally {
+      userCtrl.dispose();
+      passCtrl.dispose();
+      reasonCtrl.dispose();
+    }
   }
 
   /// Phase 2 Foundation (non-blocking, zero impact ke flow online eksisting):
@@ -553,6 +822,9 @@ extension PenjualanDataX on _PenjualanScreenState {
       if (!mounted || _activeStoreID != storeID) return;
 
       if (reg.registered && reg.deviceCode.isNotEmpty) {
+        if (_deviceApprovalRequiredMsg != null && mounted) {
+          _setState(() => _deviceApprovalRequiredMsg = null);
+        }
         ref.read(penjualanProvider.notifier).setDeviceConfig(
               deviceCode: reg.deviceCode,
               offlineFirstEnabled: reg.offlineFirstEnabled,
@@ -570,7 +842,10 @@ extension PenjualanDataX on _PenjualanScreenState {
           if (!mounted || _activeStoreID != storeID) return;
 
           if (hasSnapNow) {
-            await LocalCartRepository.clearCart(storeID);
+            // Jangan hapus keranjang lokal bila sedang ada strict checkout yang belum terverifikasi
+            if (!_isCartLockedByUnverifiedCheckout) {
+              await LocalCartRepository.clearCart(storeID);
+            }
             final previewNo =
                 await LocalInvoiceNumberGenerator.previewNextNumber(
               storeId: storeID,
@@ -578,12 +853,14 @@ extension PenjualanDataX on _PenjualanScreenState {
             if (!mounted || _activeStoreID != storeID) return;
 
             _setState(() => _hasLocalSnapshotReady = true);
+            await _refreshOfflineOperationalStatus(storeID);
             final st = ref.read(penjualanProvider);
             if (previewNo != null &&
                 previewNo.isNotEmpty &&
                 st.items.isEmpty &&
                 st.returSource.isEmpty &&
-                _activePendingOrderID == null) {
+                _activePendingOrderID == null &&
+                !_isCartLockedByUnverifiedCheckout) {
               ref.read(penjualanProvider.notifier).setInitialData(
                     number: previewNo,
                     storeID: st.storeID,
@@ -600,6 +877,16 @@ extension PenjualanDataX on _PenjualanScreenState {
           // Remote kill-switch: walau offline_first_enabled=0, tetap habiskan
           // antrean lokal yang mungkin masih tersisa!
           unawaited(SyncEngine.instance.triggerSync());
+        }
+      } else if (reg.requiresApproval ||
+          reg.errorCode == 'DEVICE_REGISTRATION_APPROVAL_REQUIRED') {
+        if (mounted) {
+          _setState(() {
+            _hasLocalSnapshotReady = false;
+            _deviceApprovalRequiredMsg = reg.message ??
+                'Pendaftaran perangkat baru memerlukan persetujuan admin/supervisor outlet.';
+            _deviceApprovalBannerDismissed = false;
+          });
         }
       } else if (reg.unsupportedByServer || reg.errorCode == 'DEVICE_INACTIVE') {
         if (mounted) _setState(() => _hasLocalSnapshotReady = false);
@@ -646,6 +933,8 @@ extension PenjualanDataX on _PenjualanScreenState {
     }
 
     ref.read(penjualanProvider.notifier).reset(preserveLoyaltyConfig: false);
+    // F2: Bersihkan cache member lokal saat logout (antrean transaksi lokal TETAP aman)
+    await MasterSyncService.clearLocalMemberCache();
     await SessionService.clearSession();
     if (mounted) {
       Navigator.pushReplacement(

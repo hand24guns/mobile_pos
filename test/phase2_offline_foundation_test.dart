@@ -279,6 +279,20 @@ void main() {
     test('preview is read-only and allocateNextNumberInTx is atomic', () async {
       const baseUrl = 'https://test.aibipi.local/api';
       await seedDeviceConfig(baseUrl: baseUrl);
+      // C8: Seed lease blok nomor seri aktif untuk hari uji (261207)
+      await LocalInvoiceNumberGenerator.saveSeriesLease(
+        db: db,
+        storeId: 5,
+        baseUrl: baseUrl,
+        lease: const SeriesLeaseInfo(
+          leaseId: 1,
+          dateYmd: '261207',
+          deviceCode: 'A',
+          seriesStart: 1,
+          seriesEnd: 50,
+          blockSize: 50,
+        ),
+      );
 
       // 2026-12-07 12:00 WIB (= 05:00 UTC)
       final day1 = DateTime.utc(2026, 12, 7, 5, 0, 0);

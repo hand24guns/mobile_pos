@@ -73,6 +73,7 @@ class DeviceRegistrationResult {
   final bool fromCache;
   final bool unsupportedByServer;
   final bool offlineFirstEnabled;
+  final bool requiresApproval;
   final int lastSeriesToday;
   final String? dateYmd;
   final String? errorCode;
@@ -84,6 +85,7 @@ class DeviceRegistrationResult {
     this.fromCache = false,
     this.unsupportedByServer = false,
     this.offlineFirstEnabled = false,
+    this.requiresApproval = false,
     this.lastSeriesToday = 0,
     this.dateYmd,
     this.errorCode,
@@ -132,6 +134,9 @@ class DeviceConfigService {
   static Future<DeviceRegistrationResult> registerDevice({
     required int storeId,
     required int organisasiId,
+    String? approverUsername,
+    String? approverPassword,
+    String? approvalReason,
     Dio? dioOverride,
     String? deviceTokenOverride,
     DeviceIdentity? identityOverride,
@@ -157,7 +162,12 @@ class DeviceConfigService {
       );
     }
 
-    final flightKey = '$scopedUrl|$storeId|$deviceToken';
+    final hasApprovalCreds =
+        (approverUsername?.trim().isNotEmpty == true) &&
+            (approverPassword?.isNotEmpty == true);
+    final flightKey = hasApprovalCreds
+        ? '$scopedUrl|$storeId|$deviceToken|approval'
+        : '$scopedUrl|$storeId|$deviceToken';
     final existing = _inFlightRegistrations[flightKey];
     if (existing != null) {
       return existing;
@@ -168,6 +178,9 @@ class DeviceConfigService {
       organisasiId: organisasiId,
       scopedUrl: scopedUrl,
       deviceToken: deviceToken,
+      approverUsername: approverUsername,
+      approverPassword: approverPassword,
+      approvalReason: approvalReason,
       dioOverride: dioOverride,
       identityOverride: identityOverride,
     );
@@ -186,6 +199,9 @@ class DeviceConfigService {
     required int organisasiId,
     required String scopedUrl,
     required String deviceToken,
+    String? approverUsername,
+    String? approverPassword,
+    String? approvalReason,
     Dio? dioOverride,
     DeviceIdentity? identityOverride,
   }) async {
@@ -208,6 +224,12 @@ class DeviceConfigService {
           if (sanitizedAndroidId != null) 'android_id': sanitizedAndroidId,
           if (identity.deviceName.isNotEmpty)
             'device_name': identity.deviceName,
+          if (approverUsername != null && approverUsername.trim().isNotEmpty)
+            'approver_username': approverUsername.trim(),
+          if (approverPassword != null && approverPassword.isNotEmpty)
+            'approver_password': approverPassword,
+          if (approvalReason != null && approvalReason.trim().isNotEmpty)
+            'approval_reason': approvalReason.trim(),
         }),
       );
 
@@ -240,15 +262,19 @@ class DeviceConfigService {
         );
       }
 
-      // F2-9: Error otorisasi/konflik (403/409, mis. RECLAIM_APPROVAL_REQUIRED / STORE_ACCESS_DENIED)
-      // tidak boleh fallback diam-diam ke cache lokal.
+      // F2-9 + F3: Error otorisasi/konflik (403/409, mis. DEVICE_REGISTRATION_APPROVAL_REQUIRED /
+      // RECLAIM_APPROVAL_REQUIRED / STORE_ACCESS_DENIED) tidak boleh fallback diam-diam ke cache lokal.
       if (status == 403 || status == 409) {
         final errCode = (errMap?['error_code'] ?? '').toString().trim();
         final msg = (errMap?['message'] ?? e.message ?? 'Registrasi device ditolak')
             .toString();
+        final reqApproval = errMap?['requires_approval'] == true ||
+            errCode == 'DEVICE_REGISTRATION_APPROVAL_REQUIRED' ||
+            errCode == 'RECLAIM_APPROVAL_REQUIRED';
         return DeviceRegistrationResult(
           registered: false,
           offlineFirstEnabled: false,
+          requiresApproval: reqApproval,
           errorCode: errCode.isEmpty ? null : errCode,
           message: msg,
         );
@@ -300,6 +326,9 @@ class DeviceConfigService {
       return DeviceRegistrationResult(
         registered: false,
         offlineFirstEnabled: false,
+        requiresApproval: data['requires_approval'] == true ||
+            errCode == 'DEVICE_REGISTRATION_APPROVAL_REQUIRED' ||
+            errCode == 'RECLAIM_APPROVAL_REQUIRED',
         errorCode: errCode.isEmpty ? null : errCode,
         message: msg,
       );
@@ -778,6 +807,77 @@ class DeviceConfigService {
     } catch (e) {
       debugPrint('[DeviceConfigService] reserveSeriesBlockIfNeeded skip: $e');
       return null;
+    }
+  }
+
+  /// F3 Admin: Ambil daftar perangkat terdaftar (slot A–Z) untuk [storeId].
+  static Future<Map<String, dynamic>> getStoreDevices({
+    required int storeId,
+    Dio? dioOverride,
+  }) async {
+    try {
+      final dio = dioOverride ?? ApiService.getDio();
+      final resp = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'getStoreDevices',
+          'store_id': storeId.toString(),
+        }),
+      );
+      return _parseResponseMap(resp.data) ??
+          {'success': false, 'message': 'Format respons tidak valid.'};
+    } on DioException catch (e) {
+      final errMap = _parseResponseMap(e.response?.data);
+      return {
+        'success': false,
+        'http_status': e.response?.statusCode,
+        'error_code': errMap?['error_code'],
+        'message': (errMap?['message'] ??
+                e.message ??
+                'Gagal memuat daftar perangkat outlet.')
+            .toString(),
+      };
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  /// F3 Admin: Lepas slot perangkat mati (`mode: 'release'`) atau nonaktifkan
+  /// (`mode: 'deactivate'`) dengan alasan audit wajib.
+  static Future<Map<String, dynamic>> releaseDeviceSlot({
+    required int deviceId,
+    int? storeId,
+    required String reason,
+    String mode = 'release',
+    Dio? dioOverride,
+  }) async {
+    try {
+      final dio = dioOverride ?? ApiService.getDio();
+      final resp = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'releaseDeviceSlot',
+          'device_id': deviceId.toString(),
+          if (storeId != null && storeId > 0) 'store_id': storeId.toString(),
+          'reason': reason.trim(),
+          'mode': mode,
+        }),
+      );
+      return _parseResponseMap(resp.data) ??
+          {'success': false, 'message': 'Format respons tidak valid.'};
+    } on DioException catch (e) {
+      final errMap = _parseResponseMap(e.response?.data);
+      return {
+        'success': false,
+        'http_status': e.response?.statusCode,
+        'error_code': errMap?['error_code'],
+        'message': (errMap?['message'] ??
+                e.message ??
+                'Gagal melepas slot perangkat.')
+            .toString(),
+      };
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
     }
   }
 

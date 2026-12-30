@@ -459,12 +459,279 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     }
   }
 
-  /// F2-1 Dual-Mode Checkout:
+  /// C4: Dialog khusus untuk transaksi yang masuk karantina review supervisor
+  /// (BUKAN dialog sukses maupun dialog "Transaksi Gagal" generik).
+  Future<void> _showQuarantinedTransactionDialog({
+    required String printedKode,
+    int? quarantineId,
+    required List<String> reasons,
+    String? message,
+  }) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dCtx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.gpp_maybe_rounded, color: Colors.deepPurple, size: 26),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Transaksi Masuk Karantina',
+                  style: TextStyle(fontSize: 17),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Nomor: $printedKode${quarantineId != null && quarantineId > 0 ? ' (Karantina #$quarantineId)' : ''}',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  message?.isNotEmpty == true
+                      ? message!
+                      : 'Transaksi ditahan di antrean karantina server karena perlu verifikasi supervisor.',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                if (reasons.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.deepPurple.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.deepPurple.shade200),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: reasons
+                          .map((r) => Text(
+                                '• $r',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.deepPurple.shade900,
+                                ),
+                              ))
+                          .toList(),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Text(
+                  'Langkah berikutnya: jangan ulangi pembayaran di keranjang baru. Minta Supervisor/Admin menindaklanjuti transaksi ini melalui menu Pengaturan → Karantina.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.grey.shade700,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dCtx),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF1D273B),
+              ),
+              child: const Text(
+                'Mengerti',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// C8: Dialog khusus ketika blok lease nomor seri offline habis.
+  Future<void> _showLeaseExhaustedDialog(String message) async {
+    if (!mounted) return;
+    final retryTopUp = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.confirmation_number_outlined, color: Colors.red),
+            SizedBox(width: 8),
+            Expanded(child: Text('Blok Nomor Offline Habis')),
+          ],
+        ),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Tutup'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF1D273B),
+            ),
+            child: const Text(
+              'Minta Blok Nomor (Online)',
+              style: TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (retryTopUp == true) {
+      await _handleManualLeaseTopUp();
+    }
+  }
+
+  /// C3: Jalur lepas voucher/redeem & bayar offline yang AMAN — HANYA dipanggil
+  /// bila request strict pertama terbukti belum menyentuh/commit di server
+  /// (provably pre-send offline ATAU `cekStatusCheckout` mengonfirmasi `found:false`).
+  /// Menggunakan `clientTxUuid` & `printedKode` yang SAMA dan mencatat alasan pelepasan.
+  Future<void> _commitStrippedStrictOffline({
+    required PenjualanState state,
+    required double ongkir,
+    required String previousVoucher,
+    required int previousRedeemPoints,
+    required String txUuid,
+    required String existingPrintedKode,
+    required String stripReasonCode,
+    required String stripReasonNote,
+  }) async {
+    final session = await SessionService.getSession();
+    final userId = (session['user_id'] as num?)?.toInt() ?? _userID;
+    final caraBayarNama = _resolveCaraBayarName(state.caraBayarID);
+    final isCash = _isCashCaraBayarId(state.caraBayarID);
+    final salesTipeNama = _channels
+            .firstWhere(
+              (c) =>
+                  int.tryParse(c['dim_salestipe_id'].toString()) ==
+                  state.salesTipeID,
+              orElse: () => {'nama': ''},
+            )['nama']
+            ?.toString() ??
+        '';
+
+    await LocalCartRepository.setVoucher(
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
+      salesTipeId: state.salesTipeID,
+      voucherKode: '',
+    );
+    ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+    await LocalCartRepository.setRedeemPoints(
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
+      salesTipeId: state.salesTipeID,
+      redeemPoints: 0,
+    );
+    final updatedSnap = await LocalCartRepository.recalculateAndGetSnapshot(
+      storeId: state.storeID,
+    );
+    if (updatedSnap.items.isEmpty) {
+      await _showWarningAlert(
+        'Keranjang lokal kosong.',
+        title: 'Tidak Dapat Melanjutkan',
+      );
+      return;
+    }
+
+    _applyLocalSnapshot(updatedSnap);
+    final refreshedState = ref.read(penjualanProvider);
+    final newGrandTotal = refreshedState.total + ongkir;
+    final effectiveBayar = isCash
+        ? (refreshedState.nominalBayar >= newGrandTotal
+            ? refreshedState.nominalBayar
+            : newGrandTotal)
+        : newGrandTotal;
+
+    final baseKet = _keteranganController.text.trim();
+    final stripTag =
+        '[Stripped strict: ${previousVoucher.isNotEmpty ? "voucher=$previousVoucher " : ""}${previousRedeemPoints > 0 ? "redeem=$previousRedeemPoints " : ""}($stripReasonNote)]';
+    final combinedKet = baseKet.isEmpty ? stripTag : '$baseKet $stripTag';
+
+    final offRes = await OfflineCheckoutService.commitStandardOfflineCheckout(
+      cart: updatedSnap,
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
+      userId: userId,
+      shiftId: _shiftID,
+      deviceToken: _deviceToken,
+      caraBayarId: state.caraBayarID,
+      caraBayarNama: caraBayarNama,
+      salesTipeNama: salesTipeNama,
+      ongkir: ongkir,
+      nominalBayar: effectiveBayar,
+      keterangan: combinedKet,
+      isCash: isCash,
+      clientTxUuidOverride: txUuid,
+      existingPrintedKode:
+          existingPrintedKode.isNotEmpty ? existingPrintedKode : null,
+      strippedStrictMeta: {
+        'previous_voucher': previousVoucher,
+        'previous_redeem_points': previousRedeemPoints,
+        'reason_code': stripReasonCode,
+        'reason_note': stripReasonNote,
+        'stripped_at': DateTime.now().toIso8601String(),
+      },
+    );
+
+    if (!offRes.success) {
+      if (offRes.blockedByLease) {
+        await _showLeaseExhaustedDialog(
+          offRes.message ?? 'Blok nomor invoice offline sudah habis.',
+        );
+      } else {
+        await _showErrorAlert(
+          offRes.message ?? 'Gagal bayar offline.',
+          title: 'Gagal Bayar Offline',
+        );
+      }
+      return;
+    }
+
+    _strictPendingPrintedKode = '';
+    await _refreshOfflineOperationalStatus(state.storeID);
+    await _handleCommittedCheckoutSuccess(
+      res: {
+        'success': true,
+        'number': offRes.printedKode,
+        'nomor_invoice': offRes.printedKode,
+        'kembalian': offRes.kembalian,
+      },
+      state: refreshedState.copyWith(
+        number: offRes.printedKode,
+        nominalBayar: effectiveBayar,
+      ),
+      ongkir: ongkir,
+      activeVoucherSnapshot: '',
+      localInvoiceId: offRes.localInvoiceId,
+      clientTxUuid: offRes.clientTxUuid,
+      isPendingOffline: true,
+    );
+  }
+
+  /// F2-1 + C3 + C4 + C8 Dual-Mode Checkout:
   /// - Jalur A (Standar — tanpa voucher & redeem): 1 ACID SQLite tx (< 100ms),
-  ///   langsung dialog sukses + print offline + trigger SyncEngine di background.
-  /// - Jalur B (Strict Online — pakai voucher atau redeem poin): sync sinkron
-  ///   `syncOfflineInvoice`; bila sinyal putus, tawarkan "Coba Lagi" (UUID sama)
-  ///   atau "Lepas Voucher/Redeem & Bayar Offline".
+  ///   patuh batas keras lease nomor seri (C8), langsung dialog sukses + print.
+  /// - Jalur B (Strict Online — pakai voucher atau redeem poin):
+  ///   - Persist UUID & payload strict ke `local_strict_pending` & `PendingCheckoutStore`
+  ///     SEBELUM kirim (C4).
+  ///   - Tangani respons karantina eksplisit dengan dialog Karantina (C4).
+  ///   - Kegagalan pasca-kirim tanpa kepastian -> kunci cart & tampilkan
+  ///     "Status Transaksi Belum Diketahui" (C3 + C4); dilarang strip-offline
+  ///     sebelum `cekStatusCheckout` memastikan `found: false`!
   Future<void> _executeOfflineFirstCheckout({
     required PenjualanState state,
     required double ongkir,
@@ -517,12 +784,21 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       );
 
       if (!res.success) {
+        if (res.blockedByLease) {
+          await _refreshOfflineOperationalStatus(state.storeID);
+          await _showLeaseExhaustedDialog(
+            res.message ?? 'Blok nomor invoice offline sudah habis.',
+          );
+          return;
+        }
         await _showErrorAlert(
           res.message ?? 'Gagal menyimpan transaksi lokal.',
           title: res.blockedByClock ? 'Jam Perangkat Tidak Valid' : 'Gagal Bayar',
         );
         return;
       }
+
+      await _refreshOfflineOperationalStatus(state.storeID);
 
       final estLoyalty = state.loyaltyActive &&
               state.memberID != null &&
@@ -556,220 +832,269 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       return;
     }
 
-    // ── Jalur B: Strict Online (Voucher / Redeem Poin) ──
+    // ── Jalur B: Strict Online (Voucher / Redeem Poin) — C3 & C4 Safe ──
     if (_clientTxUuid.trim().isEmpty) {
       _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
     }
+    final txUuid = _clientTxUuid;
 
-    while (mounted) {
+    // C3: Cek pre-send offline — jika perangkat jelas offline sebelum kirim,
+    // request belum pernah menyentuh server sehingga boleh pilih batal atau
+    // lepas voucher/redeem & bayar offline (memakai UUID yang sama).
+    if (!ConnectivityService.instance.isOnline) {
       if (!mounted) return;
-      showDialog(
+      final preChoice = await showDialog<String>(
         context: context,
         barrierDismissible: false,
-        builder: (_) => const PopScope(
-          canPop: false,
-          child: Center(child: CircularProgressIndicator()),
-        ),
-      );
-
-      late OfflineCheckoutResult strictRes;
-      try {
-        strictRes = await OfflineCheckoutService.executeStrictOnlineCheckout(
-          cart: cartSnap,
-          storeId: state.storeID,
-          organisasiId: state.organisasiID,
-          userId: userId,
-          shiftId: _shiftID,
-          deviceToken: _deviceToken,
-          caraBayarId: state.caraBayarID,
-          caraBayarNama: caraBayarNama,
-          salesTipeNama: salesTipeNama,
-          ongkir: ongkir,
-          nominalBayar: state.nominalBayar,
-          keterangan: keterangan,
-          isCash: isCash,
-          voucherKode: activeVoucherSnapshot,
-          redeemPoints: redeemPoints,
-          existingClientTxUuid: _clientTxUuid,
-          existingPrintedKode: _strictPendingPrintedKode,
-        );
-      } finally {
-        if (mounted) Navigator.pop(context);
-      }
-
-      if (strictRes.printedKode.isNotEmpty) {
-        _strictPendingPrintedKode = strictRes.printedKode;
-      }
-
-      if (strictRes.success) {
-        _strictPendingPrintedKode = '';
-        await _handleCommittedCheckoutSuccess(
-          res: {
-            'success': true,
-            'number': strictRes.finalKode,
-            'nomor_invoice': strictRes.finalKode,
-            'kembalian': strictRes.kembalian,
-            'loyalty': strictRes.serverLoyalty,
-          },
-          state: state.copyWith(number: strictRes.finalKode),
-          ongkir: ongkir,
-          activeVoucherSnapshot: activeVoucherSnapshot,
-          localInvoiceId: strictRes.localInvoiceId,
-          clientTxUuid: strictRes.clientTxUuid,
-          isPendingOffline: false,
-        );
-        return;
-      }
-
-      if (strictRes.voucherInvalid || strictRes.redeemInvalid) {
-        _strictPendingPrintedKode = '';
-        if (strictRes.voucherInvalid) {
-          await LocalCartRepository.setVoucher(
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
-            salesTipeId: state.salesTipeID,
-            voucherKode: '',
-          );
-        }
-        if (strictRes.redeemInvalid) {
-          ref.read(penjualanProvider.notifier).setRedeemPoints(0);
-          await LocalCartRepository.setRedeemPoints(
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
-            salesTipeId: state.salesTipeID,
-            redeemPoints: 0,
-          );
-        }
-        await _refreshFromApi();
-        await _showErrorAlert(
-          strictRes.message ?? 'Voucher atau redeem poin tidak valid.',
-          title: 'Validasi Gagal',
-        );
-        return;
-      }
-
-      if (strictRes.isNetworkError && mounted) {
-        final choice = await showDialog<String>(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => AlertDialog(
-            title: const Row(
-              children: [
-                Icon(Icons.wifi_off_rounded, color: Colors.orange),
-                SizedBox(width: 8),
-                Expanded(child: Text('Koneksi Terputus Saat Validasi')),
-              ],
-            ),
-            content: Text(
-              'Transaksi ini memakai voucher/redeem poin sehingga perlu verifikasi server (${strictRes.message ?? "gangguan jaringan"}).\n\n'
-              'Anda bisa mencoba ulang dengan ID transaksi yang sama (anti-duplikat), atau melepas voucher/redeem untuk langsung bayar offline.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, 'cancel'),
-                child: const Text('Batal'),
-              ),
-              OutlinedButton(
-                onPressed: () => Navigator.pop(ctx, 'strip_offline'),
-                child: const Text('Lepas Voucher/Redeem & Bayar Offline'),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(ctx, 'retry'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF1D273B),
-                ),
-                child: const Text(
-                  'Coba Lagi',
-                  style: TextStyle(color: Colors.white),
-                ),
-              ),
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.wifi_off_rounded, color: Colors.orange),
+              SizedBox(width: 8),
+              Expanded(child: Text('Sedang Offline')),
             ],
           ),
-        );
-
-        if (choice == 'retry') {
-          continue;
-        }
-        if (choice == 'strip_offline') {
-          _strictPendingPrintedKode = '';
-          await LocalCartRepository.setVoucher(
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
-            salesTipeId: state.salesTipeID,
-            voucherKode: '',
-          );
-          ref.read(penjualanProvider.notifier).setRedeemPoints(0);
-          await LocalCartRepository.setRedeemPoints(
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
-            salesTipeId: state.salesTipeID,
-            redeemPoints: 0,
-          );
-          final updatedSnap =
-              await LocalCartRepository.recalculateAndGetSnapshot(
-            storeId: state.storeID,
-          );
-          _applyLocalSnapshot(updatedSnap);
-          final refreshedState = ref.read(penjualanProvider);
-          final newGrandTotal = refreshedState.total + ongkir;
-          final effectiveBayar = isCash
-              ? (refreshedState.nominalBayar >= newGrandTotal
-                  ? refreshedState.nominalBayar
-                  : newGrandTotal)
-              : newGrandTotal;
-
-          final offRes =
-              await OfflineCheckoutService.commitStandardOfflineCheckout(
-            cart: updatedSnap,
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
-            userId: userId,
-            shiftId: _shiftID,
-            deviceToken: _deviceToken,
-            caraBayarId: state.caraBayarID,
-            caraBayarNama: caraBayarNama,
-            salesTipeNama: salesTipeNama,
-            ongkir: ongkir,
-            nominalBayar: effectiveBayar,
-            keterangan: keterangan,
-            isCash: isCash,
-          );
-          if (!offRes.success) {
-            await _showErrorAlert(
-              offRes.message ?? 'Gagal bayar offline.',
-              title: 'Gagal Bayar Offline',
-            );
-            return;
-          }
-          await _handleCommittedCheckoutSuccess(
-            res: {
-              'success': true,
-              'number': offRes.printedKode,
-              'nomor_invoice': offRes.printedKode,
-              'kembalian': offRes.kembalian,
-            },
-            state: refreshedState.copyWith(
-              number: offRes.printedKode,
-              nominalBayar: effectiveBayar,
+          content: const Text(
+            'Transaksi ini memakai voucher/redeem poin yang wajib diverifikasi online. '
+            'Karena perangkat sedang offline dan permintaan belum dikirim ke server, Anda dapat membatalkan atau melepas voucher/redeem untuk bayar offline.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Batal'),
             ),
-            ongkir: ongkir,
-            activeVoucherSnapshot: '',
-            localInvoiceId: offRes.localInvoiceId,
-            clientTxUuid: offRes.clientTxUuid,
-            isPendingOffline: true,
-          );
-          return;
-        }
-        return;
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, 'strip_offline'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF1D273B),
+              ),
+              child: const Text(
+                'Lepas Voucher/Redeem & Bayar Offline',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (preChoice == 'strip_offline' && mounted) {
+        await _commitStrippedStrictOffline(
+          state: state,
+          ongkir: ongkir,
+          previousVoucher: activeVoucherSnapshot,
+          previousRedeemPoints: redeemPoints,
+          txUuid: txUuid,
+          existingPrintedKode: _strictPendingPrintedKode,
+          stripReasonCode: 'PRE_SEND_OFFLINE',
+          stripReasonNote: 'offline sebelum kirim',
+        );
       }
+      return;
+    }
 
-      _strictPendingPrintedKode = '';
-      await _showErrorAlert(
-        strictRes.message ?? 'Transaksi gagal diproses.',
-        title: 'Transaksi Gagal',
+    // C4: Persist PendingCheckoutRecord status `sending` SEBELUM kirim
+    final sendingRecord = PendingCheckoutRecord(
+      clientTxUuid: txUuid,
+      number: _strictPendingPrintedKode.isNotEmpty
+          ? _strictPendingPrintedKode
+          : state.number,
+      storeId: state.storeID,
+      organisasiId: state.organisasiID,
+      status: PendingCheckoutStatus.sending,
+      total: cartSnap.summary.total + ongkir,
+      ongkir: ongkir,
+      caraBayarId: state.caraBayarID,
+      voucher: activeVoucherSnapshot,
+      redeemPoints: redeemPoints,
+      isStrictOffline: true,
+      updatedAt: DateTime.now().toIso8601String(),
+    );
+    await PendingCheckoutStore.save(sendingRecord);
+    _unverifiedCheckoutState = state.copyWith(
+      items: List<CartItem>.unmodifiable(state.items),
+    );
+    _unverifiedCheckoutOngkir = ongkir;
+    _unverifiedCheckoutVoucher = activeVoucherSnapshot;
+    _unverifiedIsStartupRecovery = false;
+    if (mounted) _setState(() => _pendingCheckoutRecord = sendingRecord);
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: Center(child: CircularProgressIndicator()),
+      ),
+    );
+
+    OfflineCheckoutResult? strictRes;
+    Object? unexpectedErr;
+    try {
+      strictRes = await OfflineCheckoutService.executeStrictOnlineCheckout(
+        cart: cartSnap,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        userId: userId,
+        shiftId: _shiftID,
+        deviceToken: _deviceToken,
+        caraBayarId: state.caraBayarID,
+        caraBayarNama: caraBayarNama,
+        salesTipeNama: salesTipeNama,
+        ongkir: ongkir,
+        nominalBayar: state.nominalBayar,
+        keterangan: keterangan,
+        isCash: isCash,
+        voucherKode: activeVoucherSnapshot,
+        redeemPoints: redeemPoints,
+        existingClientTxUuid: txUuid,
+        existingPrintedKode: _strictPendingPrintedKode,
+      );
+    } catch (e) {
+      unexpectedErr = e;
+    } finally {
+      if (mounted) Navigator.pop(context);
+    }
+
+    // C4: Exception pasca-kirim TIDAK boleh tampil sebagai "Transaksi Gagal"!
+    if (unexpectedErr != null || strictRes == null) {
+      final ambRecord = sendingRecord.copyWith(
+        status: PendingCheckoutStatus.ambiguous,
+        updatedAt: DateTime.now().toIso8601String(),
+      );
+      await PendingCheckoutStore.save(ambRecord);
+      await OfflineCheckoutService.markStrictPendingAmbiguous(txUuid);
+      if (mounted) {
+        _setState(() => _pendingCheckoutRecord = ambRecord);
+        await _showCheckoutVerificationDialog(
+          txUuid: txUuid,
+          state: state,
+          ongkir: ongkir,
+          activeVoucherSnapshot: activeVoucherSnapshot,
+          isStrictOffline: true,
+          strictRedeemPoints: redeemPoints,
+          strictPrintedKode: _strictPendingPrintedKode,
+          initialMessage:
+              'Terjadi gangguan setelah pembayaran dikirim ($unexpectedErr). Periksa status di server sebelum mencoba ulang.',
+        );
+      }
+      return;
+    }
+
+    if (strictRes.printedKode.isNotEmpty) {
+      _strictPendingPrintedKode = strictRes.printedKode;
+    }
+
+    if (strictRes.blockedByLease) {
+      await _clearUnverifiedCheckoutLock();
+      await _refreshOfflineOperationalStatus(state.storeID);
+      await _showLeaseExhaustedDialog(
+        strictRes.message ?? 'Blok nomor invoice offline sudah habis.',
       );
       return;
     }
+
+    if (strictRes.success) {
+      _strictPendingPrintedKode = '';
+      await _refreshOfflineOperationalStatus(state.storeID);
+      await _handleCommittedCheckoutSuccess(
+        res: {
+          'success': true,
+          'number': strictRes.finalKode,
+          'nomor_invoice': strictRes.finalKode,
+          'kembalian': strictRes.kembalian,
+          'loyalty': strictRes.serverLoyalty,
+        },
+        state: state.copyWith(number: strictRes.finalKode),
+        ongkir: ongkir,
+        activeVoucherSnapshot: activeVoucherSnapshot,
+        localInvoiceId: strictRes.localInvoiceId,
+        clientTxUuid: strictRes.clientTxUuid,
+        isPendingOffline: false,
+      );
+      return;
+    }
+
+    // C4: Tangani respons karantina secara eksplisit!
+    if (strictRes.isQuarantined) {
+      final qKode = strictRes.printedKode;
+      _strictPendingPrintedKode = '';
+      await _clearUnverifiedCheckoutLock();
+      await _resetTransaksi();
+      await _refreshOfflineOperationalStatus(state.storeID);
+      await _showQuarantinedTransactionDialog(
+        printedKode: qKode,
+        quarantineId: strictRes.quarantineId,
+        reasons: strictRes.quarantineReasons,
+        message: strictRes.message,
+      );
+      return;
+    }
+
+    if (strictRes.voucherInvalid || strictRes.redeemInvalid) {
+      _strictPendingPrintedKode = '';
+      await _clearUnverifiedCheckoutLock();
+      if (strictRes.voucherInvalid) {
+        await LocalCartRepository.setVoucher(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          voucherKode: '',
+        );
+      }
+      if (strictRes.redeemInvalid) {
+        ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+        await LocalCartRepository.setRedeemPoints(
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          salesTipeId: state.salesTipeID,
+          redeemPoints: 0,
+        );
+      }
+      await _refreshFromApi();
+      await _showErrorAlert(
+        strictRes.message ?? 'Voucher atau redeem poin tidak valid.',
+        title: 'Validasi Gagal',
+      );
+      return;
+    }
+
+    // C3 + C4: Kegagalan pasca-kirim tanpa kepastian server -> KUNCI cart & tampilkan
+    // "Status Transaksi Belum Diketahui" (NO strip-offline sebelum status dipastikan!)
+    if (strictRes.isAmbiguous || strictRes.isNetworkError) {
+      final ambRecord = sendingRecord.copyWith(
+        number: strictRes.printedKode.isNotEmpty
+            ? strictRes.printedKode
+            : sendingRecord.number,
+        status: PendingCheckoutStatus.ambiguous,
+        updatedAt: DateTime.now().toIso8601String(),
+      );
+      await PendingCheckoutStore.save(ambRecord);
+      if (mounted) {
+        _setState(() => _pendingCheckoutRecord = ambRecord);
+        await _showCheckoutVerificationDialog(
+          txUuid: txUuid,
+          state: state.copyWith(
+            number: ambRecord.number,
+          ),
+          ongkir: ongkir,
+          activeVoucherSnapshot: activeVoucherSnapshot,
+          isStrictOffline: true,
+          strictRedeemPoints: redeemPoints,
+          strictPrintedKode: ambRecord.number,
+          initialMessage: strictRes.message ??
+              'Status transaksi strict belum dapat dipastikan karena gangguan jaringan.',
+        );
+      }
+      return;
+    }
+
+    // Penolakan definitif server sebelum commit
+    _strictPendingPrintedKode = '';
+    await _clearUnverifiedCheckoutLock();
+    await _showErrorAlert(
+      strictRes.message ?? 'Transaksi gagal diproses.',
+      title: 'Transaksi Gagal',
+    );
   }
 
   /// F1-2: Tangani transaksi yang sudah terkonfirmasi commit di server
@@ -1062,7 +1387,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
   }
 
   Future<void> _clearUnverifiedCheckoutLock() async {
+    final prevUuid = _pendingCheckoutRecord?.clientTxUuid ?? '';
     await PendingCheckoutStore.clear();
+    if (prevUuid.isNotEmpty) {
+      await OfflineCheckoutService.clearStrictPending(prevUuid);
+    }
     _unverifiedCheckoutState = null;
     _unverifiedCheckoutOngkir = 0;
     _unverifiedCheckoutVoucher = '';
@@ -1102,18 +1431,18 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       activeVoucherSnapshot: _unverifiedCheckoutVoucher.isNotEmpty
           ? _unverifiedCheckoutVoucher
           : rec.voucher,
+      isStrictOffline: rec.isStrictOffline,
+      strictRedeemPoints: rec.redeemPoints,
+      strictPrintedKode: rec.isStrictOffline ? rec.number : '',
       initialMessage:
           'Keranjang masih dikunci karena transaksi ID ${rec.shortId} belum terverifikasi di server. Tekan Cek Status untuk memastikan status transaksi.',
       isStartupRecovery: _unverifiedIsStartupRecovery,
     );
   }
 
-  /// F1-2 / F1 / F2: Dialog verifikasi saat timeout/gangguan jaringan pasca-kirim
-  /// checkout atau saat pemulihan startup setelah app di-kill.
-  /// Memungkinkan kasir cek status transaksi by client_tx_uuid tanpa mengganti UUID.
-  /// Menutup sementara TIDAK membuka kunci keranjang; kunci hanya dibuka jika
-  /// server mengonfirmasi `found:true`, `found:false`, atau supervisor
-  /// menjalankan override eksplisit yang tercatat audit.
+  /// F1-2 / F1 / F2 / C3 / C4: Dialog verifikasi saat timeout/gangguan jaringan
+  /// pasca-kirim checkout (baik online maupun strict offline) atau saat pemulihan
+  /// startup setelah app di-kill.
   Future<void> _showCheckoutVerificationDialog({
     required String txUuid,
     required PenjualanState state,
@@ -1121,6 +1450,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     required String activeVoucherSnapshot,
     required String initialMessage,
     bool isStartupRecovery = false,
+    bool isStrictOffline = false,
+    int strictRedeemPoints = 0,
+    String strictPrintedKode = '',
   }) async {
     if (!mounted) return;
 
@@ -1311,6 +1643,54 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     );
 
     if (committedResult != null && mounted) {
+      // C4: Jika server mengonfirmasi transaksi berada di karantina supervisor
+      final isQuarFound = committedResult!['quarantined'] == true ||
+          committedResult!['status'] == 'quarantined' ||
+          committedResult!['status'] == 'quarantined_rejected';
+      if (isQuarFound) {
+        if (isStrictOffline) {
+          await OfflineCheckoutService.recordStrictOutcomeFromVerification(
+            clientTxUuid: txUuid,
+            storeId: state.storeID,
+            organisasiId: state.organisasiID,
+            statusRes: committedResult!,
+          );
+        }
+        _strictPendingPrintedKode = '';
+        await _clearUnverifiedCheckoutLock();
+        await _resetTransaksi();
+        final qReasons = <String>[];
+        if (committedResult!['reasons'] is List) {
+          for (final r in committedResult!['reasons'] as List) {
+            if (r is Map && r['message'] != null) {
+              qReasons.add(r['message'].toString());
+            } else if (r != null) {
+              qReasons.add(r.toString());
+            }
+          }
+        }
+        await _showQuarantinedTransactionDialog(
+          printedKode: (committedResult!['printed_kode'] ??
+                  committedResult!['nomor_invoice'] ??
+                  state.number)
+              .toString(),
+          quarantineId: (committedResult!['quarantine_id'] as num?)?.toInt(),
+          reasons: qReasons,
+          message: committedResult!['message']?.toString(),
+        );
+        return;
+      }
+
+      if (isStrictOffline) {
+        await OfflineCheckoutService.recordStrictOutcomeFromVerification(
+          clientTxUuid: txUuid,
+          storeId: state.storeID,
+          organisasiId: state.organisasiID,
+          statusRes: committedResult!,
+        );
+        _strictPendingPrintedKode = '';
+      }
+
       if (isStartupRecovery && state.items.isEmpty) {
         // Pemulihan cold-restart: snapshot item memori sudah tidak ada;
         // pastikan UUID dibersihkan, cart di-reset, dan tampilkan info invoice.
@@ -1391,13 +1771,73 @@ extension PenjualanPaymentX on _PenjualanScreenState {
           state: state,
           ongkir: ongkir,
           activeVoucherSnapshot: activeVoucherSnapshot,
+          clientTxUuid: txUuid,
         );
       }
     } else if (confirmedNotFoundFinal && mounted) {
-      // Server memastikan transaksi belum ada -> rotasi UUID baru agar aman dipakai ulang
-      _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+      if (isStrictOffline && _isOfflineFirstMode) {
+        // C3: HANYA setelah server mengonfirmasi `found: false`, kasir boleh
+        // memilih lepas voucher/redeem & bayar offline memakai UUID yang SAMA.
+        final postVerifyChoice = await showDialog<String>(
+          context: context,
+          barrierDismissible: false,
+          builder: (cCtx) => AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.check_circle_outline, color: Colors.green),
+                SizedBox(width: 8),
+                Expanded(child: Text('Belum Tercatat di Server')),
+              ],
+            ),
+            content: const Text(
+              'Server mengonfirmasi transaksi strict sebelumnya belum tercatat.\n\n'
+              'Anda dapat kembali ke keranjang untuk mencoba bayar ulang dengan voucher/redeem, atau melepas voucher/redeem dan membayar offline dengan ID transaksi yang sama.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(cCtx, 'cart'),
+                child: const Text('Kembali ke Keranjang'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(cCtx, 'strip_offline'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1D273B),
+                ),
+                child: const Text(
+                  'Lepas Voucher/Redeem & Bayar Offline',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        );
+        if (postVerifyChoice == 'strip_offline' && mounted) {
+          await _commitStrippedStrictOffline(
+            state: state,
+            ongkir: ongkir,
+            previousVoucher: activeVoucherSnapshot,
+            previousRedeemPoints: strictRedeemPoints,
+            txUuid: txUuid,
+            existingPrintedKode: strictPrintedKode.isNotEmpty
+                ? strictPrintedKode
+                : _strictPendingPrintedKode,
+            stripReasonCode: 'CONFIRMED_NOT_FOUND_FALLBACK_OFFLINE',
+            stripReasonNote: 'terkonfirmasi belum commit di server',
+          );
+          return;
+        }
+        // Kembali ke keranjang: pertahankan txUuid & printedKode untuk retry aman
+        _clientTxUuid = txUuid;
+        if (strictPrintedKode.isNotEmpty) {
+          _strictPendingPrintedKode = strictPrintedKode;
+        }
+      } else {
+        // Server memastikan transaksi belum ada -> rotasi UUID baru agar aman dipakai ulang
+        _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
+      }
     } else if (supervisorOverridden && mounted) {
       // Override supervisor sudah diaudit -> rotasi UUID baru & beri notifikasi jelas
+      _strictPendingPrintedKode = '';
       _clientTxUuid = _PenjualanScreenState._txUuidGenerator.v4();
       _showInfoToast(
         'Kunci keranjang dibuka atas konfirmasi supervisor (tercatat di audit log).',
