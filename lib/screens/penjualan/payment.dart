@@ -36,30 +36,202 @@ CheckoutCatchAction resolveCheckoutCatchAction({
   return CheckoutCatchAction.showUnknownStatusVerification;
 }
 
+/// F3-6: Data struk & share final yang mengutamakan angka dan timestamp
+/// otoritatif dari respons server (fallback ke state lokal bila offline /
+/// server lama belum menyertakan field lengkap).
+@visibleForTesting
+class ReceiptFinalData {
+  final String invoiceNumber;
+  final double gross;
+  final double diskon; // header diskon (diskon item + redeem discount)
+  final double ongkir;
+  final double total; // grand total termasuk ongkir
+  final double dpp;
+  final double pajak;
+  final double nominalBayar;
+  final double kembalian;
+  final String caraBayar;
+  final String tanggalPrint; // yyyy-MM-dd HH:mm
+  final String jamTransaksi; // HH:mm
+  final String tanggalShare; // dd/MM/yyyy HH:mm
+  final List<Map<String, dynamic>> items;
+  final bool fromServer;
+
+  const ReceiptFinalData({
+    required this.invoiceNumber,
+    required this.gross,
+    required this.diskon,
+    required this.ongkir,
+    required this.total,
+    required this.dpp,
+    required this.pajak,
+    required this.nominalBayar,
+    required this.kembalian,
+    required this.caraBayar,
+    required this.tanggalPrint,
+    required this.jamTransaksi,
+    required this.tanggalShare,
+    required this.items,
+    required this.fromServer,
+  });
+
+  static ReceiptFinalData resolve({
+    required Map<String, dynamic> res,
+    required PenjualanState fallbackState,
+    required double fallbackOngkir,
+    required String fallbackCaraBayar,
+    required DateTime fallbackNow,
+    bool isPendingOffline = false,
+  }) {
+    final rawInvNum =
+        (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
+    final invoiceNumber =
+        rawInvNum.isNotEmpty ? rawInvNum : fallbackState.number;
+
+    final Map<String, dynamic>? loyaltyMap = (res['loyalty'] is Map)
+        ? Map<String, dynamic>.from(res['loyalty'] as Map)
+        : null;
+    final pointDiscount = loyaltyMap != null
+        ? PaymentParsing.parseAmount(loyaltyMap['point_discount'])
+        : fallbackState.redeemDiscount;
+
+    final hasServerTotal = !isPendingOffline && res['total'] != null;
+    final ongkir = (!isPendingOffline && res['ongkir'] != null)
+        ? PaymentParsing.parseAmount(res['ongkir'], fallback: fallbackOngkir)
+        : fallbackOngkir;
+    final gross = (!isPendingOffline && res['gross'] != null)
+        ? PaymentParsing.parseAmount(res['gross'], fallback: fallbackState.gross)
+        : fallbackState.gross;
+    final diskon = (!isPendingOffline && res['diskon'] != null)
+        ? PaymentParsing.parseAmount(
+            res['diskon'],
+            fallback: fallbackState.diskon + pointDiscount,
+          )
+        : (fallbackState.diskon + pointDiscount);
+    final total = hasServerTotal
+        ? PaymentParsing.parseAmount(
+            res['total'],
+            fallback: fallbackState.total + ongkir,
+          )
+        : (fallbackState.total + ongkir);
+    final dpp = (!isPendingOffline && res['dpp'] != null)
+        ? PaymentParsing.parseAmount(res['dpp'], fallback: fallbackState.dpp)
+        : fallbackState.dpp;
+    final pajak = (!isPendingOffline && res['pajak'] != null)
+        ? PaymentParsing.parseAmount(
+            res['pajak'],
+            fallback: fallbackState.pajak,
+          )
+        : fallbackState.pajak;
+    final nominalBayar = (!isPendingOffline && res['bayar'] != null)
+        ? PaymentParsing.parseAmount(
+            res['bayar'],
+            fallback: fallbackState.nominalBayar,
+          )
+        : fallbackState.nominalBayar;
+    final kembalian = PaymentParsing.parseAmount(res['kembalian']);
+
+    final serverCaraBayar = (res['cara_bayar'] ?? '').toString().trim();
+    final caraBayar = (!isPendingOffline && serverCaraBayar.isNotEmpty)
+        ? serverCaraBayar
+        : fallbackCaraBayar;
+
+    // Timestamp otoritatif dari server (created_date / tanggal) bila tersedia
+    final rawServerTs =
+        (res['created_date'] ?? res['tanggal'] ?? '').toString().trim();
+    DateTime? parsedServerDt;
+    if (!isPendingOffline && rawServerTs.isNotEmpty) {
+      parsedServerDt = DateTime.tryParse(rawServerTs.replaceFirst(' ', 'T'));
+    }
+    final effectiveDt = parsedServerDt ?? fallbackNow;
+    final tanggalPrint =
+        '${effectiveDt.year.toString().padLeft(4, '0')}-'
+        '${effectiveDt.month.toString().padLeft(2, '0')}-'
+        '${effectiveDt.day.toString().padLeft(2, '0')} '
+        '${effectiveDt.hour.toString().padLeft(2, '0')}:'
+        '${effectiveDt.minute.toString().padLeft(2, '0')}';
+    final jamTransaksi =
+        '${effectiveDt.hour.toString().padLeft(2, '0')}:'
+        '${effectiveDt.minute.toString().padLeft(2, '0')}';
+    final tanggalShare =
+        '${effectiveDt.day.toString().padLeft(2, '0')}/'
+        '${effectiveDt.month.toString().padLeft(2, '0')}/'
+        '${effectiveDt.year} $jamTransaksi';
+
+    List<Map<String, dynamic>> resolvedItems;
+    final rawItems = res['items'];
+    if (!isPendingOffline && rawItems is List && rawItems.isNotEmpty) {
+      resolvedItems = rawItems.whereType<Map>().map((e) {
+        final m = Map<String, dynamic>.from(e);
+        return <String, dynamic>{
+          'nama': (m['nama'] ?? '').toString(),
+          'qty': PaymentParsing.parseIntSafe(m['qty']),
+          'hpj': PaymentParsing.parseAmount(m['hpj'] ?? m['harga']),
+          'subtotal': PaymentParsing.parseAmount(m['subtotal'] ?? m['netto']),
+          'diskon_persen': PaymentParsing.parseAmount(m['diskon_persen']),
+          'diskon_nominal': PaymentParsing.parseAmount(m['diskon_nominal']),
+          'packages_notes': (m['packages_notes'] ?? '').toString(),
+          'keterangan': (m['keterangan'] ?? '').toString(),
+        };
+      }).toList();
+    } else {
+      resolvedItems = fallbackState.items
+          .map(
+            (item) => <String, dynamic>{
+              'nama': item.nama,
+              'qty': item.qty,
+              'hpj': item.hpj,
+              'subtotal': item.subtotal,
+              'diskon_persen': item.diskonPersen,
+              'diskon_nominal': item.diskonNominal,
+              'packages_notes': item.packagesNotes ?? '',
+              'keterangan': item.keterangan ?? '',
+            },
+          )
+          .toList();
+    }
+
+    return ReceiptFinalData(
+      invoiceNumber: invoiceNumber,
+      gross: gross,
+      diskon: diskon,
+      ongkir: ongkir,
+      total: total,
+      dpp: dpp,
+      pajak: pajak,
+      nominalBayar: nominalBayar,
+      kembalian: kembalian,
+      caraBayar: caraBayar,
+      tanggalPrint: tanggalPrint,
+      jamTransaksi: jamTransaksi,
+      tanggalShare: tanggalShare,
+      items: resolvedItems,
+      fromServer: hasServerTotal || parsedServerDt != null,
+    );
+  }
+}
+
 extension PenjualanPaymentX on _PenjualanScreenState {
-  // Cek apakah cara bayar yang dipilih adalah tunai (nama mengandung
-  // cash/tunai). Logikanya sama dengan deteksi di PrinterHelper.
+  // F3-2: Cek apakah cara bayar yang dipilih adalah tunai.
+  // Mengutamakan flag eksplisit `is_cash` dari server; fallback aman yang
+  // menolak "Non Tunai", "Cashless", "e-Cash", dll.
   bool _isCashCaraBayarId(int id) {
     final row = _caraBayarList.firstWhere(
-      (c) => int.tryParse(c['dim_carabayar_id'].toString()) == id,
+      (c) => PaymentParsing.parseIntSafe(c['dim_carabayar_id']) == id,
       orElse: () => {'nama': ''},
     );
-    final nama = (row['nama'] ?? '').toString().toLowerCase();
-    return nama.contains('cash') || nama.contains('tunai');
+    return PaymentParsing.isCashPaymentMethod(row);
   }
 
   String _resolveCaraBayarName(int id) {
     return _caraBayarList.firstWhere(
-          (c) => int.tryParse(c['dim_carabayar_id'].toString()) == id,
+          (c) => PaymentParsing.parseIntSafe(c['dim_carabayar_id']) == id,
           orElse: () => {'nama': ''},
         )['nama'] as String? ??
         '';
   }
 
-  double _parseDoubleSafe(dynamic val) {
-    if (val is num) return val.toDouble();
-    return double.tryParse(val?.toString() ?? '') ?? 0.0;
-  }
+  double _parseDoubleSafe(dynamic val) => PaymentParsing.parseAmount(val);
 
   Future<void> _prosesBayar() async {
     // F2: Jika ada transaksi sebelumnya yang belum terverifikasi, buka dialog verifikasi
@@ -100,6 +272,15 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       hasPaidItem: hasPaidItem,
     );
     final grandTotal = state.total + ongkir; // total barang (setelah redeem) + ongkir
+
+    // F3-2: Tolak total negatif pada transaksi penjualan normal (non-retur)
+    if (!isRetur && (grandTotal.isNaN || grandTotal.isInfinite || grandTotal < 0)) {
+      await _showErrorAlert(
+        'Total transaksi tidak valid (negatif). Segarkan keranjang terlebih dahulu sebelum membayar.',
+        title: 'Total Tidak Valid',
+      );
+      return;
+    }
 
     if (state.caraBayarID == 0) {
       await _showWarningAlert(
@@ -375,7 +556,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         if (mounted) Navigator.pop(context); // pastikan loading selalu tertutup
       }
 
-      if (res['success'] == true) {
+      if (PaymentParsing.isSuccessFlag(res['success'])) {
         await _handleCommittedCheckoutSuccess(
           res: res,
           state: state,
@@ -426,6 +607,7 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       if (catchAction == CheckoutCatchAction.showUnknownStatusVerification &&
           activeTxUuid != null &&
           activeSendingRecord != null) {
+        debugPrint('[Payment._prosesBayar] post-send exception: $e');
         final ambiguousRecord = activeSendingRecord.copyWith(
           status: PendingCheckoutStatus.ambiguous,
           updatedAt: DateTime.now().toIso8601String(),
@@ -439,17 +621,18 @@ extension PenjualanPaymentX on _PenjualanScreenState {
             ongkir: ongkir,
             activeVoucherSnapshot: activeVoucherSnapshot,
             initialMessage:
-                'Terjadi gangguan setelah pembayaran dikirim ($e). Periksa status di server sebelum mencoba ulang.',
+                'Terjadi gangguan setelah pembayaran dikirim. Periksa status di server sebelum mencoba ulang.',
           );
         }
       } else {
+        debugPrint('[Payment._prosesBayar] pre-send exception: $e');
         // Kegagalan terjadi sebelum request dikirim ke server -> aman bersihkan & tampilkan Gagal
         if (!requestDispatched) {
           await _clearUnverifiedCheckoutLock();
         }
         if (mounted) {
           await _showErrorAlert(
-            'Gagal memproses transaksi: $e',
+            'Gagal memproses transaksi. Periksa koneksi atau coba lagi.',
             title: 'Transaksi Gagal',
           );
         }
@@ -1116,12 +1299,21 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final committedState = state.copyWith(
       items: List<CartItem>.unmodifiable(state.items),
     );
-    final kembalian = _parseDoubleSafe(res['kembalian']);
-    final rawInvNum =
-        (res['number'] ?? res['nomor_invoice'] ?? '').toString().trim();
-    final invoiceNumber =
-        rawInvNum.isNotEmpty ? rawInvNum : committedState.number;
-    final caraBayarNama = _resolveCaraBayarName(committedState.caraBayarID);
+    // F3-6: Tangkap keterangan transaksi sebelum _resetTransaksi() mengosongkan controller,
+    // dan bangun ReceiptFinalData dari angka/timestamp otoritatif respons server.
+    final keteranganSnapshot = _keteranganController.text.trim();
+    final fallbackCaraBayar = _resolveCaraBayarName(committedState.caraBayarID);
+    final receiptFinal = ReceiptFinalData.resolve(
+      res: res,
+      fallbackState: committedState,
+      fallbackOngkir: ongkir,
+      fallbackCaraBayar: fallbackCaraBayar,
+      fallbackNow: ClockService.instance.effectiveNow(),
+      isPendingOffline: isPendingOffline,
+    );
+    final kembalian = receiptFinal.kembalian;
+    final invoiceNumber = receiptFinal.invoiceNumber;
+    final caraBayarNama = receiptFinal.caraBayar;
     final Map<String, dynamic>? loyaltySnapshot = (res['loyalty'] is Map)
         ? Map<String, dynamic>.from(res['loyalty'] as Map)
         : null;
@@ -1300,15 +1492,16 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                 icon: const Icon(Icons.email_outlined, size: 18),
                 label: const Text('Kirim Email'),
               ),
-              // -- Share Invoice (offline-ready) --
+              // -- Share Invoice (offline-ready + data final server F3-6) --
               TextButton.icon(
                 onPressed: () => _shareInvoice(
                   invoiceNumber: invoiceNumber,
                   kembalian: kembalian,
                   currentState: committedState,
-                  ongkir: ongkir,
+                  ongkir: receiptFinal.ongkir,
                   loyaltyInfo: loyaltySnapshot,
                   isPendingOffline: isPendingOffline,
+                  receiptFinal: receiptFinal,
                 ),
                 icon: const Icon(Icons.share, size: 18),
                 label: const Text('Share ...'),
@@ -1324,15 +1517,18 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                         kembalian: kembalian,
                         caraBayar: caraBayarNama,
                         currentState: committedState,
-                        ongkir: ongkir,
+                        ongkir: receiptFinal.ongkir,
                         loyaltyInfo: loyaltySnapshot,
                         voucherKode: activeVoucherSnapshot,
                         localInvoiceId: localInvoiceId,
                         clientTxUuid: clientTxUuid,
+                        receiptFinal: receiptFinal,
+                        keteranganOverride: keteranganSnapshot,
                       );
                     } catch (e) {
+                      debugPrint('[Payment._showPrintSheet] error: $e');
                       await _showErrorAlert(
-                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk: $e',
+                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk. Cetak ulang dari menu Invoice.',
                         title: 'Gagal Cetak Struk',
                       );
                     }
@@ -1349,17 +1545,20 @@ extension PenjualanPaymentX on _PenjualanScreenState {
                         kembalian: kembalian,
                         caraBayar: caraBayarNama,
                         currentState: committedState,
-                        ongkir: ongkir,
+                        ongkir: receiptFinal.ongkir,
                         printCustomer: true,
                         printKitchen: false,
                         loyaltyInfo: loyaltySnapshot,
                         voucherKode: activeVoucherSnapshot,
                         localInvoiceId: localInvoiceId,
                         clientTxUuid: clientTxUuid,
+                        receiptFinal: receiptFinal,
+                        keteranganOverride: keteranganSnapshot,
                       );
                     } catch (e) {
+                      debugPrint('[Payment._handlePrint] error: $e');
                       await _showErrorAlert(
-                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk: $e',
+                        'Transaksi sudah tersimpan ($invoiceNumber), namun gagal mencetak struk. Cetak ulang dari menu Invoice.',
                         title: 'Gagal Cetak Struk',
                       );
                     } finally {
@@ -1981,9 +2180,9 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     double ongkir = 0,
     Map<String, dynamic>? loyaltyInfo,
     bool isPendingOffline = false,
+    ReceiptFinalData? receiptFinal,
   }) async {
     // ── URL landing page di webapp ───────────────────────────
-    // Ambil base URL dari ApiService (contoh: 'http://192.168.1.1/pos/api')
     final baseUrl = ApiService.baseUrl;
     final webBase = baseUrl.endsWith('/api')
         ? '${baseUrl.substring(0, baseUrl.length - 4)}/'
@@ -1993,11 +2192,13 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final landingUrl =
         '${webBase}InvoiceLanding.php?number=${Uri.encodeComponent(invoiceNumber)}';
 
-    // ── Tanggal sekarang ─────────────────────────────────────
+    // ── F3-6: Pakai timestamp & angka final server bila tersedia ──
     final now = ClockService.instance.effectiveNow();
-    final tanggalStr =
-        '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year} '
-        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    final tanggalStr = receiptFinal?.tanggalShare ??
+        ('${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year} '
+            '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}');
+    final finalOngkir = receiptFinal?.ongkir ?? ongkir;
+    final finalTotal = receiptFinal?.total ?? (currentState.total + ongkir);
 
     // ── Teks ringkas: Nomor, Toko, Tanggal, (Item jika offline), Total, Loyalty + URL ─────
     final sb = StringBuffer();
@@ -2014,11 +2215,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       }
       sb.writeln('');
     }
-    if (ongkir > 0) {
-      sb.writeln('Ongkir: Rp ${CurrencyFormat.format(ongkir)}');
+    if (finalOngkir > 0) {
+      sb.writeln('Ongkir: Rp ${CurrencyFormat.format(finalOngkir)}');
     }
     sb.writeln(
-      'Total: *Rp ${CurrencyFormat.format(currentState.total + ongkir)}*',
+      'Total: *Rp ${CurrencyFormat.format(finalTotal)}*',
     );
 
     if (loyaltyInfo != null &&
@@ -2208,11 +2409,14 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     String? voucherKode,
     int localInvoiceId = 0,
     String clientTxUuid = '',
+    ReceiptFinalData? receiptFinal,
+    String? keteranganOverride,
   }) async {
     if (!printCustomer && !printKitchen) return;
 
     // ── Tangkap keterangan & voucher SEBELUM await apa pun ───────
-    final keteranganTrx = _keteranganController.text.trim();
+    final keteranganTrx =
+        keteranganOverride ?? _keteranganController.text.trim();
     final resolvedVoucher = voucherKode ?? _activeVoucher;
 
     // Ekstrak parameter loyalty untuk Customer Copy dari snapshot checkout
@@ -2269,26 +2473,15 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     final double headerDiskon = currentState.diskon + pointDiscount;
 
     try {
-      // ── Pastikan printer terhubung ───────────────────────────
-      final connected = await PrinterHelper.isConnected();
-      if (!connected) {
-        final prefs = await SharedPreferences.getInstance();
-        final savedMac = prefs.getString('printer_mac');
-        if (savedMac == null || savedMac.isEmpty) {
-          await _showWarningAlert(
-            'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
-            title: 'Printer Belum Terhubung',
-          );
-          return;
-        }
-        final connectedNow = await PrinterHelper.connect(savedMac);
-        if (!connectedNow) {
-          await _showErrorAlert(
-            'Gagal menghubungkan ke printer. Periksa koneksi Bluetooth printer.',
-            title: 'Printer Gagal Terhubung',
-          );
-          return;
-        }
+      // ── Pastikan printer terhubung ke printer terpilih (F3-5) ──
+      final printerConn = await PrinterHelper.ensureSavedPrinterConnected();
+      if (!printerConn.connected) {
+        await _showWarningAlert(
+          printerConn.errorMessage ??
+              'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
+          title: 'Printer Belum Terhubung',
+        );
+        return;
       }
 
       // F2-1 Instant Offline Print: di mode offline-first (atau saat sinyal putus),
@@ -2318,21 +2511,23 @@ extension PenjualanPaymentX on _PenjualanScreenState {
 
       // (keteranganTrx sudah ditangkap di awal fungsi — lihat atas)
 
-      // ── Siapkan items — include keterangan per item ──────────
-      final items = currentState.items
-          .map(
-            (item) => {
-              'nama': item.nama,
-              'qty': item.qty,
-              'hpj': item.hpj,
-              'subtotal': item.subtotal,
-              'diskon_persen': item.diskonPersen,
-              'diskon_nominal': item.diskonNominal,
-              'packages_notes': item.packagesNotes ?? '',
-              'keterangan': item.keterangan ?? '',
-            },
-          )
-          .toList();
+      // ── F3-6: Utamakan item & angka final dari server (fallback ke state lokal) ──
+      final items = (receiptFinal != null && receiptFinal.items.isNotEmpty)
+          ? receiptFinal.items
+          : currentState.items
+              .map(
+                (item) => {
+                  'nama': item.nama,
+                  'qty': item.qty,
+                  'hpj': item.hpj,
+                  'subtotal': item.subtotal,
+                  'diskon_persen': item.diskonPersen,
+                  'diskon_nominal': item.diskonNominal,
+                  'packages_notes': item.packagesNotes ?? '',
+                  'keterangan': item.keterangan ?? '',
+                },
+              )
+              .toList();
 
       // ── Ambil nama channel ───────────────────────────────────
       final salesTipeNama = _channels
@@ -2348,11 +2543,22 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       final sessionMap = await SessionService.getSession();
       final kasirNama = sessionMap['nama'] as String? ?? '';
       final printUserId = (sessionMap['user_id'] as num?)?.toInt() ?? _userID;
-      // Satu snapshot waktu agar tanggal & jamTransaksi selalu konsisten
+      // F3-6: Gunakan timestamp final server jika tersedia, fallback ke ClockService
       final now = ClockService.instance.effectiveNow();
-      final tanggal = now.toString().substring(0, 16);
-      final jamTransaksi =
+      final tanggal = receiptFinal?.tanggalPrint ?? now.toString().substring(0, 16);
+      final jamTransaksi = receiptFinal?.jamTransaksi ??
           '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+
+      final finalGross = receiptFinal?.gross ?? currentState.gross;
+      final finalDiskon = receiptFinal?.diskon ?? headerDiskon;
+      final finalOngkir = receiptFinal?.ongkir ?? ongkir;
+      final finalTotal = receiptFinal?.total ?? (currentState.total + ongkir);
+      final finalDpp = receiptFinal?.dpp ?? currentState.dpp;
+      final finalPajak = receiptFinal?.pajak ?? currentState.pajak;
+      final finalNominalBayar =
+          receiptFinal?.nominalBayar ?? currentState.nominalBayar;
+      final finalKembalian = receiptFinal?.kembalian ?? kembalian;
+      final finalCaraBayar = receiptFinal?.caraBayar ?? caraBayar;
 
       // ── Print murni berdasarkan pilihan (tanpa override _isFnb) ─
       final result = await executePostPaymentPrint(
@@ -2365,16 +2571,16 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         kasir: kasirNama,
         memberNama: currentState.memberNama,
         items: items,
-        gross: currentState.gross,
-        diskon: headerDiskon,
+        gross: finalGross,
+        diskon: finalDiskon,
         // total sudah termasuk ongkir; DPP & pajak tanpa ongkir
-        total: currentState.total + ongkir,
-        ongkir: ongkir,
-        dpp: currentState.dpp,
-        pajak: currentState.pajak,
-        caraBayar: caraBayar,
-        nominalBayar: currentState.nominalBayar,
-        kembalian: kembalian,
+        total: finalTotal,
+        ongkir: finalOngkir,
+        dpp: finalDpp,
+        pajak: finalPajak,
+        caraBayar: finalCaraBayar,
+        nominalBayar: finalNominalBayar,
+        kembalian: finalKembalian,
         storeTax: storeTax,
         voucherKode: resolvedVoucher.isNotEmpty ? resolvedVoucher : null,
         npwp: storeNpwp,
@@ -2446,10 +2652,11 @@ extension PenjualanPaymentX on _PenjualanScreenState {
         }
       }
     } catch (e) {
+      debugPrint('[Payment._handlePrint] print error: $e');
       await _showErrorAlert(
         printKitchen && !printCustomer
-            ? 'Gagal print kitchen: $e'
-            : 'Gagal print: $e',
+            ? 'Gagal mencetak struk kitchen. Periksa koneksi printer.'
+            : 'Gagal mencetak struk. Periksa koneksi printer.',
         title: printKitchen && !printCustomer
             ? 'Print Kitchen Gagal'
             : 'Print Gagal',
@@ -2472,6 +2679,8 @@ extension PenjualanPaymentX on _PenjualanScreenState {
     String? voucherKode,
     int localInvoiceId = 0,
     String clientTxUuid = '',
+    ReceiptFinalData? receiptFinal,
+    String? keteranganOverride,
   }) async {
     final selected = await showPostPaymentPrintSheet(
       context,
@@ -2493,6 +2702,8 @@ extension PenjualanPaymentX on _PenjualanScreenState {
       voucherKode: voucherKode,
       localInvoiceId: localInvoiceId,
       clientTxUuid: clientTxUuid,
+      receiptFinal: receiptFinal,
+      keteranganOverride: keteranganOverride,
     );
   }
 

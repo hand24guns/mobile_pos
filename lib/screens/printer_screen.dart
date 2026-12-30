@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../utils/printer_helper.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 class PrinterScreen extends StatefulWidget {
   const PrinterScreen({super.key});
@@ -54,22 +53,29 @@ class _PrinterScreenState extends State<PrinterScreen> {
   }
 
   Future<void> _testPrint() async {
+    if (!mounted) return;
     setState(() => _isTesting = true);
     try {
-      final connected = await PrinterHelper.isConnected();
-      if (!connected) {
-        _snack('Printer belum terhubung. Connect dulu.', Colors.red);
+      final conn = await PrinterHelper.ensureSavedPrinterConnected();
+      if (!mounted) return;
+      if (!conn.connected) {
+        _snack(
+          conn.errorMessage ?? 'Printer belum terhubung. Connect dulu.',
+          Colors.red,
+        );
       } else {
         final ok = await PrinterHelper.printWidthTest();
+        if (!mounted) return;
         _snack(
           ok ? 'Tes cetak dikirim' : 'Tes cetak gagal',
           ok ? Colors.green : Colors.red,
         );
       }
-    } catch (e) {
-      _snack('Error tes cetak: $e', Colors.red);
+    } catch (_) {
+      _snack('Gagal melakukan tes cetak. Periksa koneksi printer.', Colors.red);
+    } finally {
+      if (mounted) setState(() => _isTesting = false);
     }
-    if (mounted) setState(() => _isTesting = false);
   }
 
   void _snack(String msg, [Color? color]) {
@@ -80,104 +86,121 @@ class _PrinterScreenState extends State<PrinterScreen> {
   }
 
   Future<void> _scanDevices() async {
+    if (!mounted) return;
     setState(() => _isScanning = true);
     try {
-      // Request permissions dulu
-      Map<Permission, PermissionStatus> statuses = await [
-        Permission.bluetooth,
-        Permission.bluetoothConnect,
-        Permission.bluetoothScan,
-        Permission.locationWhenInUse,
-      ].request();
+      // F3-5: Minta izin Bluetooth sesuai versi Android SDK (tanpa lokasi).
+      final granted = await PrinterHelper.ensureBluetoothPermissions(
+        requestIfNeeded: true,
+      );
+      if (!mounted) return;
 
-      bool allGranted = statuses.values.every((s) => s.isGranted);
-
-      if (!allGranted) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                  'Permission Bluetooth belum diizinkan. Buka Settings → Apps → Permission'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
-        setState(() => _isScanning = false);
+      if (!granted) {
+        _snack(
+          'Izin Bluetooth (Perangkat Terdekat) belum diizinkan. Buka Settings → Apps → Permissions.',
+          Colors.red,
+        );
         return;
       }
 
       final devices = await PrinterHelper.scanDevices();
+      if (!mounted) return;
       setState(() => _devices = devices);
 
-      if (_devices.isEmpty && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text('Tidak ada perangkat Bluetooth yang paired')),
-        );
+      if (_devices.isEmpty) {
+        _snack('Tidak ada perangkat Bluetooth yang paired');
       }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error scan: $e')),
-        );
-      }
+    } catch (_) {
+      _snack('Gagal memindai perangkat Bluetooth.', Colors.red);
+    } finally {
+      if (mounted) setState(() => _isScanning = false);
     }
-    setState(() => _isScanning = false);
   }
 
   Future<void> _connectPrinter(BluetoothInfo device) async {
+    if (!PrinterHelper.isValidMacAddress(device.macAdress)) {
+      _snack('Alamat MAC perangkat Bluetooth tidak valid.', Colors.red);
+      return;
+    }
+
+    // F3-5: Konfirmasi eksplisit bila mengganti tujuan printer terpilih
+    // untuk mencegah salah arah cetak struk ke perangkat lain.
+    final prevMac = (_connectedMac ?? '').trim();
+    if (prevMac.isNotEmpty &&
+        prevMac.toUpperCase() != device.macAdress.trim().toUpperCase()) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Ganti Printer Terpilih?'),
+          content: Text(
+            'Tujuan cetak struk saat ini adalah ${_connectedName ?? prevMac} ($prevMac).\n\n'
+            'Yakin ingin mengalihkan tujuan struk ke ${device.name} (${device.macAdress})?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Ya, Ganti'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
     setState(() => _isConnecting = true);
     try {
+      final granted = await PrinterHelper.ensureBluetoothPermissions(
+        requestIfNeeded: true,
+      );
+      if (!mounted) return;
+      if (!granted) {
+        _snack(
+          'Izin Bluetooth (Perangkat Terdekat) belum diizinkan.',
+          Colors.red,
+        );
+        return;
+      }
+
       final result = await PrinterHelper.connect(device.macAdress);
+      if (!mounted) return;
       if (result) {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('printer_mac', device.macAdress);
         await prefs.setString('printer_name', device.name);
+        if (!mounted) return;
         setState(() {
           _connectedMac = device.macAdress;
           _connectedName = device.name;
         });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Terhubung ke ${device.name}'),
-              backgroundColor: Colors.green,
-            ),
-          );
-        }
+        _snack('Terhubung ke ${device.name}', Colors.green);
       } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Gagal terhubung ke printer'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
+        _snack('Gagal terhubung ke printer', Colors.red);
       }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $e')),
-        );
-      }
+    } catch (_) {
+      _snack('Terjadi kesalahan saat menghubungkan ke printer.', Colors.red);
+    } finally {
+      if (mounted) setState(() => _isConnecting = false);
     }
-    setState(() => _isConnecting = false);
   }
 
   Future<void> _disconnect() async {
-    await PrinterHelper.disconnect();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('printer_mac');
-    await prefs.remove('printer_name');
-    setState(() {
-      _connectedMac = null;
-      _connectedName = null;
-    });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Printer disconnected')),
-      );
+    try {
+      await PrinterHelper.disconnect();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('printer_mac');
+      await prefs.remove('printer_name');
+      if (!mounted) return;
+      setState(() {
+        _connectedMac = null;
+        _connectedName = null;
+      });
+      _snack('Printer disconnected');
+    } catch (_) {
+      _snack('Gagal memutus koneksi printer.', Colors.red);
     }
   }
 

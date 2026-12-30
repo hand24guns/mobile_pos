@@ -347,6 +347,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         _editable,
         sessionLoaded: _sessionLoaded,
       );
+  bool get _hasDashboardOmsetAccess => AccessControl.hasDashboardOmsetAccess(
+        _menus,
+        _outlets,
+        sessionLoaded: _sessionLoaded,
+      );
 
   // Warning generik untuk menu yang membutuhkan izin akses.
   void _showNoMenuAccessWarning(String menuName, {bool storeBound = false}) {
@@ -384,18 +389,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     setState(() => _isLoading = true);
 
     try {
-      final stats = await DashboardService.getStats(storeIds: _outlets);
-
-      if (!mounted) return;
-
-      setState(() {
-        if (_outlets.isEmpty && stats.storeIds.isNotEmpty) {
-          _outlets = stats.storeIds;
-        }
-        _invoiceHariIni = stats.invoiceCount;
-        _totalPenjualan = stats.totalPenjualan;
-        _trialStatus = stats.trialStatus;
-      });
+      // F3-3: Hanya tarik omset/invoice dashboard bila user memiliki izin menu
+      // penjualan/laporan sesuai peta F1-1. User tanpa izin tetap cek status trial.
+      if (_hasDashboardOmsetAccess) {
+        final stats = await DashboardService.getStats(storeIds: _outlets);
+        if (!mounted) return;
+        setState(() {
+          if (_outlets.isEmpty && stats.storeIds.isNotEmpty) {
+            _outlets = stats.storeIds;
+          }
+          _invoiceHariIni = stats.invoiceCount;
+          _totalPenjualan = stats.totalPenjualan;
+          _trialStatus = stats.trialStatus;
+        });
+      } else {
+        final trial = await DashboardService.getTrialStatus();
+        if (!mounted) return;
+        setState(() {
+          _invoiceHariIni = 0;
+          _totalPenjualan = 0;
+          _trialStatus = trial;
+        });
+      }
 
       // Ambil jumlah dokumen transfer order masuk hanya jika user punya izin Transfer Order (F1-4)
       if (_hasTransferAccess) {
@@ -1125,6 +1140,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       compact: compact,
       loading: false,
     );
+
+    // F3-3: Sembunyikan kartu omset & invoice hari ini jika user tidak punya izin akses omset
+    if (!_hasDashboardOmsetAccess) {
+      return Row(
+        children: [
+          Expanded(child: printerCard),
+        ],
+      );
+    }
 
     if (w < 600) {
       // ── Layar sempit (HP): 1 card besar + 2 card kecil ──

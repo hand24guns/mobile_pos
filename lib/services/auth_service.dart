@@ -1,10 +1,57 @@
 import 'dart:async';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import '../local/local_database.dart';
 import '../local/sync_engine.dart';
 import 'api_service.dart';
 import 'session_service.dart';
 
 class AuthService {
+  /// F3-1: Cegah enumerasi username/password di layar login dengan menormalkan
+  /// pesan penolakan kredensial spesifik menjadi pesan seragam, sambil tetap
+  /// mempertahankan pesan operasional penting (trial habis, rate limit, update APK,
+  /// atau gangguan koneksi).
+  static String sanitizeAuthErrorMessage(Map<String, dynamic> responseData) {
+    final errorCode = (responseData['error_code'] ?? '').toString().trim();
+    final rawMsg = (responseData['message'] ?? '').toString().trim();
+    if (responseData['trial_ended'] == true ||
+        errorCode == 'LOGIN_RATE_LIMITED' ||
+        errorCode == 'LEGACY_CLIENT_UNSUPPORTED' ||
+        errorCode == 'TOKEN_MISSING') {
+      return rawMsg.isNotEmpty ? rawMsg : 'Login tidak dapat diproses saat ini.';
+    }
+
+    final lower = rawMsg.toLowerCase();
+
+    // Jangan bocorkan exception internal mentah ke kasir (cek sebelum hint kredensial
+    // agar error SQL/PHP seperti "Table not found" atau "Access denied for user" tidak
+    // salah diklasifikasikan sebagai password salah).
+    final looksInternal = lower.contains('exception') ||
+        lower.contains('sqlstate') ||
+        lower.contains('mysqli') ||
+        lower.contains('socketexception') ||
+        lower.contains('formatexception') ||
+        lower.contains('stack trace') ||
+        lower.contains('type \'');
+    if (looksInternal || rawMsg.isEmpty) {
+      return 'Login gagal. Periksa koneksi atau coba lagi.';
+    }
+
+    final isCredentialHint = lower.contains('username') ||
+        lower.contains('user tidak') ||
+        lower.contains('akun tidak') ||
+        lower.contains('tidak aktif') ||
+        lower.contains('password salah') ||
+        lower.contains('kata sandi') ||
+        lower.contains('invalid credential') ||
+        lower.contains('user not found') ||
+        lower.contains('account not found');
+    if (isCredentialHint) {
+      return 'Username atau password salah';
+    }
+
+    return rawMsg;
+  }
   // ============================================================
   // LOGIN — kirim kredensial ke RPC /auth.php
   // F2-6: Tolak login bila token kosong agar tidak pernah masuk HomeScreen tanpa sesi valid.
@@ -140,13 +187,18 @@ class AuthService {
       return responseData;
     } on DioException catch (e) {
       if (e.response != null && e.response?.data is Map<String, dynamic>) {
-        return e.response!.data as Map<String, dynamic>;
+        final data = Map<String, dynamic>.from(
+          e.response!.data as Map<String, dynamic>,
+        );
+        data['message'] = sanitizeAuthErrorMessage(data);
+        return data;
       }
       return _handleDioError(e);
     } catch (e) {
+      debugPrint('[AuthService.login] unexpected error: $e');
       return {
         'success': false,
-        'message': 'Terjadi kesalahan sistem: $e',
+        'message': 'Terjadi kesalahan sistem. Silakan coba lagi.',
       };
     }
   }
@@ -186,6 +238,11 @@ class AuthService {
     } finally {
       final clearFn = clearSessionOverride ?? SessionService.clearSession;
       await clearFn();
+      // F3-8: Bersihkan cache PII member & payload transaksi tersinkron saat logout
+      // tanpa menghapus antrean transaksi offline yang belum tersinkron.
+      if (clearSessionOverride == null) {
+        await LocalDatabase.instance.purgeNonQueueMemberPiiOnLogout();
+      }
     }
   }
 
@@ -219,9 +276,10 @@ class AuthService {
     } on DioException catch (e) {
       return _handleDioError(e);
     } catch (e) {
+      debugPrint('[AuthService.changePassword] unexpected error: $e');
       return {
         'success': false,
-        'message': 'Terjadi kesalahan sistem: $e',
+        'message': 'Terjadi kesalahan sistem. Silakan coba lagi.',
       };
     }
   }
@@ -303,9 +361,10 @@ class AuthService {
           'message': 'Permintaan login dibatalkan.',
         };
       default:
+        debugPrint('[AuthService._handleDioError] dio error: ${e.message}');
         return {
           'success': false,
-          'message': e.message ?? 'Terjadi kesalahan koneksi ke server.',
+          'message': 'Terjadi kesalahan koneksi ke server. Silakan coba lagi.',
         };
     }
   }

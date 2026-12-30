@@ -1,6 +1,20 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import '../utils/input_validators.dart';
 import 'api_service.dart';
+
+class PendingOrdersResult {
+  final bool success;
+  final List<Map<String, dynamic>> orders;
+  final String? message;
+
+  const PendingOrdersResult({
+    required this.success,
+    this.orders = const [],
+    this.message,
+  });
+}
 
 class PendingOrderService {
   // ============================================================
@@ -59,14 +73,15 @@ class PendingOrderService {
   }
 
   // ============================================================
-  // GET DAFTAR PENDING ORDERS
+  // GET DAFTAR PENDING ORDERS RESULT (F3-6) — Bedakan error vs kosong
   // RPC: POST /penjualan.php (action: getPendingOrders)
   // ============================================================
-  static Future<List<Map<String, dynamic>>> getPendingOrders({
+  static Future<PendingOrdersResult> getPendingOrdersResult({
     required int storeId,
     String deviceToken = '',
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -79,19 +94,59 @@ class PendingOrderService {
         }),
       );
       responseData = res.data;
-    } catch (_) {
-      return [];
+    } on DioException catch (e) {
+      debugPrint('[PendingOrderService.getPendingOrdersResult] dio error: ${e.message}');
+      final body = _parseData(e.response?.data);
+      final msg = body['message']?.toString().trim();
+      return PendingOrdersResult(
+        success: false,
+        message: (msg != null && msg.isNotEmpty)
+            ? msg
+            : 'Gagal memuat daftar pending order. Periksa koneksi internet.',
+      );
+    } catch (e) {
+      debugPrint('[PendingOrderService.getPendingOrdersResult] error: $e');
+      return const PendingOrdersResult(
+        success: false,
+        message: 'Gagal memuat daftar pending order dari server.',
+      );
     }
 
     final data = _parseData(responseData);
-    final raw = data['data'] ?? data['orders'] ?? [];
-    if (raw is List) {
-      return raw
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
+    if (data.isEmpty ||
+        (data.containsKey('success') &&
+            !PaymentParsing.isSuccessFlag(data['success']))) {
+      return PendingOrdersResult(
+        success: false,
+        message: data['message']?.toString().trim().isNotEmpty == true
+            ? data['message'].toString().trim()
+            : 'Gagal memuat daftar pending order.',
+      );
     }
-    return [];
+
+    final raw = data['data'] ?? data['orders'] ?? [];
+    final orders = (raw is List)
+        ? raw
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+
+    return PendingOrdersResult(success: true, orders: orders);
+  }
+
+  // ============================================================
+  // GET DAFTAR PENDING ORDERS — Wrapper kompatibilitas
+  // ============================================================
+  static Future<List<Map<String, dynamic>>> getPendingOrders({
+    required int storeId,
+    String deviceToken = '',
+  }) async {
+    final res = await getPendingOrdersResult(
+      storeId: storeId,
+      deviceToken: deviceToken,
+    );
+    return res.orders;
   }
 
   // ============================================================

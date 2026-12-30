@@ -132,6 +132,23 @@ class AccessControl {
         hasChannelAccess(menus, sessionLoaded: sessionLoaded);
   }
 
+  /// F3-3: Selaraskan visibilitas ringkasan omset & transaksi hari ini di
+  /// dashboard HomeScreen dengan peta izin F1-1/backend `getDashboard`.
+  static bool hasDashboardOmsetAccess(
+    List<String> menus,
+    List<int> outlets, {
+    required bool sessionLoaded,
+  }) {
+    if (!sessionLoaded || menus.isEmpty || outlets.isEmpty) return false;
+    return menus.contains(pathPenjualan) ||
+        menus.contains(pathInvoiceList) ||
+        menus.contains(pathRekapBayar) ||
+        menus.contains(pathReportPembayaran) ||
+        menus.contains(pathReportPenjualan) ||
+        menus.contains('PenjualanProduk') ||
+        menus.contains('PenjualanChannel');
+  }
+
   static bool hasOutletSettingAccess(
     List<String> menus,
     List<String> editable, {

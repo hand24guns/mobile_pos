@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../../services/session_service.dart';
 import '../../services/store_service.dart';
 import '../../utils/access_control.dart';
+import '../../utils/input_validators.dart';
 
 const Color _navy = Color(0xFF0D1B3E);
 const Color _blue = Color(0xFF2563EB);
@@ -130,6 +131,40 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
       return;
     }
 
+    // F3-2: Validasi tarif pajak (0–100%), format NPWP, & batas panjang teks
+    final taxErr = InputValidators.validateOutletTax(_taxCtrl.text);
+    if (taxErr != null) {
+      _showSnack(taxErr, isError: true);
+      return;
+    }
+    final npwpErr = InputValidators.validateOptionalNpwp(_npwpCtrl.text);
+    if (npwpErr != null) {
+      _showSnack(npwpErr, isError: true);
+      return;
+    }
+    final alamatErr = InputValidators.validateMaxLength(
+      _alamatCtrl.text,
+      maxLength: InputValidators.maxTextFieldMedium,
+      fieldLabel: 'Alamat',
+    );
+    if (alamatErr != null) {
+      _showSnack(alamatErr, isError: true);
+      return;
+    }
+    final noteErr = InputValidators.validateMaxLength(
+      _noteCtrl.text,
+      maxLength: InputValidators.maxInvoiceNoteLength,
+      fieldLabel: 'Catatan struk',
+    );
+    if (noteErr != null) {
+      _showSnack(noteErr, isError: true);
+      return;
+    }
+
+    final parsedTax = _taxCtrl.text.trim().isEmpty
+        ? 0.0
+        : (double.tryParse(_taxCtrl.text.trim().replaceAll(',', '.')) ?? 0.0);
+
     setState(() => _saving = true);
     try {
       final res = await StoreService.updateOutletSetting(
@@ -138,7 +173,7 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
         alamat: _alamatCtrl.text.trim(),
         npwp: _npwpCtrl.text.trim(),
         wa: _waAktif,
-        tax: double.tryParse(_taxCtrl.text.trim()) ?? 0,
+        tax: parsedTax,
         note: _noteCtrl.text.trim(),
       );
 
@@ -155,7 +190,7 @@ class _OutletSettingScreenState extends State<OutletSettingScreen> {
             'alamat': _alamatCtrl.text.trim(),
             'npwp': _npwpCtrl.text.trim(),
             'wa': _waAktif ? 1 : 0,
-            'tax': double.tryParse(_taxCtrl.text.trim()) ?? 0,
+            'tax': parsedTax,
             'note': _noteCtrl.text.trim(),
           };
         }

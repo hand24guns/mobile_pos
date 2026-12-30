@@ -263,8 +263,11 @@ class CartService {
   // ============================================================
   // EDIT PACKAGE
   // RPC: POST /penjualan.php (action: editPackage)
+  // F3-2: Kirim item_id agar baris tepat diidentifikasi oleh ID baris,
+  //       tetap kirim old_packages_notes untuk kompatibilitas server lama.
   // ============================================================
   static Future<Map<String, dynamic>> editPackage({
+    int? itemId,
     required String number,
     required String sku,
     required String oldPackagesNotes,
@@ -283,6 +286,7 @@ class CartService {
     dynamic responseData;
 
     final payload = {
+      if (itemId != null && itemId > 0) 'item_id': itemId,
       'number': number,
       'sku': sku,
       'old_packages_notes': oldPackagesNotes,

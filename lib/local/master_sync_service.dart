@@ -11,6 +11,7 @@ import 'package:sqflite/sqflite.dart';
 import '../services/api_service.dart';
 import '../services/session_service.dart';
 import '../utils/product_image_cache.dart';
+import '../utils/url_security.dart';
 import 'clock_service.dart';
 import 'local_database.dart';
 
@@ -83,14 +84,19 @@ class MasterSyncService {
 
   static final Map<int, Future<MasterSyncResult>> _inFlightByStore = {};
 
-  /// F1: Evaluasi umur snapshot master lokal untuk [storeId] terhadap [ttl].
+  /// F1 + F3-6: Evaluasi umur snapshot master lokal untuk [storeId]
+  /// (di-scope per [organisasiId] bila diberikan) terhadap [ttl].
   static Future<SnapshotAgeStatus> getSnapshotAgeStatus(
     int storeId, {
+    int? organisasiId,
     Duration ttl = defaultSnapshotTtl,
     Duration warningThreshold = warningSnapshotAge,
     DateTime? now,
   }) async {
-    final syncedAtMs = await getLastSnapshotAt(storeId);
+    final syncedAtMs = await getLastSnapshotAt(
+      storeId,
+      organisasiId: organisasiId,
+    );
     if (syncedAtMs == null || syncedAtMs <= 0) {
       return SnapshotAgeStatus(
         syncedAtMs: null,
@@ -143,11 +149,21 @@ class MasterSyncService {
     );
   }
 
-  /// Hitung jumlah produk lokal tersimpan untuk [storeId] (F1 empty-catalog guard).
-  static Future<int> getLocalProductCount(int storeId) async {
+  /// Hitung jumlah produk lokal tersimpan untuk [storeId] (F1 + F3-6 org-scoped).
+  static Future<int> getLocalProductCount(
+    int storeId, {
+    int? organisasiId,
+  }) async {
     try {
       final db = await LocalDatabase.instance.ensureInitialized();
       if (db == null) return 0;
+      if (organisasiId != null && organisasiId > 0) {
+        final cfg = await getLocalStoreConfig(
+          storeId,
+          organisasiId: organisasiId,
+        );
+        if (cfg == null) return 0;
+      }
       final rows = await db.rawQuery(
         'SELECT COUNT(*) AS cnt FROM local_products WHERE store_id = ?',
         [storeId],
@@ -251,7 +267,10 @@ class MasterSyncService {
     }
 
     if (minInterval != null) {
-      final lastSyncedAt = await getLastSnapshotAt(storeId);
+      final lastSyncedAt = await getLastSnapshotAt(
+        storeId,
+        organisasiId: organisasiId > 0 ? organisasiId : null,
+      );
       if (lastSyncedAt != null && lastSyncedAt > 0) {
         final ageMs = DateTime.now().millisecondsSinceEpoch - lastSyncedAt;
         // F1: Jika umur snapshot sudah melewati TTL (default 24 jam), paksa refresh
@@ -340,9 +359,11 @@ class MasterSyncService {
       );
     }
 
-    // F1 + F2-5: Hitung katalog produk lokal yang sudah ada agar snapshot produk
-    // kosong dari server bermasalah tidak pernah menimpa katalog lokal berisi.
-    final existingLocalProducts = await getLocalProductCount(storeId);
+    // F1 + F2-5 + F3-6: Hitung katalog produk lokal yang sudah ada (di-scope per org)
+    final existingLocalProducts = await getLocalProductCount(
+      storeId,
+      organisasiId: organisasiId > 0 ? organisasiId : null,
+    );
 
     // F2-5 + F1: Validasi skema, snapshot_hash, & empty-catalog guard SEBELUM replace SQLite
     final schemaError = validateSnapshotPage1(
@@ -577,6 +598,13 @@ class MasterSyncService {
         for (final cb in caraBayar) {
           final id = _parseInt(cb['dim_carabayar_id'], 0);
           if (id <= 0) continue;
+          final rawIsCash = cb['is_cash'];
+          final int isCashVal;
+          if (rawIsCash == null) {
+            isCashVal = -1;
+          } else {
+            isCashVal = _parseBool(rawIsCash) ? 1 : 0;
+          }
           batch.insert(
             'local_cara_bayar',
             {
@@ -584,6 +612,7 @@ class MasterSyncService {
               'dim_carabayar_id': id,
               'organisasi_id': effectiveOrgId,
               'nama': (cb['nama'] ?? '').toString(),
+              'is_cash': isCashVal,
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
@@ -886,9 +915,11 @@ class MasterSyncService {
       final imageUrls = <String>[];
       final seen = <String>{};
       for (final prod in products) {
-        final rawUrl = (prod['image_url'] ?? '').toString().trim();
-        if (rawUrl.isNotEmpty && seen.add(rawUrl)) {
-          imageUrls.add(rawUrl);
+        final safeUrl = UrlSecurity.sanitizeMediaUrl(
+          (prod['image_url'] ?? '').toString(),
+        );
+        if (safeUrl != null && seen.add(safeUrl)) {
+          imageUrls.add(safeUrl);
           if (imageUrls.length >= maxPrewarmImages) break;
         }
       }
@@ -916,12 +947,17 @@ class MasterSyncService {
 
   /// Pre-download logo organisasi ke `<appDocs>/logos/<logoFileName>`
   /// (jalur file identik dengan `PrinterHelper._getLogoImage()`).
+  /// F3-4: Hanya izinkan URL media dari host resmi (`UrlSecurity.validateMediaUri`)
+  /// dan nama file lokal bebas path traversal (`UrlSecurity.sanitizeSafeFileName`).
   static Future<String?> _preDownloadLogo({
     required String logoFileName,
     required String logoUrl,
   }) async {
-    final safeName = p.basename(logoFileName);
-    if (safeName.isEmpty) return null;
+    final safeName = UrlSecurity.sanitizeSafeFileName(p.basename(logoFileName));
+    if (safeName == null) return null;
+
+    final safeUri = UrlSecurity.validateMediaUri(logoUrl);
+    if (safeUri == null) return null;
 
     final dir = await getApplicationDocumentsDirectory();
     final localPath = '${dir.path}/logos/$safeName';
@@ -932,9 +968,11 @@ class MasterSyncService {
     }
 
     final response = await http
-        .get(Uri.parse(logoUrl))
+        .get(safeUri)
         .timeout(const Duration(seconds: 8));
-    if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+    if (response.statusCode != 200 ||
+        response.bodyBytes.isEmpty ||
+        response.bodyBytes.length > UrlSecurity.maxLogoDownloadBytes) {
       return null;
     }
 
@@ -951,12 +989,16 @@ class MasterSyncService {
     BaseCacheManager? cacheManager,
   }) async {
     final manager = cacheManager ?? productImageCacheManager;
+    final safeUrls = urls
+        .map((u) => UrlSecurity.sanitizeMediaUrl(u))
+        .whereType<String>()
+        .toList();
     int warmed = 0;
 
-    for (var i = 0; i < urls.length; i += prewarmBatchConcurrency) {
-      final chunk = urls.sublist(
+    for (var i = 0; i < safeUrls.length; i += prewarmBatchConcurrency) {
+      final chunk = safeUrls.sublist(
         i,
-        (i + prewarmBatchConcurrency).clamp(0, urls.length),
+        (i + prewarmBatchConcurrency).clamp(0, safeUrls.length),
       );
       await Future.wait(
         chunk.map((url) async {
@@ -979,22 +1021,31 @@ class MasterSyncService {
     return warmed;
   }
 
-  /// Cek apakah snapshot master untuk [storeId] sudah tersedia di SQLite lokal.
-  static Future<bool> hasLocalSnapshot(int storeId) async {
-    final ts = await getLastSnapshotAt(storeId);
+  /// Cek apakah snapshot master untuk [storeId] (dan opsional [organisasiId])
+  /// sudah tersedia di SQLite lokal.
+  static Future<bool> hasLocalSnapshot(
+    int storeId, {
+    int? organisasiId,
+  }) async {
+    final ts = await getLastSnapshotAt(storeId, organisasiId: organisasiId);
     return ts != null && ts > 0;
   }
 
-  /// Ambil timestamp `synced_at` (epoch ms) terakhir untuk [storeId].
-  static Future<int?> getLastSnapshotAt(int storeId) async {
+  /// Ambil timestamp `synced_at` (epoch ms) terakhir untuk [storeId]
+  /// (F3-6: di-scope per organisasi bila [organisasiId] diberikan).
+  static Future<int?> getLastSnapshotAt(
+    int storeId, {
+    int? organisasiId,
+  }) async {
     try {
       final db = await LocalDatabase.instance.ensureInitialized();
       if (db == null) return null;
+      final useOrg = organisasiId != null && organisasiId > 0;
       final rows = await db.query(
         'local_store_config',
         columns: ['synced_at'],
-        where: 'store_id = ?',
-        whereArgs: [storeId],
+        where: useOrg ? 'store_id = ? AND organisasi_id = ?' : 'store_id = ?',
+        whereArgs: useOrg ? [storeId, organisasiId] : [storeId],
         limit: 1,
       );
       if (rows.isEmpty) return null;
@@ -1044,16 +1095,19 @@ class MasterSyncService {
     } catch (_) {}
   }
 
-  /// Ambil profil toko lokal dari `local_store_config` (siap dipakai cetak
-  /// struk offline & konfigurasi loyalty pada Phase 3 & 4).
-  static Future<Map<String, dynamic>?> getLocalStoreConfig(int storeId) async {
+  /// Ambil profil toko lokal dari `local_store_config` (F3-6: mendukung scope organisasi).
+  static Future<Map<String, dynamic>?> getLocalStoreConfig(
+    int storeId, {
+    int? organisasiId,
+  }) async {
     try {
       final db = await LocalDatabase.instance.ensureInitialized();
       if (db == null) return null;
+      final useOrg = organisasiId != null && organisasiId > 0;
       final rows = await db.query(
         'local_store_config',
-        where: 'store_id = ?',
-        whereArgs: [storeId],
+        where: useOrg ? 'store_id = ? AND organisasi_id = ?' : 'store_id = ?',
+        whereArgs: useOrg ? [storeId, organisasiId] : [storeId],
         limit: 1,
       );
       if (rows.isEmpty) return null;
@@ -1209,7 +1263,11 @@ class MasterSyncService {
       }
     }
 
-    // Tolak nilai harga/qty negatif pada master
+    // Tolak nilai negatif/NaN pada store, master harga, promo, kemasan, & member (F3-6)
+    final storeTax = _parseDouble(storeMap['tax']);
+    if (storeTax.isNaN || storeTax.isInfinite || storeTax < 0 || storeTax > 100) {
+      return 'Skema snapshot tidak valid: tarif pajak store di luar rentang 0-100%.';
+    }
     for (final prod in productsList) {
       final hpj = _parseDouble(prod['hpj']);
       if (hpj.isNaN || hpj.isInfinite || hpj < 0) {
@@ -1226,6 +1284,42 @@ class MasterSyncService {
       final addHarga = _parseDouble(ad['harga_tambah']);
       if (addHarga.isNaN || addHarga.isInfinite || addHarga < 0) {
         return 'Skema snapshot tidak valid: harga addon negatif/NaN.';
+      }
+    }
+    for (final promo in _asMapList(page1['promos'])) {
+      for (final field in ['diskon_persen', 'nilai_diskon', 'maksimal_discount', 'min_belanja']) {
+        if (promo.containsKey(field) && promo[field] != null) {
+          final v = _parseDouble(promo[field]);
+          if (v.isNaN || v.isInfinite || v < 0) {
+            return 'Skema snapshot tidak valid: nilai promo ($field) negatif/NaN.';
+          }
+        }
+      }
+    }
+    for (final pi in _asMapList(page1['promo_items'])) {
+      for (final field in ['harga_fix', 'diskon_persen', 'nilai_diskon']) {
+        if (pi.containsKey(field) && pi[field] != null) {
+          final v = _parseDouble(pi[field]);
+          if (v.isNaN || v.isInfinite || v < 0) {
+            return 'Skema snapshot tidak valid: nilai item promo ($field) negatif/NaN.';
+          }
+        }
+      }
+    }
+    for (final km in _asMapList(page1['kemasan_mapping'])) {
+      final q = _parseDouble(km['qty']);
+      if (q.isNaN || q.isInfinite || q < 0) {
+        return 'Skema snapshot tidak valid: rasio kemasan negatif/NaN.';
+      }
+    }
+    for (final mb in _asMapList(page1['members'])) {
+      final disc = _parseDouble(mb['diskon_grupbp']);
+      if (disc.isNaN || disc.isInfinite || disc < 0 || disc > 100) {
+        return 'Skema snapshot tidak valid: diskon grup member di luar 0-100%.';
+      }
+      final pts = _parseInt(mb['active_point'], 0);
+      if (pts < 0) {
+        return 'Skema snapshot tidak valid: saldo poin member negatif.';
       }
     }
 

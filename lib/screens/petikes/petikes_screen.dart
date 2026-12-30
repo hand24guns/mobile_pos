@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 import '../../services/petty_cash_service.dart';
 import '../../services/session_service.dart';
 import '../../services/store_service.dart';
+import '../../utils/url_security.dart';
 import 'petikes_entry_screen.dart';
 
 // ─── Palette (disamakan dengan home_screen.dart, ditambah aksen dari
@@ -1111,13 +1112,45 @@ class _JurnalSheetState extends State<_JurnalSheet> {
                       Wrap(
                         spacing: 8,
                         runSpacing: 8,
-                        children: _images
-                            .map((url) => ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: Image.network(url,
-                                      width: 90, height: 90, fit: BoxFit.cover),
-                                ))
-                            .toList(),
+                        children: _images.map((url) {
+                          final safeUrl = UrlSecurity.sanitizeMediaUrl(url);
+                          if (safeUrl == null) {
+                            return Container(
+                              width: 90,
+                              height: 90,
+                              decoration: BoxDecoration(
+                                color: Colors.grey.shade200,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Icon(
+                                Icons.block_rounded,
+                                color: Colors.grey,
+                                size: 24,
+                              ),
+                            );
+                          }
+                          return ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Image.network(
+                              safeUrl,
+                              width: 90,
+                              height: 90,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                width: 90,
+                                height: 90,
+                                color: Colors.grey.shade200,
+                                alignment: Alignment.center,
+                                child: const Icon(
+                                  Icons.broken_image_outlined,
+                                  color: Colors.grey,
+                                  size: 24,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
                       ),
                     ],
                   ],

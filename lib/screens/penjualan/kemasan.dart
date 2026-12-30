@@ -131,6 +131,68 @@ extension PenjualanKemasanX on _PenjualanScreenState {
     );
   }
 
+  /// F3-6: Rekonsiliasi status override kemasan langsung dari server ketika
+  /// operasi simpan/reset mengalami hasil ambigu (gangguan jaringan/timeout).
+  Future<void> _reconcileKemasanFromServer(
+    PenjualanState state, {
+    List<Map<String, dynamic>>? fallbackOpsi,
+  }) async {
+    if (_isOfflineFirstMode) return;
+    try {
+      final check = await CartService.getKemasan(
+        number: state.number,
+        storeId: state.storeID,
+        organisasiId: state.organisasiID,
+        deviceToken: _deviceToken,
+      );
+      if (!mounted || !PaymentParsing.isSuccessFlag(check['success'])) return;
+      if (check['cart_kosong'] == true) {
+        _clearKemasanState();
+        return;
+      }
+      final srvSumber = (check['sumber'] ?? 'auto').toString();
+      if (srvSumber != 'manual') {
+        _clearKemasanState();
+        return;
+      }
+      final srvOpsi = (check['opsi'] is List)
+          ? (check['opsi'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : (fallbackOpsi ?? const <Map<String, dynamic>>[]);
+      final srvItems = (check['items'] is List)
+          ? (check['items'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : const <Map<String, dynamic>>[];
+
+      String resolveName(int id) {
+        final match = srvOpsi.firstWhere(
+          (o) => PaymentParsing.parseIntSafe(o['id']) == id,
+          orElse: () => <String, dynamic>{},
+        );
+        return (match['nama'] ?? 'Box $id').toString();
+      }
+
+      final summaryText = srvItems.isEmpty
+          ? 'tanpa box'
+          : srvItems
+              .map((it) {
+                final id = PaymentParsing.parseIntSafe(it['kemasan_produk_id']);
+                final q = PaymentParsing.parseIntSafe(it['qty']);
+                return '${q}x ${resolveName(id)}';
+              })
+              .join(', ');
+
+      _setState(() {
+        _kemasanOverrideActive = true;
+        _kemasanSummary = summaryText;
+      });
+    } catch (_) {}
+  }
+
   // ============================================================
   // RESET dari indikator
   // ============================================================
@@ -145,10 +207,14 @@ extension PenjualanKemasanX on _PenjualanScreenState {
       number: state.number,
       deviceToken: _deviceToken,
     );
-    if (res['success'] == true) {
+    if (PaymentParsing.isSuccessFlag(res['success'])) {
       _clearKemasanState();
     } else if (mounted) {
-      _showKemasanError(res['message']?.toString() ?? 'Gagal reset box');
+      // F3-6: Hasil ambigu -> rekonsiliasi kondisi sebenarnya dari server
+      await _reconcileKemasanFromServer(state);
+      if (mounted) {
+        _showKemasanError(res['message']?.toString() ?? 'Gagal reset box');
+      }
     }
   }
 
@@ -275,6 +341,29 @@ extension PenjualanKemasanX on _PenjualanScreenState {
             Future<void> simpan() async {
               final merged = normalize(rows);
 
+              // F3-2: Batasi qty kemasan per baris & cek stok jika tersedia
+              for (final e in merged.entries) {
+                if (e.value > InputValidators.maxKemasanQtyPerRow) {
+                  _showKemasanError(
+                    'Qty ${namaBox(e.key)} maksimal ${InputValidators.maxKemasanQtyPerRow} per transaksi.',
+                  );
+                  return;
+                }
+                final opt = opsi.firstWhere(
+                  (o) => asInt(o['id']) == e.key,
+                  orElse: () => <String, dynamic>{},
+                );
+                if (opt.isNotEmpty && opt['stok'] != null) {
+                  final stok = asInt(opt['stok']);
+                  if (stok > 0 && e.value > stok) {
+                    _showKemasanError(
+                      'Qty ${namaBox(e.key)} (${e.value}) melebihi stok tersedia ($stok).',
+                    );
+                    return;
+                  }
+                }
+              }
+
               // Hitungan otomatis & tidak diubah → cukup tutup
               if (sumber == 'auto' && _mapEquals(merged, original)) {
                 Navigator.of(sheetCtx).pop();
@@ -305,14 +394,16 @@ extension PenjualanKemasanX on _PenjualanScreenState {
               }
               if (!mounted) return;
 
-              if (r['success'] == true) {
+              if (PaymentParsing.isSuccessFlag(r['success'])) {
                 _setState(() {
                   _kemasanOverrideActive = true;
                   _kemasanSummary = ringkas(merged);
                 });
                 if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
               } else {
-                setSheet(() => saving = false);
+                // F3-6: Jika respons simpan ambigu/error jaringan, rekonsiliasi state server
+                await _reconcileKemasanFromServer(state, fallbackOpsi: opsi);
+                if (sheetCtx.mounted) setSheet(() => saving = false);
                 _showKemasanError(
                   r['message']?.toString() ?? 'Gagal menyimpan pilihan box',
                 );
@@ -334,11 +425,12 @@ extension PenjualanKemasanX on _PenjualanScreenState {
                 );
               }
               if (!mounted) return;
-              if (r['success'] == true) {
+              if (PaymentParsing.isSuccessFlag(r['success'])) {
                 _clearKemasanState();
                 if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
               } else {
-                setSheet(() => saving = false);
+                await _reconcileKemasanFromServer(state, fallbackOpsi: opsi);
+                if (sheetCtx.mounted) setSheet(() => saving = false);
                 _showKemasanError(
                   r['message']?.toString() ?? 'Gagal reset box',
                 );
@@ -408,7 +500,9 @@ extension PenjualanKemasanX on _PenjualanScreenState {
                     IconButton(
                       icon: const Icon(Icons.add_circle_outline),
                       visualDensity: VisualDensity.compact,
-                      onPressed: saving
+                      onPressed: saving ||
+                              (row['qty'] ?? 1) >=
+                                  InputValidators.maxKemasanQtyPerRow
                           ? null
                           : () => setSheet(
                               () => rows[i]['qty'] = (row['qty'] ?? 1) + 1),

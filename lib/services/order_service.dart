@@ -1,13 +1,42 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
+import '../utils/input_validators.dart';
 import 'api_service.dart';
+import 'report_service.dart';
+
+class InvoiceListResult {
+  final bool success;
+  final List<Map<String, dynamic>> data;
+  final String? message;
+  final ReportPagination? pagination;
+
+  const InvoiceListResult({
+    required this.success,
+    this.data = const [],
+    this.message,
+    this.pagination,
+  });
+}
+
+class TrackPrintResult {
+  final bool success;
+  final int? count;
+  final String? message;
+
+  const TrackPrintResult({
+    required this.success,
+    this.count,
+    this.message,
+  });
+}
 
 class OrderService {
   // ============================================================
-  // GET INVOICES — Ambil daftar invoice berdasarkan filter tanggal & store
-  // RPC: POST /penjualan.php (action: getInvoiceList)
+  // GET INVOICES RESULT (F3-3 + F3-6) — Bedakan error jaringan/server
+  // dari daftar kosong betulan + dukung pagination opsional.
   // ============================================================
-  static Future<List<Map<String, dynamic>>> getInvoices({
+  static Future<InvoiceListResult> getInvoicesResult({
     int? userId,
     int? organisasiId,
     int? storeId,
@@ -15,8 +44,11 @@ class OrderService {
     required String dateTo,
     String? caraBayar,
     String? search,
+    int? page,
+    int? perPage,
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -32,22 +64,84 @@ class OrderService {
           if (caraBayar != null && caraBayar.isNotEmpty)
             'cara_bayar': caraBayar,
           if (search != null && search.isNotEmpty) 'search': search,
+          if (page != null && page > 0) 'page': page.toString(),
+          if (perPage != null && perPage > 0) 'per_page': perPage.toString(),
         }),
       );
       responseData = response.data;
-    } catch (_) {
-      return [];
-    }
-
-    final data = _parseResponse(responseData);
-    final rawList = data['data'] ?? data['invoices'] ?? data['orders'];
-    if (rawList is List) {
-      return List<Map<String, dynamic>>.from(
-        rawList.whereType<Map>().map((e) => Map<String, dynamic>.from(e)),
+    } on DioException catch (e) {
+      debugPrint('[OrderService.getInvoicesResult] dio error: ${e.message}');
+      final body = _parseResponse(e.response?.data);
+      final msg = body['message']?.toString().trim();
+      return InvoiceListResult(
+        success: false,
+        message: (msg != null && msg.isNotEmpty)
+            ? msg
+            : 'Gagal memuat daftar invoice dari server. Periksa koneksi internet.',
+      );
+    } catch (e) {
+      debugPrint('[OrderService.getInvoicesResult] error: $e');
+      return const InvoiceListResult(
+        success: false,
+        message: 'Gagal memuat daftar invoice dari server.',
       );
     }
 
-    return [];
+    final data = _parseResponse(responseData);
+    if (data.isEmpty ||
+        (data.containsKey('success') &&
+            !PaymentParsing.isSuccessFlag(data['success']))) {
+      return InvoiceListResult(
+        success: false,
+        message: data['message']?.toString().trim().isNotEmpty == true
+            ? data['message'].toString().trim()
+            : 'Gagal memuat daftar invoice dari server.',
+      );
+    }
+
+    final rawList = data['data'] ?? data['invoices'] ?? data['orders'];
+    final list = (rawList is List)
+        ? List<Map<String, dynamic>>.from(
+            rawList.whereType<Map>().map((e) => Map<String, dynamic>.from(e)),
+          )
+        : <Map<String, dynamic>>[];
+
+    ReportPagination? pagination;
+    if (data['pagination'] is Map) {
+      pagination = ReportPagination.fromJson(
+        Map<String, dynamic>.from(data['pagination'] as Map),
+      );
+    }
+
+    return InvoiceListResult(
+      success: true,
+      data: list,
+      pagination: pagination,
+    );
+  }
+
+  // ============================================================
+  // GET INVOICES — Wrapper kompatibilitas
+  // ============================================================
+  static Future<List<Map<String, dynamic>>> getInvoices({
+    int? userId,
+    int? organisasiId,
+    int? storeId,
+    required String dateFrom,
+    required String dateTo,
+    String? caraBayar,
+    String? search,
+  }) async {
+    final res = await getInvoicesResult(
+      userId: userId,
+      organisasiId: organisasiId,
+      storeId: storeId,
+      dateFrom: dateFrom,
+      dateTo: dateTo,
+      caraBayar: caraBayar,
+      search: search,
+    );
+    return res.data;
   }
 
   // ============================================================
@@ -68,13 +162,12 @@ class OrderService {
       );
       responseData = response.data;
     } catch (e) {
-      throw Exception('Gagal mengambil detail invoice: $e');
+      debugPrint('[OrderService.getInvoiceDetail] error: $e');
+      throw Exception('Gagal mengambil detail invoice dari server.');
     }
 
     final data = _parseResponse(responseData);
-    final isSuccess = data['success'] == true ||
-        data['success'] == 1 ||
-        data['success'] == 'true';
+    final isSuccess = PaymentParsing.isSuccessFlag(data['success']);
 
     if (!isSuccess && data.containsKey('message')) {
       throw Exception(data['message'] ?? 'Invoice tidak bisa dicetak');
@@ -114,11 +207,14 @@ class OrderService {
   }
 
   // ============================================================
-  // TRACK PRINT — Tambah counter cetak invoice
-  // RPC: POST /penjualan.php (action: trackPrint)
+  // TRACK PRINT RESULT (F3-6) — Tidak mengembalikan sukses palsu `1`
+  // saat request jaringan/server gagal.
   // ============================================================
-  static Future<int> trackPrint(String kode) async {
-    final dio = ApiService.getDio();
+  static Future<TrackPrintResult> trackPrintResult(
+    String kode, {
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -130,21 +226,47 @@ class OrderService {
         }),
       );
       responseData = response.data;
-    } catch (_) {
-      return 1;
+    } catch (e) {
+      debugPrint('[OrderService.trackPrintResult] error: $e');
+      return const TrackPrintResult(
+        success: false,
+        message: 'Gagal mencatat log cetak ke server.',
+      );
     }
 
     final data = _parseResponse(responseData);
-    if (data['success'] == true || data['success'] == 1) {
+    if (PaymentParsing.isSuccessFlag(data['success'])) {
       final rawCount = data['count'] ?? data['copy_count'];
-      return (rawCount as num?)?.toInt() ?? 1;
+      final parsedCount = PaymentParsing.parseIntSafe(rawCount, fallback: 0);
+      if (parsedCount > 0) {
+        return TrackPrintResult(success: true, count: parsedCount);
+      }
+      return const TrackPrintResult(
+        success: false,
+        message: 'Counter cetak dari server tidak valid.',
+      );
     }
 
-    return 1;
+    return TrackPrintResult(
+      success: false,
+      message: data['message']?.toString() ?? 'Gagal mencatat log cetak.',
+    );
   }
 
   // ============================================================
-  // VOID INVOICE — Kirim request pembatalan / void invoice
+  // TRACK PRINT — Mengembalikan null bila gagal (tidak lagi sukses palsu 1)
+  // ============================================================
+  static Future<int?> trackPrint(
+    String kode, {
+    Dio? dioOverride,
+  }) async {
+    final res = await trackPrintResult(kode, dioOverride: dioOverride);
+    return res.success ? res.count : null;
+  }
+
+  // ============================================================
+  // VOID INVOICE (F3-6) — Bedakan timeout/error jaringan ambigu pasca-kirim
+  // dari penolakan definitif agar kasir bisa memverifikasi status di server.
   // RPC: POST /penjualan.php (action: voidInvoice)
   // ============================================================
   static Future<Map<String, dynamic>> voidInvoice({
@@ -152,8 +274,9 @@ class OrderService {
     required String notes,
     int? userId,
     bool boxTerpakai = false,
+    Dio? dioOverride,
   }) async {
-    final dio = ApiService.getDio();
+    final dio = dioOverride ?? ApiService.getDio();
     dynamic responseData;
 
     try {
@@ -168,23 +291,108 @@ class OrderService {
         }),
       );
       responseData = response.data;
-    } catch (e) {
+    } on DioException catch (e) {
+      debugPrint('[OrderService.voidInvoice] dio error: ${e.type} ${e.message}');
+      if (isAmbiguousCheckoutError(e)) {
+        return {
+          'success': false,
+          'ambiguous_network_error': true,
+          'message':
+              'Koneksi terputus atau timeout setelah mengirim request void. Periksa status invoice di server.',
+        };
+      }
+      final body = _parseResponse(e.response?.data);
       return {
         'success': false,
-        'message': 'Gagal terhubung ke server: $e',
+        'ambiguous_network_error': false,
+        'message': body['message']?.toString().isNotEmpty == true
+            ? body['message'].toString()
+            : 'Gagal mengirim request void.',
+      };
+    } catch (e) {
+      debugPrint('[OrderService.voidInvoice] unexpected error: $e');
+      return {
+        'success': false,
+        'ambiguous_network_error': true,
+        'message':
+            'Terjadi gangguan setelah mengirim request void. Periksa status invoice di server.',
       };
     }
 
     final data = _parseResponse(responseData);
-    final isSuccess = data['success'] == true ||
-        data['success'] == 1 ||
-        data['success'] == 'true';
+    if (data.isEmpty || !data.containsKey('success')) {
+      return {
+        'success': false,
+        'ambiguous_network_error': true,
+        'message':
+            'Respons server tidak dapat dibaca setelah mengirim request void. Periksa status invoice di server.',
+      };
+    }
+
+    final isSuccess = PaymentParsing.isSuccessFlag(data['success']);
 
     return {
       'success': isSuccess,
+      'ambiguous_network_error': false,
       'message': data['message']?.toString() ??
           (isSuccess ? 'Request void berhasil dikirim!' : 'Gagal kirim request void'),
     };
+  }
+
+  // ============================================================
+  // CEK STATUS VOID INVOICE (F3-6) — Verifikasi status aktual invoice
+  // setelah timeout/gangguan jaringan pada voidInvoice.
+  // ============================================================
+  static Future<Map<String, dynamic>> checkInvoiceVoidStatus({
+    required int invoiceId,
+    Dio? dioOverride,
+  }) async {
+    final dio = dioOverride ?? ApiService.getDio();
+    try {
+      final response = await dio.post(
+        '/penjualan.php',
+        data: FormData.fromMap({
+          'action': 'getInvoiceDetail',
+          'invoice_id': invoiceId,
+        }),
+      );
+      final data = _parseResponse(response.data);
+      final status = (data['status'] ?? '').toString().trim().toUpperCase();
+      final msg = (data['message'] ?? '').toString().toLowerCase();
+      final isVoidedOrRequested = status == 'REQ VO' ||
+          status == 'VO' ||
+          msg.contains('di-void') ||
+          msg.contains('void');
+      if (isVoidedOrRequested) {
+        return {
+          'checked': true,
+          'void_recorded': true,
+          'status': status.isNotEmpty ? status : 'REQ VO',
+          'message': 'Invoice sudah berstatus ${status.isNotEmpty ? status : 'REQ VO'} di server.',
+        };
+      }
+      if (PaymentParsing.isSuccessFlag(data['success'])) {
+        return {
+          'checked': true,
+          'void_recorded': false,
+          'status': status,
+          'message': 'Invoice masih aktif di server (request void belum tercatat).',
+        };
+      }
+      return {
+        'checked': false,
+        'void_recorded': false,
+        'message': data['message']?.toString() ??
+            'Belum dapat memastikan status void di server.',
+      };
+    } catch (e) {
+      debugPrint('[OrderService.checkInvoiceVoidStatus] error: $e');
+      return {
+        'checked': false,
+        'void_recorded': false,
+        'message': 'Gagal terhubung ke server untuk memeriksa status void.',
+      };
+    }
   }
 
   // ============================================================
@@ -297,11 +505,13 @@ class OrderService {
             : 'Gagal memproses pembayaran (${e.response?.statusCode ?? e.type.name}).',
       };
     } catch (e) {
+      debugPrint('[OrderService.checkoutOrder] unexpected error: $e');
       return {
         'success': false,
         'ambiguous_network_error': true,
         'client_tx_uuid': normalizedUuid,
-        'message': 'Koneksi terputus saat memproses pembayaran: $e',
+        'message':
+            'Koneksi terputus saat memproses pembayaran. Status transaksi belum dapat dipastikan.',
       };
     }
 
@@ -318,6 +528,8 @@ class OrderService {
             'Respons server tidak dapat dibaca setelah pembayaran dikirim. Status transaksi belum dapat dipastikan.',
       };
     }
+    // F3-2: Normalisasi flag success (1 / '1' / 'true' -> true) agar semua caller konsisten
+    parsed['success'] = PaymentParsing.isSuccessFlag(parsed['success']);
     return parsed;
   }
 
@@ -353,17 +565,19 @@ class OrderService {
       );
       return _parseResponse(res.data);
     } on DioException catch (e) {
+      debugPrint('[OrderService.checkCheckoutStatus] dio error: ${e.type}');
       return {
         'success': false,
         'network_error': true,
         'message':
-            'Tidak dapat terhubung ke server untuk memeriksa status transaksi (${e.type.name}).',
+            'Tidak dapat terhubung ke server untuk memeriksa status transaksi.',
       };
     } catch (e) {
+      debugPrint('[OrderService.checkCheckoutStatus] error: $e');
       return {
         'success': false,
         'network_error': true,
-        'message': 'Gagal memeriksa status transaksi: $e',
+        'message': 'Gagal memeriksa status transaksi di server.',
       };
     }
   }
@@ -477,10 +691,12 @@ class OrderService {
       final msg = e.type == DioExceptionType.receiveTimeout ||
               e.type == DioExceptionType.connectionTimeout
           ? 'Koneksi ke server timeout saat mengirim email'
-          : 'Gagal terhubung ke server: ${e.message ?? e}';
+          : 'Gagal terhubung ke server saat mengirim email';
+      debugPrint('[OrderService.sendInvoiceEmail] dio error: ${e.message}');
       return {'success': false, 'message': msg};
     } catch (e) {
-      return {'success': false, 'message': 'Gagal mengirim email: $e'};
+      debugPrint('[OrderService.sendInvoiceEmail] error: $e');
+      return {'success': false, 'message': 'Gagal mengirim email invoice.'};
     }
 
     final data = _parseResponse(responseData);

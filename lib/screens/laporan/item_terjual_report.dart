@@ -33,10 +33,15 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
   List<Map<String, dynamic>> _stores = []; // [{id, nama}]
   int? _selectedStore;
   bool _loadingData = false;
+  bool _loadingMore = false;
   bool _hasLoadedOnce = false;
   List<dynamic> _rows = [];
   Map<String, dynamic> _summary = {};
   String? _error;
+  int _page = 1;
+  bool _hasMore = false;
+  static const int _pageSize = 100;
+  static const int _maxRangeDays = 93;
 
   // Penggunaan box/kemasan (tr_invoice_kemasan) — di-load bersamaan
   // dengan item terjual, tapi errornya terpisah supaya kegagalan box
@@ -69,6 +74,17 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
   }
 
   Future<void> _init() async {
+    // F3-3: User tanpa akses outlet tidak boleh mengirim store_id=0 ke backend
+    if (widget.outlets.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _selectedStore = null;
+          _error = 'Akun belum memiliki akses outlet.';
+          _hasLoadedOnce = true;
+        });
+      }
+      return;
+    }
     // 1 store: langsung pakai store itu. >1 store: default ke "Semua
     // Outlet" (store_id 0 -> backend agregasikan semua store yang bisa
     // diakses user), sama seperti pola default di OnhandReportScreen.
@@ -95,46 +111,75 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
     }
   }
 
-  Future<void> _loadItemTerjual() async {
-    if (_selectedStore == null) return;
+  Future<void> _loadItemTerjual({bool append = false}) async {
+    if (widget.outlets.isEmpty || _selectedStore == null) {
+      if (mounted) {
+        setState(() {
+          _error = 'Akun belum memiliki akses outlet.';
+          _loadingData = false;
+        });
+      }
+      return;
+    }
     if (!mounted) return;
-    setState(() {
-      _loadingData = true;
-      _error = null;
-      _boxError = null;
-    });
+    if (append) {
+      if (_loadingMore || !_hasMore) return;
+      setState(() => _loadingMore = true);
+    } else {
+      setState(() {
+        _loadingData = true;
+        _error = null;
+        _boxError = null;
+        _page = 1;
+        _hasMore = false;
+      });
+    }
 
     final start = _formatDate(_startDate);
     final end = _formatDate(_endDate);
+    final targetPage = append ? (_page + 1) : 1;
 
-    // Box dimuat paralel; kegagalannya ditangani sendiri (tidak throw).
-    final boxFuture = _loadBoxTerpakai(start, end);
+    // Box dimuat paralel pada halaman pertama; kegagalannya ditangani sendiri.
+    final Future<void>? boxFuture = append ? null : _loadBoxTerpakai(start, end);
 
     try {
       final result = await ReportService.getItemTerjualReport(
         storeId: _selectedStore,
         startDate: start,
         endDate: end,
+        page: targetPage,
+        perPage: _pageSize,
       );
-      await boxFuture;
+      if (boxFuture != null) await boxFuture;
 
       if (!mounted) return;
       if (result.success) {
         setState(() {
-          _rows = result.items;
+          if (append) {
+            _rows = [..._rows, ...result.items];
+          } else {
+            _rows = result.items;
+          }
           _summary = result.summary;
+          _page = targetPage;
+          _hasMore = result.pagination?.hasMore ?? false;
           _hasLoadedOnce = true;
         });
-      } else {
+      } else if (!append) {
         setState(() {
           _error = result.message ?? 'Gagal memuat data item terjual';
         });
       }
     } catch (_) {
       if (!mounted) return;
-      setState(() => _error = 'Gagal terhubung ke server');
+      if (!append) setState(() => _error = 'Gagal terhubung ke server');
     } finally {
-      if (mounted) setState(() => _loadingData = false);
+      if (mounted) {
+        setState(() {
+          _loadingData = false;
+          _loadingMore = false;
+        });
+      }
     }
   }
 
@@ -206,6 +251,20 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
       ),
     );
     if (picked != null) {
+      final days = picked.end.difference(picked.start).inDays;
+      if (days > _maxRangeDays) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Rentang laporan maksimal 93 hari (3 bulan) agar pemuatan tetap cepat.',
+              ),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
+        return;
+      }
       setState(() {
         _startDate = picked.start;
         _endDate = picked.end;
@@ -637,13 +696,16 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
       title: 'Item Terjual',
       icon: Icons.trending_up_rounded,
       color: _blue,
-      subtitle: '${_formatNumber(_rows.length)} item',
+      subtitle: '${_formatNumber(_summary['total_item'] is num ? _summary['total_item'] as num : _rows.length)} item',
       rows: _filteredRows,
       totalRows: _rows.length,
       emptyText: 'Tidak ada item terjual di rentang tanggal ini',
       compact: compact,
       scrollable: split,
       rowBuilder: (item, i) => _buildRowCard(item, i, compact),
+      showLoadMore: _hasMore && _searchQuery.isEmpty,
+      onLoadMore: () => _loadItemTerjual(append: true),
+      loadingMore: _loadingMore,
     );
 
     final boxQty = (_boxSummary['total_qty'] as num?) ?? 0;
@@ -721,8 +783,34 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
     required bool scrollable,
     required Widget Function(Map<String, dynamic> item, int index) rowBuilder,
     String? error,
+    bool showLoadMore = false,
+    VoidCallback? onLoadMore,
+    bool loadingMore = false,
   }) {
     final gap = SizedBox(height: compact ? 6 : 10);
+
+    Widget buildLoadMoreBtn() {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: OutlinedButton.icon(
+            onPressed: loadingMore ? null : onLoadMore,
+            icon: loadingMore
+                ? const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.expand_more_rounded, size: 18),
+            label: Text(
+              loadingMore
+                  ? 'Memuat...'
+                  : 'Muat Lebih Banyak ($totalRows dimuat)',
+            ),
+          ),
+        ),
+      );
+    }
 
     Widget content;
     if (error != null) {
@@ -736,14 +824,16 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
     } else if (scrollable) {
       content = RefreshIndicator(
         color: _blue,
-        onRefresh: _loadItemTerjual,
+        onRefresh: () => _loadItemTerjual(append: false),
         child: ListView.separated(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: EdgeInsets.all(compact ? 10 : 14),
-          itemCount: rows.length,
+          itemCount: rows.length + (showLoadMore ? 1 : 0),
           separatorBuilder: (_, __) => gap,
-          itemBuilder: (context, i) =>
-              rowBuilder(rows[i] as Map<String, dynamic>, i),
+          itemBuilder: (context, i) {
+            if (showLoadMore && i == rows.length) return buildLoadMoreBtn();
+            return rowBuilder(rows[i] as Map<String, dynamic>, i);
+          },
         ),
       );
     } else {
@@ -751,10 +841,12 @@ class _ItemTerjualReportScreenState extends State<ItemTerjualReportScreen> {
         shrinkWrap: true,
         physics: const NeverScrollableScrollPhysics(),
         padding: const EdgeInsets.all(14),
-        itemCount: rows.length,
+        itemCount: rows.length + (showLoadMore ? 1 : 0),
         separatorBuilder: (_, __) => gap,
-        itemBuilder: (context, i) =>
-            rowBuilder(rows[i] as Map<String, dynamic>, i),
+        itemBuilder: (context, i) {
+          if (showLoadMore && i == rows.length) return buildLoadMoreBtn();
+          return rowBuilder(rows[i] as Map<String, dynamic>, i);
+        },
       );
     }
 

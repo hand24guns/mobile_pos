@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/pos_data_service.dart';
+import '../utils/input_validators.dart';
 
 // ============================================================
 // AddMemberSheet
@@ -127,9 +128,10 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
       );
 
       if (insertRes['success'] == true) {
-        final newID = int.parse(insertRes['id'].toString());
-
-        if (mounted) {
+        final newID = PaymentParsing.parseIntSafe(insertRes['id']);
+        if (newID <= 0) {
+          _showError('Respons server tidak valid saat menyimpan member.');
+        } else if (mounted) {
           Navigator.pop(context); // tutup sheet
           widget.onSuccess(newID, '$nama - $hp', nama, email);
         }
@@ -137,7 +139,8 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
         _showError(insertRes['message']?.toString() ?? 'Gagal menyimpan member. Coba lagi.');
       }
     } catch (e) {
-      _showError('Terjadi kesalahan: $e');
+      debugPrint('[AddMemberSheet._simpan] error: $e');
+      _showError('Gagal menyimpan member. Periksa koneksi lalu coba lagi.');
     }
 
     if (mounted) setState(() => _isSaving = false);
@@ -232,27 +235,37 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
                       // Nama (wajib)
                       TextFormField(
                         controller: _namaCtrl,
+                        maxLength: InputValidators.maxTextFieldShort,
                         decoration: const InputDecoration(
                           labelText: 'Nama *',
                           border: OutlineInputBorder(),
                           isDense: true,
+                          counterText: '',
                           prefixIcon: Icon(Icons.person_outline),
                         ),
                         textCapitalization: TextCapitalization.words,
-                        validator: (v) =>
-                            v == null || v.trim().isEmpty
-                                ? 'Nama wajib diisi'
-                                : null,
+                        validator: (v) {
+                          if (v == null || v.trim().isEmpty) {
+                            return 'Nama wajib diisi';
+                          }
+                          return InputValidators.validateMaxLength(
+                            v,
+                            maxLength: InputValidators.maxTextFieldShort,
+                            fieldLabel: 'Nama',
+                          );
+                        },
                       ),
                       const SizedBox(height: 14),
 
                       // No HP (wajib)
                       TextFormField(
                         controller: _hpCtrl,
+                        maxLength: 15,
                         decoration: const InputDecoration(
                           labelText: 'No HP / WA *',
                           border: OutlineInputBorder(),
                           isDense: true,
+                          counterText: '',
                           prefixIcon: Icon(Icons.phone_android_outlined),
                           hintText: '08xxxxxxxxx',
                         ),
@@ -261,28 +274,38 @@ class _AddMemberSheetState extends State<AddMemberSheet> {
                       ),
                       const SizedBox(height: 14),
 
-                      // Email (opsional)
+                      // Email (opsional — validasi format bila diisi)
                       TextFormField(
                         controller: _emailCtrl,
+                        maxLength: InputValidators.maxTextFieldShort,
                         decoration: const InputDecoration(
                           labelText: 'Email',
                           border: OutlineInputBorder(),
                           isDense: true,
+                          counterText: '',
                           prefixIcon: Icon(Icons.mail_outline),
                         ),
                         keyboardType: TextInputType.emailAddress,
+                        validator: InputValidators.validateOptionalEmail,
                       ),
                       const SizedBox(height: 14),
 
                       // Instagram (opsional)
                       TextFormField(
                         controller: _igCtrl,
+                        maxLength: 60,
                         decoration: const InputDecoration(
                           labelText: 'Akun Instagram',
                           border: OutlineInputBorder(),
                           isDense: true,
+                          counterText: '',
                           prefixIcon: Icon(Icons.camera_alt_outlined),
                           hintText: '@username',
+                        ),
+                        validator: (v) => InputValidators.validateMaxLength(
+                          v,
+                          maxLength: 60,
+                          fieldLabel: 'Akun Instagram',
                         ),
                       ),
                       const SizedBox(height: 14),

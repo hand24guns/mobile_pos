@@ -140,11 +140,13 @@ extension PenjualanAksiX on _PenjualanScreenState {
     );
   }
 
-  // ── Hapus Redeem Point aktif ──────────────────────────────
+  // ── Hapus Redeem Point aktif (F3-2: rollback jika refresh server gagal) ──
   Future<void> _clearRedeemPoints() async {
-    ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+    final prevPts = ref.read(penjualanProvider).redeemPoints;
+    bool ok = true;
     await _runCartMutation(() async {
       if (_isOfflineFirstMode) {
+        ref.read(penjualanProvider.notifier).setRedeemPoints(0);
         final st = ref.read(penjualanProvider);
         final localRes = await LocalCartRepository.setRedeemPoints(
           storeId: st.storeID,
@@ -154,10 +156,21 @@ extension PenjualanAksiX on _PenjualanScreenState {
         );
         if (localRes.snapshot != null) _applyLocalSnapshot(localRes.snapshot!);
       } else {
-        await _refreshFromApi();
+        ref.read(penjualanProvider.notifier).setRedeemPoints(0);
+        ok = await _refreshFromApi();
+        if (!ok) {
+          ref.read(penjualanProvider.notifier).setRedeemPoints(prevPts);
+        }
       }
     });
-    _showInfoToast('Redeem poin dihapus');
+    if (ok) {
+      _showInfoToast('Redeem poin dihapus');
+    } else {
+      await _showErrorAlert(
+        'Gagal memperbarui ringkasan setelah menghapus redeem poin. Nilai sebelumnya dipertahankan.',
+        title: 'Gagal Hapus Redeem',
+      );
+    }
     _focusSku();
   }
 
@@ -268,9 +281,10 @@ extension PenjualanAksiX on _PenjualanScreenState {
 
     if (result != null) {
       final prevPts = ref.read(penjualanProvider).redeemPoints;
-      ref.read(penjualanProvider.notifier).setRedeemPoints(result);
+      bool ok = true;
       await _runCartMutation(() async {
         if (_isOfflineFirstMode) {
+          ref.read(penjualanProvider.notifier).setRedeemPoints(result);
           final st = ref.read(penjualanProvider);
           final localRes = await LocalCartRepository.setRedeemPoints(
             storeId: st.storeID,
@@ -282,10 +296,19 @@ extension PenjualanAksiX on _PenjualanScreenState {
             _applyLocalSnapshot(localRes.snapshot!);
           }
         } else {
-          await _refreshFromApi();
+          ref.read(penjualanProvider.notifier).setRedeemPoints(result);
+          ok = await _refreshFromApi();
+          if (!ok) {
+            ref.read(penjualanProvider.notifier).setRedeemPoints(prevPts);
+          }
         }
       });
-      if (result > 0) {
+      if (!ok) {
+        await _showErrorAlert(
+          'Gagal menghitung ulang redeem poin dari server. Nilai redeem sebelumnya dipertahankan.',
+          title: 'Gagal Terapkan Redeem',
+        );
+      } else if (result > 0) {
         _showSuccessToast(
           'Redeem ${CurrencyFormat.format(result)} poin diterapkan',
         );

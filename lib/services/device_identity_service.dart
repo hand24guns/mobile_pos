@@ -6,12 +6,14 @@ class DeviceIdentity {
   final String deviceName;
   final String manufacturer;
   final String model;
+  final int? androidSdkInt;
 
   const DeviceIdentity({
     required this.androidId,
     required this.deviceName,
     this.manufacturer = '',
     this.model = '',
+    this.androidSdkInt,
   });
 }
 
@@ -73,11 +75,16 @@ class DeviceIdentityService {
         if (deviceName.length > 100) {
           deviceName = deviceName.substring(0, 100);
         }
+        final rawSdk = raw['sdk_int'];
+        final sdkInt = rawSdk is int
+            ? rawSdk
+            : int.tryParse(rawSdk?.toString() ?? '');
         _cached = DeviceIdentity(
           androidId: androidId,
           deviceName: deviceName,
           manufacturer: manufacturer,
           model: model,
+          androidSdkInt: sdkInt,
         );
         return _cached!;
       }

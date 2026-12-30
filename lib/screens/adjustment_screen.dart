@@ -9,6 +9,8 @@ import '../services/adjustment_service.dart';
 import '../services/session_service.dart';
 import '../services/store_service.dart';
 import '../utils/access_control.dart';
+import '../utils/input_validators.dart';
+import '../utils/url_security.dart';
 
 // ─── Palette (samakan dengan home_screen.dart) ─────────────────
 const Color _navy = Color(0xFF0D1B3E);
@@ -611,12 +613,15 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
   }
 
   void _onQtyInputChanged(String kode, double qty) {
-    // Guard: Set Total tidak boleh minus (menutup kasus paste / input
-    // yang lolos dari formatter).
-    if (!_allowNegative && qty < 0) {
+    // F3-2: Validasi batas absolut qty, maks 2 desimal, dan larangan minus di Set Total
+    final qtyErr = InputValidators.validateAdjustmentQty(
+      qty,
+      allowNegative: _allowNegative,
+    );
+    if (qtyErr != null) {
       _qtyDebounceTimers.remove(kode)?.cancel();
       _pendingQtyValues.remove(kode);
-      _showError('Set Total tidak boleh minus');
+      _showError(qtyErr);
       _refreshList();
       return;
     }
@@ -668,8 +673,12 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
           _pendingQtyValues.containsKey(kode)) {
         final targetQty = _pendingQtyValues.remove(kode)!;
 
-        if (!_allowNegative && targetQty < 0) {
-          _showError('Set Total tidak boleh minus');
+        final qtyErr = InputValidators.validateAdjustmentQty(
+          targetQty,
+          allowNegative: _allowNegative,
+        );
+        if (qtyErr != null) {
+          _showError(qtyErr);
           await _refreshList();
           await _refreshTotal();
           allOk = false;
@@ -832,6 +841,67 @@ class _AdjustmentScreenState extends ConsumerState<AdjustmentScreen> {
         _showError('Set Total tidak boleh berisi qty minus');
         return;
       }
+
+      for (final item in _items) {
+        final q = _parseQty(item['qty']);
+        final qErr = InputValidators.validateAdjustmentQty(
+          q,
+          allowNegative: _allowNegative,
+        );
+        if (qErr != null) {
+          _showError('${item['nama'] ?? item['kode']}: $qErr');
+          return;
+        }
+      }
+
+      // F3-2: Konfirmasi sebelum submit penyesuaian stok
+      final tipeLabel = _tipe == _tipeCount ? 'Set Total' : 'Update Selisih';
+      final negCount = _negativeItems.length;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          title: const Text('Konfirmasi Penyesuaian Stok'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Outlet: ${_storeName.isNotEmpty ? _storeName : 'Store $_storeID'}'),
+              Text('Tipe: $tipeLabel'),
+              Text('Jumlah Item: ${_items.length} produk'),
+              Text('Total Qty: ${_formatQty(_totalQty)}'),
+              if (negCount > 0) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Perhatian: terdapat $negCount item dengan qty negatif (pengurangan stok).',
+                  style: TextStyle(
+                    color: Colors.orange.shade800,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 12.5,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(backgroundColor: _navy),
+              child: const Text(
+                'Ajukan Simpan',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
 
       final res = await AdjustmentService.submitAdjustment(
         storeId: _storeID!,
@@ -1354,9 +1424,17 @@ class _AdjustmentImageTileState extends State<_AdjustmentImageTile> {
 
   @override
   Widget build(BuildContext context) {
+    final safeImageUrl = UrlSecurity.sanitizeMediaUrl(widget.imageUrl);
+    if (safeImageUrl == null) {
+      return Container(
+        color: Colors.grey.shade200,
+        child: const Icon(Icons.broken_image, color: Colors.grey, size: 22),
+      );
+    }
+
     if (kIsWeb) {
       return Image.network(
-        widget.imageUrl,
+        safeImageUrl,
         fit: BoxFit.cover,
         errorBuilder: (_, __, ___) {
           _scheduleRetry();
@@ -1378,8 +1456,8 @@ class _AdjustmentImageTileState extends State<_AdjustmentImageTile> {
     }
 
     return CachedNetworkImage(
-      key: ValueKey('${widget.imageUrl}_$_attempt'),
-      imageUrl: widget.imageUrl,
+      key: ValueKey('${safeImageUrl}_$_attempt'),
+      imageUrl: safeImageUrl,
       cacheManager: _adjustmentImageCacheManager,
       fit: BoxFit.cover,
       fadeInDuration: const Duration(milliseconds: 200),

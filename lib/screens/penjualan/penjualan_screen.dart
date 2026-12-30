@@ -19,10 +19,11 @@ import '../../services/pending_checkout_store.dart';
 import '../../models/cart_item.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/currency_input_formatter.dart';
+import '../../utils/input_validators.dart';
+import '../../utils/url_security.dart';
 import '../login_screen.dart';
 import '../home_screen.dart';
 import '../printer_screen.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../../utils/printer_helper.dart';
 import '../invoice_list_screen.dart';
 import '../sync_queue_screen.dart';
@@ -98,6 +99,10 @@ class _PenjualanScreenState extends ConsumerState<PenjualanScreen>
   bool _kemasanOverrideActive = false;
   String _kemasanSummary = ''; // mis. "1x Box 12 pcs" / "tanpa box"
   bool _kemasanLoading = false;
+
+  // F3-2: Sequence counter untuk mencegah respons _refreshFromApi konkuren
+  // yang datang terlambat menimpa state keranjang yang lebih baru.
+  int _cartRefreshSeq = 0;
 
   // Track pending order yang sedang di-retrieve (null = transaksi baru)
   int? _activePendingOrderID;

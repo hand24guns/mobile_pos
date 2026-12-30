@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../services/petty_cash_service.dart';
 import '../../services/session_service.dart';
 import '../../services/store_service.dart';
+import '../../utils/input_validators.dart';
 
 const Color _navy = Color(0xFF0D1B3E);
 const Color _blue = Color(0xFF2563EB);
@@ -334,11 +335,18 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
   }
 
   Future<void> _pickDate() async {
+    final now = DateTime.now();
+    final earliest = DateTime(now.year, now.month, now.day).subtract(
+      const Duration(days: InputValidators.maxPettyCashBackdateDays),
+    );
+    final initial = _tanggal.isBefore(earliest)
+        ? earliest
+        : (_tanggal.isAfter(now) ? now : _tanggal);
     final picked = await showDatePicker(
       context: context,
-      initialDate: _tanggal,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now(),
+      initialDate: initial,
+      firstDate: earliest,
+      lastDate: now,
     );
     if (picked != null) setState(() => _tanggal = picked);
   }
@@ -363,13 +371,26 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
   }
 
   Future<void> _pickImages() async {
+    final remaining = InputValidators.maxPettyCashPhotos - _images.length;
+    if (remaining <= 0) {
+      _showSnack(
+        'Maksimal ${InputValidators.maxPettyCashPhotos} foto nota per transaksi.',
+      );
+      return;
+    }
+
     final picker = ImagePicker();
     final picked = await picker.pickMultiImage(imageQuality: 80);
     if (picked.isEmpty) return;
 
     const maxSize = 4 * 1024 * 1024; // 4 MB, samakan dengan batas backend
     final valid = <XFile>[];
+    bool truncated = false;
     for (final f in picked) {
+      if (valid.length >= remaining) {
+        truncated = true;
+        break;
+      }
       final size = await f.length();
       if (size > maxSize) {
         _showSnack('File "${f.name}" melebihi 4 MB, dilewati.');
@@ -378,13 +399,20 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
       valid.add(f);
     }
 
+    if (truncated) {
+      _showSnack(
+        'Hanya ${InputValidators.maxPettyCashPhotos} foto nota pertama yang dapat dilampirkan.',
+      );
+    }
+
+    if (!mounted) return;
     setState(() => _images.addAll(valid));
   }
 
   void _removeImage(int index) => setState(() => _images.removeAt(index));
 
   double _parseNominal(String raw) =>
-      double.tryParse(raw.replaceAll(',', '').trim()) ?? 0;
+      PaymentParsing.parseAmount(raw, fallback: 0.0);
 
   String? _validate() {
     if (_tipe == null) return 'Tipe Kas belum dipilih.';
@@ -392,7 +420,22 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
       return 'Nomor dokumen belum ter-generate. Pilih tipe kas terlebih dahulu.';
     }
 
+    final dateErr = InputValidators.validatePettyCashDate(_tanggal);
+    if (dateErr != null) return dateErr;
+
+    final ketErr = InputValidators.validateMaxLength(
+      _keteranganCtrl.text,
+      maxLength: InputValidators.maxTextFieldMedium,
+      fieldLabel: 'Keterangan',
+    );
+    if (ketErr != null) return ketErr;
+
+    if (_images.length > InputValidators.maxPettyCashPhotos) {
+      return 'Maksimal ${InputValidators.maxPettyCashPhotos} foto nota per transaksi.';
+    }
+
     bool hasAnyValid = false;
+    double grandTotal = 0.0;
 
     for (var i = 0; i < _rows.length; i++) {
       final row = _rows[i];
@@ -409,14 +452,29 @@ class _KasKecilEntryScreenState extends State<KasKecilEntryScreen> {
       if (desc.isEmpty) {
         return 'Deskripsi pada baris ke-${i + 1} tidak boleh kosong.';
       }
-      if (nominal <= 0) {
-        return 'Nominal pada baris ke-${i + 1} harus lebih dari 0.';
-      }
+      final descErr = InputValidators.validateMaxLength(
+        desc,
+        maxLength: InputValidators.maxTextFieldMedium,
+        fieldLabel: 'Deskripsi baris ke-${i + 1}',
+      );
+      if (descErr != null) return descErr;
 
+      final nomErr = InputValidators.validatePettyCashNominal(
+        nominal,
+        label: 'Nominal baris ke-${i + 1}',
+      );
+      if (nomErr != null) return nomErr;
+
+      grandTotal += nominal;
       hasAnyValid = true;
     }
 
     if (!hasAnyValid) return 'Tidak ada data kas yang valid untuk disimpan.';
+    final totalErr = InputValidators.validatePettyCashNominal(
+      grandTotal,
+      label: 'Total nominal kas',
+    );
+    if (totalErr != null) return totalErr;
 
     return null;
   }

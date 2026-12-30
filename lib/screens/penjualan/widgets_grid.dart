@@ -44,9 +44,21 @@ class _ProductImageTileState extends State<_ProductImageTile> {
 
   @override
   Widget build(BuildContext context) {
+    final safeImageUrl = UrlSecurity.sanitizeMediaUrl(widget.imageUrl);
+    if (safeImageUrl == null) {
+      return Container(
+        color: Colors.grey.shade200,
+        child: const Icon(
+          Icons.broken_image,
+          color: Colors.grey,
+          size: 28,
+        ),
+      );
+    }
+
     if (kIsWeb) {
       return Image.network(
-        widget.imageUrl,
+        safeImageUrl,
         fit: BoxFit.cover,
         errorBuilder: (_, error, ___) {
           _scheduleRetry();
@@ -76,8 +88,8 @@ class _ProductImageTileState extends State<_ProductImageTile> {
       // Key berubah tiap percobaan → widget dianggap baru oleh Flutter,
       // memaksa CachedNetworkImage benar-benar resolve ulang, bukan
       // mempertahankan state error dari attempt sebelumnya.
-      key: ValueKey('${widget.imageUrl}_$_attempt'),
-      imageUrl: widget.imageUrl,
+      key: ValueKey('${safeImageUrl}_$_attempt'),
+      imageUrl: safeImageUrl,
       cacheManager: productImageCacheManager,
       fit: BoxFit.cover,
       fadeInDuration: const Duration(milliseconds: 200),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/dashboard_service.dart';
+import '../utils/url_security.dart';
 
 class TrialAlertBanner extends StatelessWidget {
   final TrialStatus trialStatus;
@@ -29,31 +30,59 @@ class TrialAlertBanner extends StatelessWidget {
     }
   }
 
-  Future<void> _openWhatsApp(BuildContext context) async {
-    String targetUrl = trialStatus.whatsappUrl;
-    if (targetUrl.isEmpty) {
-      final org = trialStatus.organisasi;
-      final msg = Uri.encodeComponent(
-          'Halo Aibipi, saya ingin berlangganan Aibipi POS.${org.isNotEmpty ? ' Company : $org' : ''}');
-      targetUrl = 'https://wa.me/6282116597095?text=$msg';
+  /// F3-4: Resolusi dan validasi URL WhatsApp dengan whitelist host resmi.
+  /// - Jika server mengirim `whatsapp_url`, WAJIB lolos whitelist (`wa.me` / `api.whatsapp.com`, `https://`).
+  ///   URL di luar daftar ditolak (`null`) dan tidak pernah dibuka.
+  /// - Jika server tidak mengirim `whatsapp_url` (kosong), pakai nomor resmi bawaan.
+  @visibleForTesting
+  static Uri? resolveTrustedWhatsAppUri(TrialStatus status) {
+    final serverUrl = status.whatsappUrl.trim();
+    if (serverUrl.isNotEmpty) {
+      return UrlSecurity.validateWhatsAppUri(serverUrl);
     }
+    final org = status.organisasi.trim();
+    final msg = Uri.encodeComponent(
+      'Halo Aibipi, saya ingin berlangganan Aibipi POS.${org.isNotEmpty ? ' Company : $org' : ''}',
+    );
+    return UrlSecurity.validateWhatsAppUri(
+      'https://wa.me/6282116597095?text=$msg',
+    );
+  }
 
-    final uri = Uri.parse(targetUrl);
+  Future<void> _openWhatsApp(BuildContext context) async {
     try {
+      final uri = resolveTrustedWhatsAppUri(trialStatus);
+      if (uri == null) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Tautan WhatsApp dari server tidak diizinkan. Silakan hubungi 082116597095.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
       final launched =
           await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (!launched && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Tidak dapat membuka WhatsApp. Silakan hubungi 082116597095.'),
+            content: Text(
+              'Tidak dapat membuka WhatsApp. Silakan hubungi 082116597095.',
+            ),
           ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Tidak dapat membuka WhatsApp. Silakan hubungi 082116597095.'),
+            content: Text(
+              'Tidak dapat membuka WhatsApp. Silakan hubungi 082116597095.',
+            ),
           ),
         );
       }

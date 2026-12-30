@@ -1,13 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
+import '../services/device_identity_service.dart';
+import 'input_validators.dart';
+import 'url_security.dart';
 
 // ── Ukuran kertas yang didukung ────────────────────────────────
 //
@@ -49,6 +53,144 @@ enum PrinterPaper {
 class PrinterHelper {
   @visibleForTesting
   static Future<bool> Function(List<int> bytes)? debugWriteBytes;
+
+  @visibleForTesting
+  static Future<bool> Function()? debugIsConnectedOverride;
+
+  @visibleForTesting
+  static Future<bool> Function(String mac)? debugConnectOverride;
+
+  @visibleForTesting
+  static Future<void> Function()? debugDisconnectOverride;
+
+  @visibleForTesting
+  static Future<bool> Function({required bool requestIfNeeded})?
+      debugBluetoothPermissionOverride;
+
+  static String? _activeConnectedMac;
+
+  /// MAC address Bluetooth yang saat ini terhubung melalui [PrinterHelper.connect].
+  static String? get activeConnectedMac => _activeConnectedMac;
+
+  static final RegExp _macPattern =
+      RegExp(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$');
+
+  /// F3-5: Validasi format alamat MAC Bluetooth (`AA:BB:CC:DD:EE:FF`).
+  static bool isValidMacAddress(String? mac) {
+    final cleaned = (mac ?? '').trim();
+    return cleaned.isNotEmpty && _macPattern.hasMatch(cleaned);
+  }
+
+  /// F3-5: Reset state test & hook internal [PrinterHelper].
+  @visibleForTesting
+  static void resetTestHooks() {
+    debugWriteBytes = null;
+    debugIsConnectedOverride = null;
+    debugConnectOverride = null;
+    debugDisconnectOverride = null;
+    debugBluetoothPermissionOverride = null;
+    _activeConnectedMac = null;
+  }
+
+  /// F3-5: Cek/minta izin Bluetooth secara aman mengikuti versi Android SDK.
+  /// - Android <= 11 (SDK <= 30): `BLUETOOTH`/`BLUETOOTH_ADMIN` adalah izin
+  ///   install-time; TIDAK meminta `ACCESS_FINE/COARSE_LOCATION` untuk
+  ///   membaca daftar paired devices (`bondedDevices`) atau RFCOMM print.
+  /// - Android 12+ (SDK >= 31): hanya meminta `Permission.bluetoothConnect`
+  ///   (izin "Perangkat Terdekat" yang dibutuhkan `print_bluetooth_thermal`).
+  static Future<bool> ensureBluetoothPermissions({
+    bool requestIfNeeded = true,
+    int? sdkIntOverride,
+    Future<PermissionStatus> Function()? bluetoothConnectStatusOverride,
+    Future<PermissionStatus> Function()? bluetoothConnectRequestOverride,
+  }) async {
+    final permOverride = debugBluetoothPermissionOverride;
+    if (permOverride != null) {
+      return permOverride(requestIfNeeded: requestIfNeeded);
+    }
+
+    if (sdkIntOverride == null && (kIsWeb || !Platform.isAndroid)) {
+      return true;
+    }
+
+    final int? sdkInt =
+        sdkIntOverride ?? (await DeviceIdentityService.getIdentity()).androidSdkInt;
+
+    // Android <= 11 (API <= 30): tidak perlu runtime permission lokasi / Nearby Devices
+    if (sdkInt != null && sdkInt <= 30) {
+      return true;
+    }
+
+    // Android 12+ (API >= 31) atau fallback saat SDK tidak terbaca:
+    // permission_handler otomatis mengembalikan granted pada API < 31 untuk bluetoothConnect.
+    try {
+      final status = bluetoothConnectStatusOverride != null
+          ? await bluetoothConnectStatusOverride()
+          : await Permission.bluetoothConnect.status;
+      if (status.isGranted) return true;
+      if (!requestIfNeeded) return false;
+      final requested = bluetoothConnectRequestOverride != null
+          ? await bluetoothConnectRequestOverride()
+          : await Permission.bluetoothConnect.request();
+      return requested.isGranted;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// F3-5: Pastikan printer terhubung KHUSUS ke printer yang dipilih & tersimpan
+  /// di `SharedPreferences` (`printer_mac`), sehingga struk tidak pernah terkirim
+  /// ke perangkat Bluetooth lain yang tidak terkonfigurasi.
+  static Future<({bool connected, String? errorMessage, String? mac})>
+      ensureSavedPrinterConnected({bool requestPermission = true}) async {
+    final hasPerm = await ensureBluetoothPermissions(
+      requestIfNeeded: requestPermission,
+    );
+    if (!hasPerm) {
+      return (
+        connected: false,
+        errorMessage:
+            'Izin Bluetooth (Perangkat Terdekat) belum diizinkan. Buka Pengaturan Aplikasi untuk mengaktifkan.',
+        mac: null,
+      );
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final savedMac = (prefs.getString('printer_mac') ?? '').trim();
+    if (!isValidMacAddress(savedMac)) {
+      return (
+        connected: false,
+        errorMessage:
+            'Belum ada printer yang dipilih. Buka menu Pengaturan Printer terlebih dahulu.',
+        mac: null,
+      );
+    }
+
+    final alreadyConn = await isConnected();
+    if (alreadyConn &&
+        _activeConnectedMac != null &&
+        _activeConnectedMac!.toUpperCase() == savedMac.toUpperCase()) {
+      return (connected: true, errorMessage: null, mac: savedMac);
+    }
+
+    // Jika sedang terhubung ke perangkat lain atau perangkat tidak teridentifikasi,
+    // putuskan dulu agar struk hanya terkirim ke printer terpilih.
+    if (alreadyConn) {
+      await disconnect();
+    }
+
+    final ok = await connect(savedMac);
+    if (!ok) {
+      return (
+        connected: false,
+        errorMessage:
+            'Gagal menghubungkan ke printer terpilih ($savedMac). Periksa koneksi Bluetooth printer.',
+        mac: savedMac,
+      );
+    }
+
+    return (connected: true, errorMessage: null, mac: savedMac);
+  }
 
   static Future<bool> _writeBytes(List<int> bytes) {
     final override = debugWriteBytes;
@@ -186,8 +328,12 @@ class PrinterHelper {
     required String logoUrl,
   }) async {
     try {
+      // F3-4: Sanitasi nama file (cegah path traversal) & validasi whitelist host URL
+      final safeName = UrlSecurity.sanitizeSafeFileName(logoFileName);
+      if (safeName == null) return null;
+
       final dir = await getApplicationDocumentsDirectory();
-      final localPath = '${dir.path}/logos/$logoFileName';
+      final localPath = '${dir.path}/logos/$safeName';
       final localFile = File(localPath);
 
       Uint8List imageBytes;
@@ -196,11 +342,18 @@ class PrinterHelper {
         // ── Pakai file lokal (cache) ──────────────────────────
         imageBytes = await localFile.readAsBytes();
       } else {
-        // ── Download dari server ──────────────────────────────
+        // ── Download dari server (wajib lolos whitelist host HTTPS) ──
+        final safeUri = UrlSecurity.validateMediaUri(logoUrl);
+        if (safeUri == null) return null;
+
         final response = await http
-            .get(Uri.parse(logoUrl))
+            .get(safeUri)
             .timeout(const Duration(seconds: 8));
-        if (response.statusCode != 200) return null;
+        if (response.statusCode != 200 ||
+            response.bodyBytes.isEmpty ||
+            response.bodyBytes.length > UrlSecurity.maxLogoDownloadBytes) {
+          return null;
+        }
 
         imageBytes = response.bodyBytes;
 
@@ -240,9 +393,12 @@ class PrinterHelper {
 
   // ── Scan device bluetooth yang tersedia ─────────────────────
   static Future<List<BluetoothInfo>> scanDevices() async {
-    bool isConnected = await PrintBluetoothThermal.connectionStatus;
-    if (isConnected) {
-      await PrintBluetoothThermal.disconnect;
+    final granted = await ensureBluetoothPermissions(requestIfNeeded: true);
+    if (!granted) return [];
+
+    final connected = await isConnected();
+    if (connected) {
+      await disconnect();
     }
     List<BluetoothInfo> devices = await PrintBluetoothThermal.pairedBluetooths;
     return devices;
@@ -250,19 +406,50 @@ class PrinterHelper {
 
   // ── Connect ke printer ───────────────────────────────────────
   static Future<bool> connect(String macAddress) async {
-    bool result =
-        await PrintBluetoothThermal.connect(macPrinterAddress: macAddress);
+    final cleanMac = macAddress.trim();
+    if (!isValidMacAddress(cleanMac)) return false;
+
+    final granted = await ensureBluetoothPermissions(requestIfNeeded: true);
+    if (!granted) return false;
+
+    final override = debugConnectOverride;
+    final bool result = override != null
+        ? await override(cleanMac)
+        : await PrintBluetoothThermal.connect(macPrinterAddress: cleanMac);
+    if (result) {
+      _activeConnectedMac = cleanMac.toUpperCase();
+    }
     return result;
   }
 
   // ── Disconnect ───────────────────────────────────────────────
   static Future<void> disconnect() async {
+    _activeConnectedMac = null;
+    final override = debugDisconnectOverride;
+    if (override != null) {
+      await override();
+      return;
+    }
+    final granted = await ensureBluetoothPermissions(requestIfNeeded: false);
+    if (!granted) return;
     await PrintBluetoothThermal.disconnect;
   }
 
   // ── Cek status koneksi ───────────────────────────────────────
   static Future<bool> isConnected() async {
-    return await PrintBluetoothThermal.connectionStatus;
+    final override = debugIsConnectedOverride;
+    if (override != null) return override();
+
+    // F3-5: Jangan panggil PrintBluetoothThermal.connectionStatus di Android 12+
+    // bila BLUETOOTH_CONNECT belum diberikan (plugin native akan menggantung).
+    final granted = await ensureBluetoothPermissions(requestIfNeeded: false);
+    if (!granted) return false;
+
+    final connected = await PrintBluetoothThermal.connectionStatus;
+    if (!connected) {
+      _activeConnectedMac = null;
+    }
+    return connected;
   }
 
   // ── Print tes lebar kertas ───────────────────────────────────
@@ -629,9 +816,8 @@ class PrinterHelper {
       ),
     ]);
 
-    // ── Kembali — hanya untuk pembayaran tunai ───────────────────
-    final isCash = caraBayar.toLowerCase().contains('cash') ||
-        caraBayar.toLowerCase().contains('tunai');
+    // ── Kembali — hanya untuk pembayaran tunai (F3-2: tolak Non Tunai/Cashless) ──
+    final isCash = PaymentParsing.isCashPaymentName(caraBayar);
 
     if (isCash) {
       bytes += generator.row([

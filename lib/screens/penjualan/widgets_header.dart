@@ -18,14 +18,16 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       return;
     }
     if (val == null) return;
-    ref.read(penjualanProvider.notifier).setSalesTipe(val);
+    final stateBefore = ref.read(penjualanProvider);
+    final prevSalesTipeId = stateBefore.salesTipeID;
+    if (val == prevSalesTipeId) return;
 
-    final state = ref.read(penjualanProvider);
     if (_isOfflineFirstMode) {
+      ref.read(penjualanProvider.notifier).setSalesTipe(val);
       await _runCartMutation(() async {
         final localRes = await LocalCartRepository.changeChannel(
-          storeId: state.storeID,
-          organisasiId: state.organisasiID,
+          storeId: stateBefore.storeID,
+          organisasiId: stateBefore.organisasiID,
           salesTipeId: val,
         );
         if (localRes.snapshot != null) {
@@ -43,36 +45,58 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       return;
     }
 
-    if (state.items.isNotEmpty) {
+    // F3-2: Jangan ubah state channel secara permanen sebelum recalculateChannel
+    // sukses — jika gagal, kembalikan ke channel lama agar UI & server konsisten.
+    if (stateBefore.items.isNotEmpty) {
+      bool updatedOk = false;
       await _runCartMutation(() async {
         try {
           final chRes = await CartService.recalculateChannel(
-            number: state.number,
+            number: stateBefore.number,
             salesTipeId: val,
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
+            storeId: stateBefore.storeID,
+            organisasiId: stateBefore.organisasiID,
             deviceToken: _deviceToken,
             voucher: _activeVoucher,
-            memberId: state.memberID ?? 0,
+            memberId: stateBefore.memberID ?? 0,
           );
+          if (!PaymentParsing.isSuccessFlag(chRes['success'])) {
+            await _showErrorAlert(
+              chRes['message']?.toString().isNotEmpty == true
+                  ? chRes['message'].toString()
+                  : 'Gagal update harga channel — channel sebelumnya dipertahankan.',
+              title: 'Gagal Ganti Channel',
+            );
+            return;
+          }
+          ref.read(penjualanProvider.notifier).setSalesTipe(val);
+          final updatedState = ref.read(penjualanProvider);
           final voucherWarning = await _syncVoucherAfterMutation(
             chRes,
-            state,
+            updatedState,
             forceRecalculate: !chRes.containsKey('voucher_valid') &&
-                (_activeVoucher.isNotEmpty || (state.memberID ?? 0) > 0),
+                (_activeVoucher.isNotEmpty || (updatedState.memberID ?? 0) > 0),
           );
           await _refreshFromApi();
           final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
           if (finalWarning != null) {
             await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
           }
+          updatedOk = true;
         } catch (_) {
+          ref.read(penjualanProvider.notifier).setSalesTipe(prevSalesTipeId);
           await _showErrorAlert(
-            'Gagal update harga channel — silakan coba ganti channel lagi.',
+            'Gagal update harga channel — channel sebelumnya dipertahankan.',
             title: 'Gagal Ganti Channel',
           );
         }
       });
+      if (!updatedOk) {
+        _focusSku();
+        return;
+      }
+    } else {
+      ref.read(penjualanProvider.notifier).setSalesTipe(val);
     }
     _loadImageProducts();
     _focusSku();
@@ -89,16 +113,21 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       _showUnverifiedLockReminder();
       return;
     }
-    _memberController.clear();
-    ref.read(penjualanProvider.notifier).setMember(null, '');
+    final stateBefore = ref.read(penjualanProvider);
+    final prevMemberId = stateBefore.memberID;
+    final prevMemberNama = stateBefore.memberNama;
+    final prevMemberEmail = stateBefore.memberEmail;
+    final prevMemberPoints = stateBefore.memberPoints;
+    final prevMemberText = _memberController.text;
 
-    final state = ref.read(penjualanProvider);
     if (_isOfflineFirstMode) {
+      _memberController.clear();
+      ref.read(penjualanProvider.notifier).setMember(null, '');
       await _runCartMutation(() async {
         final localRes = await LocalCartRepository.setMember(
-          storeId: state.storeID,
-          organisasiId: state.organisasiID,
-          salesTipeId: state.salesTipeID,
+          storeId: stateBefore.storeID,
+          organisasiId: stateBefore.organisasiID,
+          salesTipeId: stateBefore.salesTipeID,
           memberId: null,
         );
         if (localRes.snapshot != null) {
@@ -115,27 +144,52 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       return;
     }
 
-    if (state.items.isNotEmpty || state.loyaltyActive) {
+    // F3-2: Jalankan recalculate dulu saat ada item sebelum commit perubahan member
+    if (stateBefore.items.isNotEmpty || stateBefore.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
-        if (state.items.isNotEmpty) {
+        if (stateBefore.items.isNotEmpty) {
           final recalcRes = await CartService.recalculate(
-            number: state.number,
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
+            number: stateBefore.number,
+            storeId: stateBefore.storeID,
+            organisasiId: stateBefore.organisasiID,
             memberId: 0,
             voucher: _activeVoucher,
             deviceToken: _deviceToken,
-            salesTipeId: state.salesTipeID,
+            salesTipeId: stateBefore.salesTipeID,
           );
+          if (!PaymentParsing.isSuccessFlag(recalcRes['success'])) {
+            await _showErrorAlert(
+              recalcRes['message']?.toString().isNotEmpty == true
+                  ? recalcRes['message'].toString()
+                  : 'Gagal menghapus member dari keranjang. Member sebelumnya dipertahankan.',
+              title: 'Gagal Hapus Member',
+            );
+            return;
+          }
           voucherWarning = _consumeVoucherValidResult(recalcRes);
         }
-        await _refreshFromApi();
+        _memberController.clear();
+        ref.read(penjualanProvider.notifier).setMember(null, '');
+        final refreshed = await _refreshFromApi();
+        if (!refreshed && stateBefore.items.isEmpty) {
+          _memberController.text = prevMemberText;
+          ref.read(penjualanProvider.notifier).setMember(
+                prevMemberId,
+                prevMemberNama,
+                memberEmail: prevMemberEmail,
+                initialPoints: prevMemberPoints,
+              );
+          return;
+        }
         final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
         if (finalWarning != null) {
           await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
         }
       });
+    } else {
+      _memberController.clear();
+      ref.read(penjualanProvider.notifier).setMember(null, '');
     }
     _focusSku();
   }
@@ -145,28 +199,28 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       _showUnverifiedLockReminder();
       return;
     }
-    final id = int.parse(m['dim_bp_id'].toString());
+    final id = PaymentParsing.parseIntSafe(m['dim_bp_id']);
+    if (id <= 0) return;
     final nama = (m['nama'] ?? '').toString();
     final telp = (m['telp'] ?? '').toString();
     final emailMasked =
         (m['email_masked'] ?? m['email'] ?? '').toString().trim();
     final pts = (m['point'] as num?)?.toInt() ?? 0;
 
-    _memberController.text = '$nama - $telp';
-    ref.read(penjualanProvider.notifier).setMember(
-          id,
-          nama,
-          memberEmail: emailMasked,
-          initialPoints: pts,
-        );
-
-    final state = ref.read(penjualanProvider);
+    final stateBefore = ref.read(penjualanProvider);
     if (_isOfflineFirstMode) {
+      _memberController.text = '$nama - $telp';
+      ref.read(penjualanProvider.notifier).setMember(
+            id,
+            nama,
+            memberEmail: emailMasked,
+            initialPoints: pts,
+          );
       await _runCartMutation(() async {
         final localRes = await LocalCartRepository.setMember(
-          storeId: state.storeID,
-          organisasiId: state.organisasiID,
-          salesTipeId: state.salesTipeID,
+          storeId: stateBefore.storeID,
+          organisasiId: stateBefore.organisasiID,
+          salesTipeId: stateBefore.salesTipeID,
           memberId: id,
           nama: nama,
           telp: telp,
@@ -188,27 +242,52 @@ extension PenjualanHeaderWidgetsX on _PenjualanScreenState {
       return;
     }
 
-    if (state.items.isNotEmpty || state.loyaltyActive) {
+    // F3-2: Jangan ubah state member sebelum recalculation server sukses
+    if (stateBefore.items.isNotEmpty || stateBefore.loyaltyActive) {
       await _runCartMutation(() async {
         String? voucherWarning;
-        if (state.items.isNotEmpty) {
+        if (stateBefore.items.isNotEmpty) {
           final recalcRes = await CartService.recalculate(
-            number: state.number,
-            storeId: state.storeID,
-            organisasiId: state.organisasiID,
+            number: stateBefore.number,
+            storeId: stateBefore.storeID,
+            organisasiId: stateBefore.organisasiID,
             memberId: id,
             voucher: _activeVoucher,
             deviceToken: _deviceToken,
-            salesTipeId: state.salesTipeID,
+            salesTipeId: stateBefore.salesTipeID,
           );
+          if (!PaymentParsing.isSuccessFlag(recalcRes['success'])) {
+            await _showErrorAlert(
+              recalcRes['message']?.toString().isNotEmpty == true
+                  ? recalcRes['message'].toString()
+                  : 'Gagal menerapkan diskon member. Coba pilih member lagi.',
+              title: 'Gagal Pilih Member',
+            );
+            return;
+          }
           voucherWarning = _consumeVoucherValidResult(recalcRes);
         }
+        _memberController.text = '$nama - $telp';
+        ref.read(penjualanProvider.notifier).setMember(
+              id,
+              nama,
+              memberEmail: emailMasked,
+              initialPoints: pts,
+            );
         await _refreshFromApi();
         final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
         if (finalWarning != null) {
           await _showWarningAlert(finalWarning, title: 'Voucher Dilepas');
         }
       });
+    } else {
+      _memberController.text = '$nama - $telp';
+      ref.read(penjualanProvider.notifier).setMember(
+            id,
+            nama,
+            memberEmail: emailMasked,
+            initialPoints: pts,
+          );
     }
     _focusSku();
   }

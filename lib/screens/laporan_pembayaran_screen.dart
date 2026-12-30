@@ -237,7 +237,20 @@ class _LaporanPembayaranScreenState
     }
 
     if (storeIdsParam.isEmpty) {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _rows = [];
+          _totalFreq = 0;
+          _totalAmount = 0;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('Akun belum memiliki akses outlet.'),
+            backgroundColor: Colors.orange[800],
+          ),
+        );
+      }
       return;
     }
 
@@ -252,16 +265,29 @@ class _LaporanPembayaranScreenState
 
       if (!mounted) return;
 
+      if (!result.success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.message ?? 'Gagal memuat laporan pembayaran.',
+            ),
+            backgroundColor: Colors.red[700],
+          ),
+        );
+        return;
+      }
+
       setState(() {
         _rows = result.rows;
         _totalFreq = result.totalFrequency;
         _totalAmount = result.totalAmount;
       });
     } catch (e) {
+      debugPrint('[LaporanPembayaranScreen._fetchData] error: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Gagal memuat data: $e'),
+            content: const Text('Gagal memuat data laporan pembayaran.'),
             backgroundColor: Colors.red[700],
           ),
         );

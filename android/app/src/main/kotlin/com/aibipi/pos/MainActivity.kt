@@ -30,7 +30,8 @@ class MainActivity : FlutterActivity() {
                             "android_id" to androidId,
                             "device_name" to deviceName,
                             "manufacturer" to manufacturer,
-                            "model" to model
+                            "model" to model,
+                            "sdk_int" to Build.VERSION.SDK_INT
                         )
                     )
                 }

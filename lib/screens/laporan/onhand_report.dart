@@ -27,11 +27,15 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
   List<Map<String, dynamic>> _stores = []; // [{id, nama}]
   int? _selectedStore;
   bool _loadingData = false;
+  bool _loadingMore = false;
   bool _hasLoadedOnce = false;
   List<dynamic> _rows = [];
   Map<String, dynamic> _summary = {};
   Map<String, dynamic>? _zonaInfo;
   String? _error;
+  int _page = 1;
+  bool _hasMore = false;
+  static const int _pageSize = 100;
 
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
@@ -54,6 +58,16 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
   }
 
   Future<void> _init() async {
+    // F3-3: User tanpa akses outlet tidak boleh mengirim store_id=0 ke backend
+    if (widget.outlets.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _error = 'Akun belum memiliki akses outlet.';
+          _hasLoadedOnce = true;
+        });
+      }
+      return;
+    }
     if (_singleStore) {
       _selectedStore = widget.outlets.first;
     }
@@ -89,39 +103,68 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
     }
   }
 
-  Future<void> _loadOnhand() async {
-    // _selectedStore == null berarti mode "semua store" (khusus user dengan
-    // akses >1 store) — dikirim sebagai store_id=0, backend yang
-    // menafsirkan itu sebagai agregasi total dari semua store yang bisa
-    // diakses user ini.
+  Future<void> _loadOnhand({bool append = false}) async {
+    if (widget.outlets.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _error = 'Akun belum memiliki akses outlet.';
+          _loadingData = false;
+        });
+      }
+      return;
+    }
     if (!mounted) return;
-    setState(() {
-      _loadingData = true;
-      _error = null;
-    });
+    if (append) {
+      if (_loadingMore || !_hasMore) return;
+      setState(() => _loadingMore = true);
+    } else {
+      setState(() {
+        _loadingData = true;
+        _error = null;
+        _page = 1;
+        _hasMore = false;
+      });
+    }
+
+    final targetPage = append ? (_page + 1) : 1;
 
     try {
       final res = await ReportService.getOnhandReport(
         storeId: _selectedStore,
+        page: targetPage,
+        perPage: _pageSize,
       );
 
       if (!mounted) return;
       if (res.success) {
         setState(() {
-          _rows = res.items;
+          if (append) {
+            _rows = [..._rows, ...res.items];
+          } else {
+            _rows = res.items;
+          }
           _summary = res.summary;
           _zonaInfo = res.zona;
+          _page = targetPage;
+          _hasMore = res.pagination?.hasMore ?? false;
           _hasLoadedOnce = true;
         });
-      } else {
+      } else if (!append) {
         setState(() {
           _error = res.message ?? 'Gagal memuat data onhand';
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _error = 'Gagal terhubung ke server');
+      if (mounted && !append) {
+        setState(() => _error = 'Gagal terhubung ke server');
+      }
     } finally {
-      if (mounted) setState(() => _loadingData = false);
+      if (mounted) {
+        setState(() {
+          _loadingData = false;
+          _loadingMore = false;
+        });
+      }
     }
   }
 
@@ -567,16 +610,45 @@ class _OnhandReportScreenState extends State<OnhandReportScreen> {
       );
     }
 
+    final showLoadMore = _hasMore && _searchQuery.isEmpty;
     return RefreshIndicator(
       color: _blue,
-      onRefresh: _loadOnhand,
+      onRefresh: () => _loadOnhand(append: false),
       child: ListView.separated(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.all(compact ? 8 : 16),
-        itemCount: filtered.length,
+        itemCount: filtered.length + (showLoadMore ? 1 : 0),
         separatorBuilder: (_, __) => SizedBox(height: compact ? 6 : 10),
-        itemBuilder: (context, i) =>
-            _buildRowCard(filtered[i] as Map<String, dynamic>, i, compact),
+        itemBuilder: (context, i) {
+          if (showLoadMore && i == filtered.length) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: OutlinedButton.icon(
+                  onPressed:
+                      _loadingMore ? null : () => _loadOnhand(append: true),
+                  icon: _loadingMore
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.expand_more_rounded),
+                  label: Text(
+                    _loadingMore
+                        ? 'Memuat...'
+                        : 'Muat Lebih Banyak (${_rows.length} dimuat)',
+                  ),
+                ),
+              ),
+            );
+          }
+          return _buildRowCard(
+            filtered[i] as Map<String, dynamic>,
+            i,
+            compact,
+          );
+        },
       ),
     );
   }

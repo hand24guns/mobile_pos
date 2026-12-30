@@ -90,6 +90,18 @@ class _ChannelTerjualReportScreenState
         }
       } catch (_) {}
     }
+    // F3-3: User tanpa akses outlet tidak boleh mengirim store_id=0 ke backend
+    if (widget.outlets.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _selectedStore = null;
+          _error = 'Akun belum memiliki akses outlet.';
+          _hasLoadedOnce = true;
+        });
+      }
+      return;
+    }
+
     // Single store: langsung pakai store itu. Multi store: default ke
     // 0 ("Semua Store") supaya laporan agregat langsung tampil tanpa
     // user harus pilih store dulu.
@@ -117,7 +129,15 @@ class _ChannelTerjualReportScreenState
   }
 
   Future<void> _loadChannelTerjual() async {
-    if (_selectedStore == null) return;
+    if (widget.outlets.isEmpty || _selectedStore == null) {
+      if (mounted) {
+        setState(() {
+          _error = 'Akun belum memiliki akses outlet.';
+          _loadingData = false;
+        });
+      }
+      return;
+    }
     if (!mounted) return;
     setState(() {
       _loadingData = true;
@@ -204,6 +224,19 @@ class _ChannelTerjualReportScreenState
       ),
     );
     if (picked != null) {
+      if (picked.end.difference(picked.start).inDays > 93) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Rentang laporan maksimal 93 hari (3 bulan) agar pemuatan tetap cepat.',
+              ),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
+        return;
+      }
       setState(() {
         _startDate = picked.start;
         _endDate = picked.end;

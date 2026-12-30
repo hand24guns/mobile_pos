@@ -133,7 +133,10 @@ class _PackageDialogState extends State<PackageDialog> {
 
   // ── Helpers ─────────────────────────────────────────────────
 
-  double get _basePrice => _toDouble(widget.packageData['hpj']);
+  double get _basePrice {
+    final p = _toDouble(widget.packageData['hpj']);
+    return p < 0 ? 0.0 : p;
+  }
 
   double get _addonTotal {
     double total = 0;
@@ -148,26 +151,34 @@ class _PackageDialogState extends State<PackageDialog> {
                 (i) => i['m_package_addon_id'] == selectedId,
                 orElse: () => null,
               );
-          if (item != null) total += _toDouble(item['harga_tambah']);
+          if (item != null) {
+            final add = _toDouble(item['harga_tambah']);
+            if (add > 0) total += add;
+          }
         }
       } else {
         for (final item in items) {
           final id = item['m_package_addon_id'] as int;
           if (_selectedMultiple.contains(id)) {
-            total += _toDouble(item['harga_tambah']);
+            final add = _toDouble(item['harga_tambah']);
+            if (add > 0) total += add;
           }
         }
       }
     });
-    return total;
+    return total < 0 ? 0.0 : total;
   }
 
-  double get _totalHarga => _basePrice + _addonTotal;
+  double get _totalHarga => (_basePrice + _addonTotal).clamp(0.0, double.infinity);
 
   double _toDouble(dynamic val) {
     if (val == null) return 0.0;
-    if (val is num) return val.toDouble();
-    return double.tryParse(val.toString()) ?? 0.0;
+    if (val is num) {
+      final d = val.toDouble();
+      return (d.isNaN || d.isInfinite) ? 0.0 : d;
+    }
+    final parsed = double.tryParse(val.toString()) ?? 0.0;
+    return (parsed.isNaN || parsed.isInfinite) ? 0.0 : parsed;
   }
 
   List get _isianList => (widget.packageData['isian'] as List?) ?? [];

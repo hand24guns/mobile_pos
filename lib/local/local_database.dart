@@ -13,7 +13,11 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   static const String dbFileName = 'mobile_pos_offline.db';
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
+
+  /// F3-8: TTL cache member lokal (7 hari) & retensi log notif `sent` (7 hari).
+  static const int memberCacheTtlDays = 7;
+  static const int sentNotifRetentionDays = 7;
 
   Database? _db;
   Future<Database?>? _initFuture;
@@ -57,6 +61,7 @@ class LocalDatabase {
           await createSchemaV1(db);
           await upgradeV1ToV2(db);
           await upgradeV2ToV3(db);
+          await upgradeV3ToV4(db);
         },
         onUpgrade: (Database db, int oldVersion, int newVersion) async {
           if (oldVersion < 2) {
@@ -64,6 +69,9 @@ class LocalDatabase {
           }
           if (oldVersion < 3) {
             await upgradeV2ToV3(db);
+          }
+          if (oldVersion < 4) {
+            await upgradeV3ToV4(db);
           }
         },
       );
@@ -962,11 +970,139 @@ class LocalDatabase {
     }
   }
 
-  /// Helper untuk inisialisasi schema penuh (v1 + v2 + v3) di unit test (`sqflite_common_ffi`).
+  /// Migrasi aditif v3 → v4 (Fase 3A — F3-2):
+  /// - Tambah kolom `is_cash` pada `local_cara_bayar` (-1 = belum diketahui/legacy,
+  ///   0 = non-tunai, 1 = tunai) agar deteksi tunai offline memakai flag server.
+  static Future<void> upgradeV3ToV4(Database db) async {
+    Future<void> addColumnIfMissing(
+      String table,
+      String column,
+      String ddlType,
+    ) async {
+      final info = await db.rawQuery('PRAGMA table_info($table)');
+      final exists = info.any((r) => r['name'] == column);
+      if (!exists) {
+        await db.execute('ALTER TABLE $table ADD COLUMN $column $ddlType');
+      }
+    }
+
+    await addColumnIfMissing(
+      'local_cara_bayar',
+      'is_cash',
+      'INTEGER NOT NULL DEFAULT -1',
+    );
+  }
+
+  /// Helper untuk inisialisasi schema penuh (v1..v4) di unit test (`sqflite_common_ffi`).
   static Future<void> createLatestSchema(Database db) async {
     await createSchemaV1(db);
     await upgradeV1ToV2(db);
     await upgradeV2ToV3(db);
+    await upgradeV3ToV4(db);
+  }
+
+  /// F3-8: Pengurangan PII lokal berkala (tanpa SQLCipher, aman upgrade in-place):
+  /// 1. Hapus baris `local_members` yang melewati TTL [memberCacheTtlDays] (7 hari).
+  /// 2. Kosongkan `payload_json`, `member_telp`, dan `member_email` pada
+  ///    `local_invoices` yang sudah berstatus `synced`/`synced_with_warning`
+  ///    (reprint memakai `local_invoice_items`, tidak butuh payload mentah).
+  /// 3. Kosongkan `recipient` & `payload_json` pada `local_notification_queue`
+  ///    berstatus `sent` dan hapus baris `sent` yang lebih tua dari 7 hari.
+  /// 4. Hapus baris `local_strict_pending` yang sudah selesai (`status <> 'sending'`)
+  ///    atau kedaluwarsa > 7 hari.
+  ///
+  /// TIDAK PERNAH menyentuh transaksi belum sync (`pending`/`syncing`/`failed_*`/
+  /// `quarantined`) maupun antrean notifikasi/print yang masih `queued`.
+  static Future<Map<String, int>> pruneLocalPii(
+    Database db, {
+    int? nowMsOverride,
+  }) async {
+    final nowMs = nowMsOverride ?? DateTime.now().millisecondsSinceEpoch;
+    final memberCutoffMs =
+        nowMs - const Duration(days: memberCacheTtlDays).inMilliseconds;
+    final sentNotifCutoffMs =
+        nowMs - const Duration(days: sentNotifRetentionDays).inMilliseconds;
+
+    int expiredMembers = 0;
+    int scrubbedInvoices = 0;
+    int scrubbedNotifs = 0;
+    int deletedSentNotifs = 0;
+    int deletedStrict = 0;
+
+    try {
+      expiredMembers = await db.delete(
+        'local_members',
+        where: 'synced_at > 0 AND synced_at < ?',
+        whereArgs: [memberCutoffMs],
+      );
+    } catch (e) {
+      debugPrint('[LocalDatabase] pruneLocalPii local_members skipped: $e');
+    }
+
+    try {
+      scrubbedInvoices = await db.rawUpdate('''
+        UPDATE local_invoices
+        SET payload_json = NULL,
+            member_telp = '',
+            member_email = ''
+        WHERE sync_status IN ('synced', 'synced_with_warning')
+          AND (
+            payload_json IS NOT NULL
+            OR member_telp <> ''
+            OR member_email <> ''
+          )
+      ''');
+    } catch (e) {
+      debugPrint('[LocalDatabase] pruneLocalPii local_invoices skipped: $e');
+    }
+
+    try {
+      scrubbedNotifs = await db.rawUpdate('''
+        UPDATE local_notification_queue
+        SET recipient = '',
+            payload_json = NULL
+        WHERE status = 'sent'
+          AND (recipient <> '' OR payload_json IS NOT NULL)
+      ''');
+      deletedSentNotifs = await db.delete(
+        'local_notification_queue',
+        where: "status = 'sent' AND updated_at < ?",
+        whereArgs: [sentNotifCutoffMs],
+      );
+    } catch (e) {
+      debugPrint('[LocalDatabase] pruneLocalPii notif_queue skipped: $e');
+    }
+
+    try {
+      deletedStrict = await db.delete(
+        'local_strict_pending',
+        where: "status <> 'sending' OR updated_at < ?",
+        whereArgs: [sentNotifCutoffMs],
+      );
+    } catch (e) {
+      debugPrint('[LocalDatabase] pruneLocalPii strict_pending skipped: $e');
+    }
+
+    return {
+      'expired_members': expiredMembers,
+      'scrubbed_invoices': scrubbedInvoices,
+      'scrubbed_notifs': scrubbedNotifs,
+      'deleted_sent_notifs': deletedSentNotifs,
+      'deleted_strict': deletedStrict,
+    };
+  }
+
+  /// F3-8: Bersihkan cache PII member & payload transaksi yang sudah tersinkron
+  /// saat kasir logout — TANPA menghapus antrean transaksi offline belum sync.
+  Future<void> purgeNonQueueMemberPiiOnLogout() async {
+    try {
+      final db = databaseOrNull ?? await ensureInitialized();
+      if (db == null) return;
+      await db.delete('local_members');
+      await pruneLocalPii(db);
+    } catch (e) {
+      debugPrint('[LocalDatabase] purgeNonQueueMemberPiiOnLogout skipped: $e');
+    }
   }
 
   /// Helper key-value untuk `local_app_meta` (aman dipanggil walau DB belum siap).

@@ -40,11 +40,19 @@ extension PenjualanCartX on _PenjualanScreenState {
         salesTipeId: state.salesTipeID,
       );
 
-      final kemasanWasReset =
-          delRes['success'] == true && _consumeKemasanReset(delRes);
-      final voucherWarning = delRes['success'] == true
-          ? await _syncVoucherAfterMutation(delRes, state)
-          : null;
+      // F3-2: Jangan telan gagal hapus item; tampilkan error yang jelas
+      if (!PaymentParsing.isSuccessFlag(delRes['success'])) {
+        await _showErrorAlert(
+          delRes['message']?.toString().isNotEmpty == true
+              ? delRes['message'].toString()
+              : 'Gagal menghapus item dari keranjang. Periksa koneksi lalu coba lagi.',
+          title: 'Gagal Hapus Item',
+        );
+        return;
+      }
+
+      final kemasanWasReset = _consumeKemasanReset(delRes);
+      final voucherWarning = await _syncVoucherAfterMutation(delRes, state);
       await _refreshFromApi();
       final finalWarning = voucherWarning ?? _clearVoucherIfNoPaidItems();
       if (finalWarning != null) {
@@ -506,12 +514,21 @@ extension PenjualanCartX on _PenjualanScreenState {
         return;
       }
 
-      await CartService.resetDiscount(
+      // F3-2: Jangan telan gagal lepas voucher; pastikan server berhasil
+      // reset & recalculate sebelum mengosongkan _activeVoucher di UI.
+      final resetOk = await CartService.resetDiscount(
         number: state.number,
         deviceToken: _deviceToken,
       );
+      if (!resetOk) {
+        await _showErrorAlert(
+          'Gagal melepas voucher di server. Periksa koneksi lalu coba lagi.',
+          title: 'Gagal Lepas Voucher',
+        );
+        return;
+      }
 
-      await CartService.recalculate(
+      final recalcRes = await CartService.recalculate(
         number: state.number,
         storeId: state.storeID,
         organisasiId: state.organisasiID,
@@ -520,6 +537,15 @@ extension PenjualanCartX on _PenjualanScreenState {
         deviceToken: _deviceToken,
         salesTipeId: state.salesTipeID,
       );
+      if (!PaymentParsing.isSuccessFlag(recalcRes['success'])) {
+        await _showErrorAlert(
+          recalcRes['message']?.toString().isNotEmpty == true
+              ? recalcRes['message'].toString()
+              : 'Gagal menghitung ulang diskon setelah melepas voucher.',
+          title: 'Gagal Lepas Voucher',
+        );
+        return;
+      }
 
       _setState(() => _activeVoucher = '');
       await _refreshFromApi();

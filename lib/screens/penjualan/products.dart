@@ -84,23 +84,40 @@ extension PenjualanProductsX on _PenjualanScreenState {
 
       if (isPackage) {
         if (!mounted) return;
-        showDialog(
+        // F3-2: Tahan guard _processingKodes selama PackageDialog terbuka dan
+        // tunggu hasil insert selesai agar scan beruntun tidak membuka dialog dobel
+        // atau menghilangkan insert package diam-diam.
+        Map<String, dynamic>? confirmedPackage;
+        final pkgResult = await showDialog<Map<String, dynamic>>(
           context: context,
           barrierDismissible: false,
-          builder: (_) => PackageDialog(
+          builder: (dlgCtx) => PackageDialog(
             sku: sku,
             packageData: cekData,
             onConfirm: (isianDipilih, addonDipilih, addonTotal, keterangan) {
-              _doInsertPackage(
-                sku: sku,
-                isianDipilih: isianDipilih,
-                addonDipilih: addonDipilih,
-                addonTotal: addonTotal,
-                keterangan: keterangan,
-              );
+              confirmedPackage = {
+                'isian': isianDipilih,
+                'addon': addonDipilih,
+                'addonTotal': addonTotal,
+                'keterangan': keterangan,
+              };
             },
           ),
         );
+        final confirmed = pkgResult ?? confirmedPackage;
+        if (confirmed != null) {
+          await _doInsertPackage(
+            sku: sku,
+            isianDipilih: List<Map<String, dynamic>>.from(
+              confirmed['isian'] as List? ?? const [],
+            ),
+            addonDipilih: List<Map<String, dynamic>>.from(
+              confirmed['addon'] as List? ?? const [],
+            ),
+            addonTotal: PaymentParsing.parseAmount(confirmed['addonTotal']),
+            keterangan: (confirmed['keterangan'] ?? '').toString(),
+          );
+        }
       } else {
         await _doInsertProduk(sku);
       }
@@ -398,6 +415,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
       }
 
       final res = await CartService.editPackage(
+        itemId: rowId,
         number: state.number,
         sku: sku,
         oldPackagesNotes: oldPackagesNotes,
@@ -507,15 +525,19 @@ extension PenjualanProductsX on _PenjualanScreenState {
   // REFRESH CART & SUMMARY (termasuk evaluasi & auto-cap loyalty)
   // F2-5: Bedakan error jaringan vs keranjang kosong — jangan timpa
   //       cart menjadi kosong / total 0 saat refresh API gagal.
+  // F3-2: Pakai sequence number `_cartRefreshSeq` agar respons konkuren
+  //       yang datang terlambat tidak menimpa state yang lebih baru.
   // ============================================================
-  Future<void> _refreshFromApi() async {
+  Future<bool> _refreshFromApi() async {
+    final seq = ++_cartRefreshSeq;
     final state = ref.read(penjualanProvider);
     if (_isOfflineFirstMode) {
       final snap = await LocalCartRepository.recalculateAndGetSnapshot(
         storeId: state.storeID,
       );
+      if (seq != _cartRefreshSeq || !mounted) return false;
       _applyLocalSnapshot(snap);
-      return;
+      return true;
     }
     final hadRedeemBefore = state.redeemPoints;
 
@@ -523,6 +545,8 @@ extension PenjualanProductsX on _PenjualanScreenState {
       number: state.number,
       deviceToken: _deviceToken,
     );
+
+    if (seq != _cartRefreshSeq || !mounted) return false;
 
     if (!CartService.isCartItemsSuccess(itemsRes)) {
       if (mounted) {
@@ -534,7 +558,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
           duration: const Duration(seconds: 3),
         );
       }
-      return;
+      return false;
     }
 
     final itemsData = List<Map<String, dynamic>>.from(itemsRes['data'] ?? []);
@@ -550,6 +574,8 @@ extension PenjualanProductsX on _PenjualanScreenState {
       returSource: state.returSource,
       redeemPoints: hadRedeemBefore,
     );
+
+    if (seq != _cartRefreshSeq || !mounted) return false;
 
     final notifier = ref.read(penjualanProvider.notifier);
     notifier.updateItems(items);
@@ -568,15 +594,15 @@ extension PenjualanProductsX on _PenjualanScreenState {
           duration: const Duration(seconds: 3),
         );
       }
-      return;
+      return false;
     }
 
     notifier.updateSummary(
-      gross: (summary['gross'] as num?)?.toDouble() ?? 0,
-      diskon: (summary['diskon'] as num?)?.toDouble() ?? 0,
-      total: (summary['total'] as num?)?.toDouble() ?? 0,
-      dpp: (summary['dpp'] as num?)?.toDouble() ?? 0,
-      pajak: (summary['tax'] as num?)?.toDouble() ?? 0,
+      gross: PaymentParsing.parseAmount(summary['gross']),
+      diskon: PaymentParsing.parseAmount(summary['diskon']),
+      total: PaymentParsing.parseAmount(summary['total']),
+      dpp: PaymentParsing.parseAmount(summary['dpp']),
+      pajak: PaymentParsing.parseAmount(summary['tax']),
     );
 
     final rawLoyalty = summary['loyalty'];
@@ -585,14 +611,11 @@ extension PenjualanProductsX on _PenjualanScreenState {
       notifier.updateLoyaltyStatus(loyaltyMap);
 
       if (hadRedeemBefore > 0) {
-        final isActive = loyaltyMap['is_active'] == true ||
-            loyaltyMap['is_active'] == 1;
-        final bpId = (loyaltyMap['bp_id'] as num?)?.toInt() ?? 0;
-        final isRetur = loyaltyMap['is_retur'] == true ||
-            loyaltyMap['is_retur'] == 1;
-        final adjusted = loyaltyMap['adjusted'] == true ||
-            loyaltyMap['adjusted'] == 1;
-        final newRedeem = (loyaltyMap['redeem_points'] as num?)?.toInt() ?? 0;
+        final isActive = PaymentParsing.isSuccessFlag(loyaltyMap['is_active']);
+        final bpId = PaymentParsing.parseIntSafe(loyaltyMap['bp_id']);
+        final isRetur = PaymentParsing.isSuccessFlag(loyaltyMap['is_retur']);
+        final adjusted = PaymentParsing.isSuccessFlag(loyaltyMap['adjusted']);
+        final newRedeem = PaymentParsing.parseIntSafe(loyaltyMap['redeem_points']);
 
         if (!isActive || bpId <= 0 || isRetur) {
           final blockReason =
@@ -619,6 +642,7 @@ extension PenjualanProductsX on _PenjualanScreenState {
         }
       }
     }
+    return true;
   }
 
   // ============================================================
@@ -737,8 +761,8 @@ extension PenjualanProductsX on _PenjualanScreenState {
     final urls = <String>[];
     for (final cat in _imageCategories) {
       for (final p in (cat['produk'] as List<Map<String, dynamic>>)) {
-        final url = p['image']?.toString() ?? '';
-        if (url.isNotEmpty) urls.add(url);
+        final safeUrl = UrlSecurity.sanitizeMediaUrl(p['image']?.toString());
+        if (safeUrl != null) urls.add(safeUrl);
       }
     }
     if (urls.isEmpty) return;

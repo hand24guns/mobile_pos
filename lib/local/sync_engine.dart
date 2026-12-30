@@ -185,6 +185,7 @@ class SyncEngine {
         if (_authRequired) break;
 
         await pruneOldSyncedInvoices();
+        await pruneStaleLocalPii();
       } while (_rerunRequested && !_authRequired);
 
       _lastSyncAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -325,16 +326,52 @@ class SyncEngine {
       limit: 100,
     );
 
+    // F3-8: Redact field PII & token perangkat pada ekspor backup JSON
+    final safeInvoices = invoices.map((row) {
+      final m = Map<String, dynamic>.from(row);
+      final st = (m['sync_status'] ?? '').toString();
+      m['member_telp'] = LocalDatabase.maskPhone((m['member_telp'] ?? '').toString());
+      m['member_email'] = LocalDatabase.maskEmail((m['member_email'] ?? '').toString());
+      m.remove('device_token');
+      if (st == 'synced' || st == 'synced_with_warning') {
+        m['payload_json'] = null;
+      }
+      return m;
+    }).toList();
+
+    final safeNotifs = notifs.map((row) {
+      final m = Map<String, dynamic>.from(row);
+      final rec = (m['recipient'] ?? '').toString().trim();
+      if (rec.isNotEmpty) {
+        m['recipient'] = rec.contains('@')
+            ? LocalDatabase.maskEmail(rec)
+            : LocalDatabase.maskPhone(rec);
+      }
+      return m;
+    }).toList();
+
     return const JsonEncoder.withIndent('  ').convert({
       'exported_at': DateTime.now().toIso8601String(),
       'store_id': storeId,
       'queue_count': queue.length,
-      'invoice_count': invoices.length,
+      'invoice_count': safeInvoices.length,
       'sync_queue': queue,
-      'notification_queue': notifs,
+      'notification_queue': safeNotifs,
       'clock_audit_log': clockLogs,
-      'invoices': invoices,
+      'invoices': safeInvoices,
     });
+  }
+
+  /// F3-8: Jalankan pembersihan PII berkala (TTL `local_members` 7 hari,
+  /// hapus `payload_json`/PII pasca-sync pada `local_invoices` & `local_notification_queue`).
+  Future<Map<String, int>> pruneStaleLocalPii({int? nowMsOverride}) async {
+    try {
+      final db = await LocalDatabase.instance.ensureInitialized();
+      if (db == null) return const {};
+      return LocalDatabase.pruneLocalPii(db, nowMsOverride: nowMsOverride);
+    } catch (_) {
+      return const {};
+    }
   }
 
   /// Hapus otomatis `local_invoices` berstatus `synced`/`synced_with_warning` > 30 hari
@@ -662,6 +699,11 @@ class SyncEngine {
                 if (serverEarn != null) 'server_earn_points': serverEarn,
                 'sync_status': invSyncStatus,
                 'sync_warnings': hasWarnings ? jsonEncode(warningsList) : null,
+                // F3-8: Hapus payload mentah & kontak member segera setelah ACK server
+                // (reprint memakai local_invoice_items & header ringkas).
+                'payload_json': null,
+                'member_telp': '',
+                'member_email': '',
                 'last_error': null,
                 'synced_at': doneMs,
                 'updated_at': doneMs,
@@ -726,6 +768,7 @@ class SyncEngine {
             );
           });
         } else if (status == 'failed_manual' ||
+            status == 'payload_conflict' ||
             status == 'voucher_invalid' ||
             status == 'redeem_invalid') {
           await _markManualFailure(
@@ -905,7 +948,8 @@ class SyncEngine {
             'local_notification_queue',
             {
               'status': 'sent',
-              'recipient': '', // F2: bersihkan PII penerima setelah terkirim
+              'recipient': '', // F2/F3-8: bersihkan PII penerima setelah terkirim
+              'payload_json': null,
               'last_error': null,
               'updated_at': doneMs,
             },

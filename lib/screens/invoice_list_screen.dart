@@ -12,7 +12,6 @@ import '../utils/access_control.dart';
 import '../utils/currency_format.dart';
 import '../utils/printer_helper.dart';
 import '../widgets/send_invoice_email_dialog.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 class InvoiceListScreen extends StatefulWidget {
   // Filter awal opsional — dipakai saat masuk dari laporan lain
@@ -70,8 +69,15 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
   List<Map<String, dynamic>> _storeOptions = []; // [{id, nama}] — diambil dari getStores
 
   List<Map<String, dynamic>> _baseInvoices = [];
+  List<Map<String, dynamic>> _cloudInvoicesCache = [];
   Timer? _searchDebounce;
   bool _isSearchingServer = false;
+  String? _cloudError;
+  int _serverPage = 1;
+  bool _serverHasMore = false;
+  bool _isLoadingMoreServer = false;
+  static const int _serverPageSize = 100;
+  static const int _maxDateRangeDays = 93;
 
   // ── Filter search (baru) — cari no invoice / customer / kasir ──
   final TextEditingController _searchCtrl = TextEditingController();
@@ -311,21 +317,59 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     }
   }
 
-  Future<void> _loadInvoices() async {
+  Future<void> _loadInvoices({bool append = false}) async {
     final dateFrom = _dateFrom.toIso8601String().substring(0, 10);
     final dateTo = _dateTo.toIso8601String().substring(0, 10);
 
-    List<Map<String, dynamic>> cloudInvoices = [];
-    try {
-      cloudInvoices = await OrderService.getInvoices(
-        userId: _userID,
-        organisasiId: _organisasiID,
-        storeId: _activeStoreID,
-        dateFrom: dateFrom,
-        dateTo: dateTo,
-      );
-    } catch (_) {}
+    if (append) {
+      if (_isLoadingMoreServer || !_serverHasMore) return;
+      if (mounted) setState(() => _isLoadingMoreServer = true);
+    }
 
+    final targetPage = append ? (_serverPage + 1) : 1;
+    final cloudRes = await OrderService.getInvoicesResult(
+      userId: _userID,
+      organisasiId: _organisasiID,
+      storeId: _selectedStoreId,
+      dateFrom: dateFrom,
+      dateTo: dateTo,
+      page: targetPage,
+      perPage: _serverPageSize,
+    );
+
+    if (append) {
+      if (!mounted) return;
+      if (cloudRes.success) {
+        final existingIds = <String>{
+          for (final c in _cloudInvoicesCache)
+            (c['kode'] ?? c['id'] ?? '').toString(),
+        };
+        final added = cloudRes.data
+            .where((c) => !existingIds.contains((c['kode'] ?? c['id'] ?? '').toString()))
+            .toList();
+        _cloudInvoicesCache = [..._cloudInvoicesCache, ...added];
+        _serverPage = targetPage;
+        _serverHasMore = cloudRes.pagination?.hasMore ?? false;
+      } else {
+        setState(() {
+          _isLoadingMoreServer = false;
+          _cloudError = cloudRes.message ?? 'Gagal memuat halaman berikutnya.';
+        });
+        return;
+      }
+    } else {
+      if (cloudRes.success) {
+        _cloudInvoicesCache = List<Map<String, dynamic>>.from(cloudRes.data);
+        _serverPage = targetPage;
+        _serverHasMore = cloudRes.pagination?.hasMore ?? false;
+      } else {
+        _cloudInvoicesCache = [];
+        _serverPage = 1;
+        _serverHasMore = false;
+      }
+    }
+
+    final cloudInvoices = _cloudInvoicesCache;
     final localInvoices = await _loadLocalInvoicesForRange(dateFrom, dateTo);
 
     // Dedup: bila kode invoice lokal sudah ada di cloudInvoices, pertahankan
@@ -358,9 +402,13 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     if (!mounted) return;
 
     setState(() {
+      _isLoadingMoreServer = false;
+      _cloudError = cloudRes.success
+          ? null
+          : (cloudRes.message ?? 'Gagal memuat data invoice dari server.');
       _baseInvoices = invoices;
       _invoices = invoices;
-      _currentPage = 0;
+      if (!append) _currentPage = 0;
       // Rebuild unique cara_bayar list dari data baru
       final options = _invoices
           .map((inv) => (inv['cara_bayar'] ?? '').toString().trim())
@@ -461,26 +509,40 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     final dateTo = _dateTo.toIso8601String().substring(0, 10);
 
     try {
-      final results = await OrderService.getInvoices(
+      final res = await OrderService.getInvoicesResult(
         userId: _userID,
         organisasiId: _organisasiID,
-        storeId: _activeStoreID,
+        storeId: _selectedStoreId,
         dateFrom: dateFrom,
         dateTo: dateTo,
         search: q,
+        page: 1,
+        perPage: _serverPageSize,
       );
 
       if (!mounted) return;
 
+      if (!res.success) {
+        setState(() {
+          _isSearchingServer = false;
+          _cloudError = res.message ?? 'Gagal mencari invoice di server.';
+        });
+        return;
+      }
+
       setState(() {
         _isSearchingServer = false;
-        _invoices = results;
+        _cloudError = null;
+        _invoices = res.data;
         _currentPage = 0;
       });
     } catch (e) {
       debugPrint('ERROR _searchServer: $e');
       if (!mounted) return;
-      setState(() => _isSearchingServer = false);
+      setState(() {
+        _isSearchingServer = false;
+        _cloudError = 'Gagal mencari invoice di server.';
+      });
     }
   }
 
@@ -503,6 +565,19 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
       ),
     );
     if (picked != null) {
+      if (picked.end.difference(picked.start).inDays > _maxDateRangeDays) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Rentang tanggal invoice maksimal 93 hari (3 bulan). Gunakan kolom pencarian untuk invoice lebih lama.',
+              ),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
+        return;
+      }
       setState(() {
         _dateFrom = picked.start;
         _dateTo = picked.end;
@@ -511,34 +586,26 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
     }
   }
 
-  // ── Pastikan printer terkoneksi ──────────────────────────────
+  // ── Pastikan printer terkoneksi ke printer terpilih (F3-5) ───
   Future<bool> _ensurePrinterConnected() async {
-    final isConn = await PrinterHelper.isConnected();
-    if (isConn) return true;
-
-    final prefs = await SharedPreferences.getInstance();
-    final savedMac = prefs.getString('printer_mac');
-    if (savedMac == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Belum ada printer. Buka Pengaturan Printer.'),
-            backgroundColor: Colors.orange,
+    final res = await PrinterHelper.ensureSavedPrinterConnected();
+    if (res.connected) return true;
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res.errorMessage ?? 'Belum ada printer. Buka Pengaturan Printer.',
           ),
-        );
-      }
-      return false;
+          backgroundColor: Colors.orange,
+        ),
+      );
     }
-    return await PrinterHelper.connect(savedMac);
+    return false;
   }
 
-  // ── Hit API trackPrint → kembalikan copyCount ────────────────
-  Future<int> _trackPrint(String kode) async {
-    try {
-      return await OrderService.trackPrint(kode);
-    } catch (_) {
-      return 1; // fallback: anggap first print agar tidak crash
-    }
+  // ── Hit API trackPrintResult (F3-6: jujur saat gagal, tanpa sukses palsu 1) ──
+  Future<TrackPrintResult> _trackPrint(String kode) async {
+    return await OrderService.trackPrintResult(kode);
   }
 
   // ── Ambil items + keterangan transaksi dari API ─────────────
@@ -695,7 +762,7 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
               : (printKitchen ? 'kitchen' : 'customer'),
         ));
       } else {
-        // 3. Fetch items, copyCount, dan store data secara paralel (jalur cloud)
+        // 3. Fetch items, trackPrintResult, dan store data secara paralel (jalur cloud)
         final results = await Future.wait([
           _fetchItems(invoice['id'] as int),
           _trackPrint(invoice['kode']),
@@ -710,7 +777,20 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
             0;
         loyaltySummary =
             fetchResult['loyalty_summary'] as Map<String, dynamic>?;
-        final rawCount = results[1] as int;
+        final trackRes = results[1] as TrackPrintResult;
+        if (!trackRes.success && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                trackRes.message ??
+                    'Catatan: log jumlah cetak gagal tercatat di server.',
+              ),
+              backgroundColor: Colors.orange.shade800,
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
+        final rawCount = trackRes.count ?? 2;
         copyCount = rawCount < 2 ? 2 : rawCount;
         storeData = results[2] as Map<String, dynamic>;
       }
@@ -1148,6 +1228,14 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
           );
         }
         await _loadInvoices(); // refresh list — invoice tetap muncul dgn badge "Request Void"
+      } else if (res['ambiguous_network_error'] == true) {
+        // F3-6: Timeout/gangguan jaringan pasca-kirim void -> tampilkan dialog verifikasi
+        await _showVoidVerificationDialog(
+          invoiceId: invoiceId,
+          invoiceKode: (invoice['kode'] ?? '').toString(),
+          initialMessage: res['message']?.toString() ??
+              'Status request void belum dapat dipastikan karena gangguan jaringan.',
+        );
       } else {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1157,10 +1245,144 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
         }
       }
     } catch (e) {
+      debugPrint('[InvoiceListScreen._requestVoid] error: $e');
       if (mounted) Navigator.pop(context);
-      if (mounted) {
+      final invoiceId = int.tryParse(invoice['id']?.toString() ?? '') ?? 0;
+      if (mounted && invoiceId > 0) {
+        await _showVoidVerificationDialog(
+          invoiceId: invoiceId,
+          invoiceKode: (invoice['kode'] ?? '').toString(),
+          initialMessage:
+              'Terjadi gangguan setelah mengirim request void. Periksa status invoice di server.',
+        );
+      }
+    }
+  }
+
+  /// F3-6: Dialog verifikasi status void saat timeout/gangguan jaringan pasca-kirim,
+  /// serupa prinsip F1-2 agar kasir dapat memastikan apakah void sudah tercatat.
+  Future<void> _showVoidVerificationDialog({
+    required int invoiceId,
+    required String invoiceKode,
+    required String initialMessage,
+  }) async {
+    if (!mounted) return;
+    bool recorded = false;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dlgCtx) {
+        bool checking = false;
+        String statusText = initialMessage;
+        bool confirmedNotRecorded = false;
+        return PopScope(
+          canPop: false,
+          child: StatefulBuilder(
+            builder: (dlgCtx, setDlgState) => AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.wifi_off_rounded, color: Colors.orange),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Status Void Belum Diketahui',
+                      style: TextStyle(fontSize: 16),
+                    ),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Invoice: $invoiceKode',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(statusText, style: const TextStyle(fontSize: 13.5)),
+                  if (confirmedNotRecorded) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Anda dapat menutup dialog ini lalu mengajukan request void kembali bila diperlukan.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.green.shade800,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: checking ? null : () => Navigator.pop(dlgCtx),
+                  child: const Text('Tutup'),
+                ),
+                ElevatedButton.icon(
+                  onPressed: checking
+                      ? null
+                      : () async {
+                          setDlgState(() {
+                            checking = true;
+                            statusText = 'Memeriksa status void di server...';
+                          });
+                          final st = await OrderService.checkInvoiceVoidStatus(
+                            invoiceId: invoiceId,
+                          );
+                          if (!dlgCtx.mounted) return;
+                          if (st['checked'] == true &&
+                              st['void_recorded'] == true) {
+                            recorded = true;
+                            Navigator.pop(dlgCtx);
+                            return;
+                          }
+                          setDlgState(() {
+                            checking = false;
+                            confirmedNotRecorded = st['checked'] == true &&
+                                st['void_recorded'] == false;
+                            statusText = st['message']?.toString() ??
+                                'Belum dapat memastikan status void.';
+                          });
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1D273B),
+                  ),
+                  icon: checking
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.sync_rounded,
+                          size: 16,
+                          color: Colors.white,
+                        ),
+                  label: Text(
+                    checking ? 'Memeriksa...' : 'Cek Status',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (mounted) {
+      await _loadInvoices();
+      if (recorded && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error: $e')),
+          SnackBar(
+            content: Text(
+              'Terverifikasi: request void untuk $invoiceKode sudah tercatat di server.',
+            ),
+            backgroundColor: Colors.green,
+          ),
         );
       }
     }
@@ -1723,6 +1945,46 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                                 ),
                               ],
 
+                              if (_cloudError != null) ...[
+                                const SizedBox(height: 10),
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.red.shade50,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border:
+                                        Border.all(color: Colors.red.shade200),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.cloud_off_rounded,
+                                        color: Colors.red.shade700,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          _cloudError!,
+                                          style: TextStyle(
+                                            color: Colors.red.shade900,
+                                            fontSize: 12.5,
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: () => _loadInvoices(),
+                                        child: const Text('Coba Lagi'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+
                               const SizedBox(height: 16),
 
                               // List
@@ -1776,6 +2038,35 @@ class _InvoiceListScreenState extends State<InvoiceListScreen> {
                                 )
                               else
                                 ...paged.map((inv) => _invoiceRow(inv)),
+
+                              if (_serverHasMore &&
+                                  _searchQuery.trim().isEmpty) ...[
+                                const SizedBox(height: 10),
+                                Center(
+                                  child: OutlinedButton.icon(
+                                    onPressed: _isLoadingMoreServer
+                                        ? null
+                                        : () => _loadInvoices(append: true),
+                                    icon: _isLoadingMoreServer
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.cloud_download_outlined,
+                                            size: 18,
+                                          ),
+                                    label: Text(
+                                      _isLoadingMoreServer
+                                          ? 'Memuat dari server...'
+                                          : 'Muat Halaman Berikutnya dari Server',
+                                    ),
+                                  ),
+                                ),
+                              ],
 
                               const SizedBox(height: 12),
 

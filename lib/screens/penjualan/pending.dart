@@ -115,11 +115,21 @@ extension PenjualanPendingX on _PenjualanScreenState {
       return;
     }
     final state = ref.read(penjualanProvider);
-    final orders = await PendingOrderService.getPendingOrders(
+    final pendingRes = await PendingOrderService.getPendingOrdersResult(
       storeId: state.storeID,
       deviceToken: _deviceToken,
     );
 
+    if (!pendingRes.success) {
+      await _showErrorAlert(
+        pendingRes.message ??
+            'Gagal memuat daftar pending order. Periksa koneksi internet lalu coba lagi.',
+        title: 'Gagal Memuat Pending Order',
+      );
+      return;
+    }
+
+    final orders = pendingRes.orders;
     if (orders.isEmpty) {
       await _showWarningAlert(
         'Saat ini tidak ada pending order untuk outlet ini.',
@@ -666,19 +676,15 @@ extension PenjualanPendingX on _PenjualanScreenState {
   Future<Map<String, dynamic>?> _fetchPendingPrintData(
     Map<String, dynamic> order,
   ) async {
-    // Pastikan printer terhubung
-    final connected = await PrinterHelper.isConnected();
-    if (!connected) {
-      final prefs = await SharedPreferences.getInstance();
-      final savedMac = prefs.getString('printer_mac');
-      if (savedMac == null) {
-        await _showWarningAlert(
-          'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
-          title: 'Printer Belum Terhubung',
-        );
-        return null;
-      }
-      await PrinterHelper.connect(savedMac);
+    // Pastikan printer terhubung ke printer terpilih (F3-5)
+    final printerConn = await PrinterHelper.ensureSavedPrinterConnected();
+    if (!printerConn.connected) {
+      await _showWarningAlert(
+        printerConn.errorMessage ??
+            'Belum ada printer terhubung. Buka menu pengaturan printer terlebih dahulu.',
+        title: 'Printer Belum Terhubung',
+      );
+      return null;
     }
 
     final salesOrderID = int.parse(order['id'].toString());
